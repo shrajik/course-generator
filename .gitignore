@@ -22,6 +22,7 @@ tsconfig.tsbuildinfo
 # user-uploaded template documents tracked in the DB, not version control)
 backend/data/notifications/
 backend/data/templates/*/
+backend/data/wikimedia_cache/
 
 # Local Claude Code settings and worktrees
 .claude/
