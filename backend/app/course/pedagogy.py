@@ -394,6 +394,13 @@ def learner_brief(profile: LearnerProfile | None) -> str:
     lines: list[str] = []
 
     lines.append("LEARNER PROFILE AND MANDATORY INSTRUCTIONAL CONSTRAINTS:")
+    lines.append(
+        "- This profile is the authoritative instructional specification for this course - it "
+        "was deliberately configured by the course creator for exactly this purpose. Where it "
+        "describes a different experience level, depth or tone than the general TARGET AUDIENCE "
+        "line above, follow THIS profile instead; treat the TARGET AUDIENCE line as a short "
+        "free-text label, not a conflicting instruction."
+    )
     lines.append(f"- Learner archetype: {AGE_GROUP_LABELS[profile.age_group]}.")
     lines.append(f"- Highest educational attainment: {EDU_LEVEL_LABELS[profile.edu_level]}.")
     lines.append(f"- Instructional model to apply: {rules.instructional_model}.")
@@ -512,21 +519,19 @@ def mstp_rule_lines() -> list[str]:
     ]
 
 
-def pedagogy_rules_brief(
-    profile: LearnerProfile | None, *, include_writing_style: bool = True
-) -> str:
-    """Methodology and house-style rules (Information Mapping, Bloom's verb
-    bank, MSTP writing style). Separate from `learner_brief` because the
-    writer and reviewer need it while the planner mostly does not.
-
-    `include_writing_style` is false when the course chose an explicit style
-    guide (app/course/style_guide.py), which then supplies the writing rules.
-    """
-    if profile is None:
-        return ""
-
-    lines: list[str] = []
-    lines.append("INFORMATION MAPPING - classify every chunk as exactly one type and use its structure:")
+def information_mapping_brief() -> str:
+    """Information Mapping chunk-typing rules (Methodologies section 4) -
+    genuinely unconditional, never gated behind a `learner_profile` (unlike
+    the rest of `pedagogy_rules_brief` below). Root-cause fix for a real,
+    confirmed bug: the Create Course screen's own "Always on" card promises
+    this runs "on every deliverable regardless of the choices above" and
+    marks it "Not configurable" - but it used to live entirely inside
+    `pedagogy_rules_brief`, which returns "" whenever no Learner Profile was
+    set, so it silently never fired for any course that left that (separate,
+    optional) panel closed. Pulling it out into its own function called
+    unconditionally by every `_rules_brief` call site (writer/reviewer/
+    revision - see prompts.py) is what makes the UI's own claim true."""
+    lines = ["INFORMATION MAPPING - classify every chunk as exactly one type and use its structure:"]
     lines.extend(f"- {name}: {structure}." for name, structure in INFORMATION_TYPES.items())
     lines.append(
         "- Give every chunk a descriptive heading that states what it contains, before the "
@@ -542,8 +547,25 @@ def pedagogy_rules_brief(
         "- For a Structure, Process or Classification chunk the diagram or table is the primary "
         "vehicle - the text supports it rather than replacing it."
     )
+    return "\n".join(lines)
 
-    lines.append("")
+
+def pedagogy_rules_brief(
+    profile: LearnerProfile | None, *, include_writing_style: bool = True
+) -> str:
+    """Methodology and house-style rules (Bloom's verb bank, MSTP writing
+    style, WCAG baseline) that DO depend on a Learner Profile being set -
+    see `information_mapping_brief` above for the one piece of this that
+    must never be gated this way. Separate from `learner_brief` because the
+    writer and reviewer need it while the planner mostly does not.
+
+    `include_writing_style` is false when the course chose an explicit style
+    guide (app/course/style_guide.py), which then supplies the writing rules.
+    """
+    if profile is None:
+        return ""
+
+    lines: list[str] = []
     lines.append("LEARNING OBJECTIVES - Bloom's taxonomy rules:")
     lines.append(
         "- Write each objective as: the learner will be able to [verb] [specific task] "

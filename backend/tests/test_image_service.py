@@ -603,6 +603,39 @@ async def test_verify_image_has_no_text_never_raises_on_a_vision_call_failure(mo
     assert found is None  # inconclusive - never confirmed clean, never confirmed "has text"
 
 
+async def test_no_text_prompt_distinguishes_symbols_from_actual_writing_without_loosening_the_standard():
+    """Root-cause fix for a real, confirmed gap (production-oriented QA
+    audit): the system prompt used to ask for "anything resembling
+    writing" with no carve-out for a drawn geometric shape, icon glyph, or
+    an intentional mathematical/scientific symbol used AS the icon's own
+    subject - this course generator explicitly supports scientific/
+    mathematical illustration topics, so a vision model with no guidance
+    either way could plausibly flag a legitimate single symbol as "text"
+    and reject a genuinely correct icon. This locks in BOTH halves: the
+    new carve-out exists, and the zero-tolerance standard for real text
+    (even one garbled word) is never loosened alongside it - this is a
+    static string check on the actual prompt text sent to the model, not
+    a live judgment of model behaviour (that needs real API access, which
+    this environment does not have - see the completion report)."""
+    svc = ImageService()
+    captured = {}
+
+    async def fake_structured(*, system, **kwargs):
+        captured["system"] = system
+        return ImageTextCheck(detected_text=[])
+
+    svc.ai.structured = fake_structured  # type: ignore[method-assign]
+    await svc._verify_image_has_no_text(b"png-bytes")
+
+    prompt = captured["system"]
+    assert "mathematical" in prompt or "scientific" in prompt
+    assert "geometric shape" in prompt or "icon-style glyph" in prompt
+    # The exemption is narrow - any ACTUAL caption/label/multi-character
+    # text must still count in full, never silently excused alongside it.
+    assert "caption" in prompt and "label" in prompt
+    assert "ANY readable" in prompt  # the original zero-tolerance ask survives verbatim
+
+
 async def test_verify_image_relevance_never_raises_on_a_vision_call_failure(monkeypatch):
     """The third (of three) vision-based QA calls in this class - alongside
     _verify_generated_text/_verify_image_has_no_text, both already proven
@@ -5885,3 +5918,102 @@ async def test_image_shipped_with_quality_flag_lands_in_review_not_approval_bloc
     report = QualityReport(course_id="c1", findings=findings)
     assert report.review_findings == [flag_finding]
     assert report.approval_blocking_findings == []  # never auto-blocks on this presentation-quality flag
+
+
+async def test_section_key_resolves_the_generic_icon_even_when_the_heading_is_paraphrased():
+    """Root-cause fix for a real, confirmed bug: a generic pedagogical
+    section's own heading can be paraphrased in ways `match_generic_
+    section_icon`'s text patterns never catch ("Warning: Common setup
+    errors and fixes" - a real, confirmed heading for the `common_mistakes`
+    template section, which does not contain the word "mistake" at all).
+    That block used to fall through past the deterministic SVG-icon
+    bypass straight to the full AI-illustration path, where a subject-
+    agnostic warning/gear icon then got judged against the chapter's own
+    specific technical source text it was never meant to depict - the
+    exact "garbled pseudo-text baked into a strictly-no-text icon prompt"
+    failure category app.render.section_icons's own module docstring
+    documents, just reached through a different door. `block.meta.
+    section_key` (set by the writer from the template's own structured
+    section, independent of heading phrasing) must still take the
+    deterministic path - confirmed here by asserting the no-AI-call signal
+    (a saved .svg with no `generation_mode`), not merely that `ok is True`."""
+    from app.schemas.document import BlockMeta
+
+    svc = ImageService()
+    block = _image_block(illustration_style="section_intro")
+    block.meta = BlockMeta(section_key="common_mistakes")
+    template = load_template("technical")
+
+    ok = await svc._generate_illustration(
+        course_id="course_section_key_icon", block=block, template=template, course_title="AWS Operations",
+        section_title="Warning: Common setup errors and fixes",  # does not match any text pattern
+    )
+    assert ok is True
+    assert block.content["path"].endswith(".svg")
+    assert block.content["generated"] is True
+    assert "generation_mode" not in block.content  # never reached the AI path at all
+
+
+async def test_an_explicit_replace_image_request_skips_the_generic_icon_and_reaches_the_ai_model(monkeypatch):
+    """Root-cause fix for a real, confirmed gap: the generic-icon bypass
+    used to fire unconditionally, even for a user's own explicit
+    `replace_image` request (`skip_wikimedia=True` - set only for that
+    case, see patcher.py's `replace_image` handler) - so a person asking
+    the AI Assistant to replace this exact "Common Mistakes"-section image
+    with their own specific prompt silently got back the SAME stock glyph
+    every time, indistinguishable from the request being ignored.
+    `skip_wikimedia=True` must now reach the real AI model with the
+    block's own prompt instead, exactly like it already does for
+    Wikimedia - confirmed here by a real (mocked) AI call happening and a
+    non-.svg asset shipping, not the deterministic icon."""
+    from app.schemas.document import BlockMeta
+
+    svc = ImageService()
+
+    async def fake_image(*, prompt, size=None, phase="image", provider=None):
+        return b"png-bytes"
+
+    async def fake_structured(*, schema, **kwargs):
+        if schema is ImageRelevanceCheck:
+            return ImageRelevanceCheck()
+        return schema()
+
+    svc.ai.image = fake_image  # type: ignore[method-assign]
+    monkeypatch.setattr(svc.ai, "structured", fake_structured)
+
+    block = _image_block(
+        illustration_style="section_intro",
+        purpose="A specific, user-requested picture of a CloudWatch billing alarm",
+    )
+    block.meta = BlockMeta(section_key="common_mistakes")
+    template = load_template("technical")
+
+    ok = await svc._generate_illustration(
+        course_id="course_explicit_replace", block=block, template=template, course_title="AWS Operations",
+        section_title="Warning: Common setup errors and fixes",
+        skip_wikimedia=True,
+    )
+    assert ok is True
+    assert not block.content["path"].endswith(".svg")
+    assert "generation_mode" in block.content  # went through the real AI path, not the icon shortcut
+
+
+async def test_automatic_generation_without_an_explicit_replace_still_uses_the_generic_icon():
+    """Regression guard for the fix above: ordinary, automatic first-pass
+    generation (`skip_wikimedia` defaults False - only patcher.py's
+    `replace_image` handler ever sets it True) must still take the cheap,
+    always-reliable deterministic icon path, exactly as before."""
+    from app.schemas.document import BlockMeta
+
+    svc = ImageService()
+    block = _image_block(illustration_style="section_intro")
+    block.meta = BlockMeta(section_key="common_mistakes")
+    template = load_template("technical")
+
+    ok = await svc._generate_illustration(
+        course_id="course_automatic_icon", block=block, template=template, course_title="AWS Operations",
+        section_title="Warning: Common setup errors and fixes",
+    )
+    assert ok is True
+    assert block.content["path"].endswith(".svg")
+    assert "generation_mode" not in block.content

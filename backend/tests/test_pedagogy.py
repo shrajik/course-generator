@@ -105,6 +105,20 @@ def test_brief_renders_for_every_archetype(age_group: str) -> None:
     assert "LEARNER PROFILE" in brief
 
 
+def test_brief_tells_the_model_it_outranks_the_generic_target_audience_line() -> None:
+    """Root-cause fix (real, confirmed client complaint): `target_audience`
+    (the top-level Beginner/Intermediate/Advanced picker) and `learner_profile`
+    (this panel) are two completely independent fields with no reconciliation
+    anywhere in the pipeline - a creator can set Level="Intermediate" and a
+    Learner Profile of Senior/Specialist at the same time, and both brief
+    blocks used to land in the same prompt with no guidance on which one
+    should win. This explicit precedence line is the fix: the more specific,
+    deliberately-configured profile must win over the generic label."""
+    brief = learner_brief(_profile())
+    assert "authoritative instructional specification" in brief
+    assert "TARGET AUDIENCE" in brief
+
+
 # --- professional personalization (MOM Phase 3) -------------------------------
 
 
@@ -212,11 +226,24 @@ def test_brief_states_the_chunk_cap() -> None:
     )
 
 
-def test_rules_brief_lists_banned_verbs_and_information_types() -> None:
+def test_rules_brief_lists_banned_verbs() -> None:
     brief = pedagogy_rules_brief(_profile())
     assert "appreciate" in brief
-    assert "Classification" in brief
     assert "click on" in brief
+
+
+def test_information_mapping_brief_is_unconditional() -> None:
+    """Root-cause fix (real, confirmed bug): the Create Course screen's own
+    "Always on" card promises Information Mapping runs on every deliverable,
+    "Not configurable" - but it used to live inside `pedagogy_rules_brief`,
+    which returns "" without a Learner Profile, so it silently never fired
+    for any course that left that separate, optional panel closed. It is now
+    its own function, called unconditionally - never gated on a profile."""
+    from app.course.pedagogy import information_mapping_brief
+
+    assert "Classification" in information_mapping_brief()
+    assert "Classification" in prompts._rules_brief(_course_input(None))
+    assert "Classification" not in pedagogy_rules_brief(None)
 
 
 def test_slider_defaults_match_the_archetype_table() -> None:
@@ -239,7 +266,13 @@ def _course_input(profile: LearnerProfile | None) -> CourseInput:
 
 
 def test_prompts_are_byte_identical_without_a_profile() -> None:
-    """Guards every pre-existing course: no profile, no prompt change."""
+    """Guards every pre-existing course: no profile, no prompt change -
+    except for the trailing SME-verification line, which is a deliberate,
+    later root-cause fix (see sme_verification_brief's own docstring): it
+    must appear on EVERY course regardless of profile/design-model choices,
+    matching the "Always on" UI claim, so it is intentionally excluded from
+    this byte-identical guarantee rather than making the whole feature
+    conditional again."""
     template = load_template("non_technical_v1")
     without = prompts._course_context(_course_input(None), template)
     # What the function produced before the pedagogy layer was added.
@@ -259,6 +292,9 @@ DO'S:
 
 DON'TS:
 (none provided)
+
+SME VERIFICATION - flag every technical claim, code sample and procedure for \
+subject-matter-expert verification, in a callout titled SME verification.
 """.format(name=template.name, tid=template.template_id, desc=template.description)
     assert without == expected
 
@@ -279,6 +315,18 @@ def test_profile_reaches_the_writer_prompt_inside_the_cached_prefix() -> None:
     prefix = prompts.writer_shared_prefix(blueprint, _course_input(profile), template)
     assert "Knowles' Andragogy" in prefix
     assert "COGNITIVE BRIDGE TRACK" in prefix
+    assert "INFORMATION MAPPING" in prefix
+
+
+def test_writer_prompt_still_gets_information_mapping_without_a_profile() -> None:
+    """The actual bug the client hit: a course that never opened the Learner
+    Profile panel (`profile=None`) must still get Information Mapping in its
+    real writer prompt, matching the "Always on" UI claim."""
+    from app.schemas.blueprint import CourseBlueprint
+
+    template = load_template("non_technical_v1")
+    blueprint = CourseBlueprint(course_title="Intro to Risk")
+    prefix = prompts.writer_shared_prefix(blueprint, _course_input(None), template)
     assert "INFORMATION MAPPING" in prefix
 
 

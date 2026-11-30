@@ -43,7 +43,11 @@ from app.services.numeric_consistency_qa import (
 )
 from app.services.openai_service import AIClient, get_ai_client
 from app.services.quality_framework import visual_qa_finding_entries
-from app.render.section_icons import match_generic_section_icon, render_section_icon_svg
+from app.render.section_icons import (
+    match_generic_section_icon,
+    match_generic_section_icon_by_key,
+    render_section_icon_svg,
+)
 from app.services.storage_service import StorageService, get_storage
 from app.services import wikimedia_provider
 from app.services.wikimedia_image_qa import candidate_passed, evaluate_candidate
@@ -1474,7 +1478,21 @@ class ImageService:
         silently treated as "confirmed genuinely text-free," the same
         ERROR-vs-PASS conflation fixed in `_verify_generated_text`). Callers
         must check `found == []` for a genuine pass, never a bare `not
-        found`."""
+        found`.
+
+        Real, confirmed gap this closes: the system prompt below used to ask
+        for "anything resembling writing" with no carve-out for a drawn
+        geometric shape, icon glyph, or an intentional mathematical/
+        scientific symbol (a Sigma, pi, integral sign, atom diagram, DNA
+        helix...) used AS the icon's own subject - this course generator
+        explicitly supports scientific/mathematical illustration topics, so
+        a vision model with no guidance either way could plausibly flag a
+        legitimate single large symbol as "text" and get a genuinely correct
+        icon rejected. The added sentence narrows "text" to actual
+        words/labels/caption-like writing without loosening the zero-
+        tolerance standard for real (even single-word, even garbled) text -
+        it tells the model what does NOT count, never what IS allowed to
+        slip through."""
         try:
             result = await self.ai.structured(
                 schema=ImageTextCheck,
@@ -1483,8 +1501,13 @@ class ImageService:
                     "text at all - words, labels, letters, numbers, captions, "
                     "anything resembling writing, however small or faint. List every "
                     "distinct piece of text you can see, even a single short word or "
-                    "a garbled/partial one. If the image is genuinely free of any "
-                    "text, report an empty list."
+                    "a garbled/partial one. Do NOT count a plain geometric shape, an "
+                    "icon-style glyph, or a single intentional mathematical/scientific "
+                    "symbol used as the image's own subject (for example a drawn "
+                    "Sigma, pi, integral sign, atom model or molecule diagram) as "
+                    "text, UNLESS it is accompanied by actual words, a caption, or a "
+                    "multi-character label - those still count in full. If the image "
+                    "is genuinely free of any text, report an empty list."
                 ),
                 user="List every piece of text visible in the attached image, or an empty list if there is none.",
                 model=self.settings.diagram_model,
@@ -2709,8 +2732,31 @@ class ImageService:
         # category never spends a provider call or a bounded-retry
         # attempt at all. Every other section_intro (a course's actual
         # subject matter) is untouched.
-        if (block.content.get("illustration_style") or "").strip().lower() == "section_intro":
-            icon_kind = match_generic_section_icon(section_title)
+        #
+        # Never for a user's own explicit `replace_image` request
+        # (`skip_wikimedia=True` - set only for that case, see this
+        # function's own `skip_wikimedia` param and patcher.py's
+        # `replace_image` handler): a real, confirmed gap this closes -
+        # the generic-icon bypass used to fire unconditionally here, so a
+        # person asking the AI Assistant to replace this exact image with
+        # their own specific prompt silently got the SAME stock glyph
+        # back every time, no matter what they typed - indistinguishable
+        # from the request being ignored. Wikimedia's own skip already
+        # treats an explicit replace request as "reach the AI model with
+        # these exact words, never silently substitute something else" -
+        # the generic icon is exactly such a substitution too, so it gets
+        # the identical exemption.
+        if (
+            (block.content.get("illustration_style") or "").strip().lower() == "section_intro"
+            and not skip_wikimedia
+        ):
+            # Prefer the block's own structured section_key (independent of
+            # however the writer phrased the section's heading text) over
+            # the heading-text regex - see match_generic_section_icon_by_
+            # key's own docstring for the real, confirmed bug this closes.
+            icon_kind = match_generic_section_icon_by_key(
+                block.meta.section_key
+            ) or match_generic_section_icon(section_title)
             if icon_kind is not None:
                 return self._use_generic_section_icon(
                     course_id=course_id, block=block, template=template, icon_kind=icon_kind,

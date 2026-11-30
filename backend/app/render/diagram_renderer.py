@@ -4735,51 +4735,165 @@ def _layout_schematic(spec: DiagramSpec, *, theme: TemplateTheme, top: float) ->
     return elements, y - PANEL_GAP - top
 
 
-_COMPARISON_MIN_COL_W = 170.0
-_COMPARISON_GUTTER = 20.0
-_COMPARISON_ROW_GAP = 20.0
+_COMPARISON_TABLE_ROW_LABEL_W = 150.0
+_COMPARISON_TABLE_MIN_COL_W = 70.0
+_COMPARISON_TABLE_CELL_PAD_X = 10.0
+_COMPARISON_TABLE_CELL_PAD_Y = 10.0
+_COMPARISON_TABLE_HEADER_SIZE = 14.0
+_COMPARISON_TABLE_ROW_LABEL_SIZE = 13.0
+_COMPARISON_TABLE_CELL_SIZE = 12.5
+
+
+def _comparison_table_keys(nodes: list[DiagramNode]) -> tuple[list[str], bool]:
+    """The union of every node's `properties` keys, first-seen order -
+    mirrors `app.render.concept_experience_renderer._comparison_table_html`'s
+    identical key-collection algorithm exactly, so both comparison-table
+    renderers (this SVG diagram family, that HTML concept_experience
+    family) read as the same shape regardless of which pipeline authored
+    the content. Returns `(keys, used_properties)` - `used_properties=
+    False` means no node set any `properties` at all (content authored
+    before this field existed, or the model used `detail` instead) - the
+    caller falls back to one synthetic "Description" row built from each
+    node's `detail`, never a crash or an empty table."""
+    keys: list[str] = []
+    seen: set[str] = set()
+    for node in nodes:
+        for key in node.properties:
+            if key.strip() and key not in seen:
+                seen.add(key)
+                keys.append(key)
+    if keys:
+        return keys, True
+    return (["Description"] if any(n.detail.strip() for n in nodes) else []), False
 
 
 def _layout_comparison(
     nodes: list[DiagramNode], *, theme: TemplateTheme, top: float
 ) -> tuple[list[str], float]:
-    """Side-by-side columns, one per thing being compared - wraps into
-    additional ROWS once more columns than the canvas can hold at
-    `_COMPARISON_MIN_COL_W` would otherwise squeeze every column narrower
-    than that floor. A real, confirmed case: 7 things compared in a single
-    row left each column ~95px wide on this kind's old fixed-column-count
-    math - well under what even one 8-character word ("Reynolds") needs,
-    so `_wrap`'s last-resort mid-word fallback fired on nearly every
-    label, producing visibly broken text ("Reynol" / "ds"). A real
-    textbook table of many items reads as a multi-row grid (e.g. 4 across,
-    then the rest on the next row), not an ever-narrower single line, so
-    this grows DOWN instead of shrinking each column - the same
-    "never truncate/cram, grow instead" rule every other kind in this
-    module already follows."""
-    nodes = nodes or []
+    """A real table - rows = criteria, columns = the things being compared
+    - replacing this kind's old card-grid rendering (root-cause fix: a
+    real, confirmed, recurring complaint that every `comparison` diagram
+    rendered as a grid of text-paragraph boxes instead of a scannable
+    table, see `DiagramNode.properties`'s own docstring). Same row/column
+    orientation `concept_experience_renderer._comparison_table_html`
+    already uses for its own sibling kind, so a reader sees one consistent
+    shape either way.
+
+    Built from pure SVG primitives (rects/lines/text via this module's own
+    `_wrap`/`_text`), deliberately NOT a foreignObject-embedded HTML table:
+    `app.services.diagram_render_qa` parses this SVG's `<rect>`/`<text>`
+    geometry directly for its overlap/crossing/legibility checks and would
+    be structurally blind to anything drawn via foreignObject, silently
+    losing every one of those guarantees for this content alone - staying
+    SVG-native keeps `comparison` under the exact same safety net (and the
+    same "never truncate, grow instead" wrapping rule) every other kind in
+    this module already has.
+
+    Column width shrinks toward `_COMPARISON_TABLE_MIN_COL_W` as more
+    things are compared (bounded by this kind's own `max_nodes_for` node
+    cap at generation time, so this never needs to handle an unbounded
+    column count) - the row-label column narrows first if even the floor
+    width doesn't fit everything, rather than ever overflowing the canvas."""
+    nodes = [n for n in nodes if n.label.strip()]
     if not nodes:
         return [], 0.0
-    available = CANVAS_WIDTH - 2 * MARGIN
-    cols_per_row = max(
-        1, int((available + _COMPARISON_GUTTER) / (_COMPARISON_MIN_COL_W + _COMPARISON_GUTTER))
-    )
-    cols_per_row = min(cols_per_row, len(nodes))
-    col_w = (available - (cols_per_row - 1) * _COMPARISON_GUTTER) / cols_per_row
+    keys, used_properties = _comparison_table_keys(nodes)
+    if not keys:
+        return [], 0.0
 
+    def cell_value(node: DiagramNode, key: str) -> str:
+        return node.properties.get(key, "").strip() if used_properties else node.detail.strip()
+
+    available = CANVAS_WIDTH - 2 * MARGIN
+    row_label_w = _COMPARISON_TABLE_ROW_LABEL_W
+    col_w = (available - row_label_w) / len(nodes)
+    if col_w < _COMPARISON_TABLE_MIN_COL_W:
+        col_w = _COMPARISON_TABLE_MIN_COL_W
+        row_label_w = max(available - col_w * len(nodes), 80.0)
+        col_w = (available - row_label_w) / len(nodes)
+
+    header_size = _scaled_font_size(_COMPARISON_TABLE_HEADER_SIZE)
+    row_label_size = _scaled_font_size(_COMPARISON_TABLE_ROW_LABEL_SIZE)
+    cell_size = _scaled_font_size(_COMPARISON_TABLE_CELL_SIZE)
+    pad_x, pad_y = _COMPARISON_TABLE_CELL_PAD_X, _COMPARISON_TABLE_CELL_PAD_Y
+    x0 = MARGIN
     elements: list[str] = []
     y = top
-    for row_start in range(0, len(nodes), cols_per_row):
-        row_nodes = nodes[row_start : row_start + cols_per_row]
-        x = MARGIN
-        row_height = 0.0
-        for node in row_nodes:
-            svg, height = _node_block(node, x=x, y=y, width=col_w, theme=theme)
-            elements.append(svg)
-            row_height = max(row_height, height)
-            x += col_w + _COMPARISON_GUTTER
-        y += row_height + _COMPARISON_ROW_GAP
 
-    return elements, y - _COMPARISON_ROW_GAP - top
+    header_lines = [
+        _wrap(node.label, font_size=header_size, width=col_w - 2 * pad_x, max_lines=999, bold=True)
+        for node in nodes
+    ]
+    header_row_h = max(
+        (len(lines) for lines in header_lines), default=1
+    ) * header_size * LINE_HEIGHT + 2 * pad_y
+    elements.append(
+        f'<rect x="{x0:.1f}" y="{y:.1f}" width="{available:.1f}" height="{header_row_h:.1f}" '
+        f'fill="{theme.border_color}" opacity="0.18"/>'
+    )
+    cx = x0 + row_label_w
+    for node, lines in zip(nodes, header_lines):
+        svg, _ = _text(
+            cx + col_w / 2, y + pad_y + header_size * 0.85, lines,
+            font_size=header_size, weight=700, color=theme.text_color,
+            font_family=theme.font_family, anchor="middle",
+        )
+        elements.append(svg)
+        cx += col_w
+    y += header_row_h
+    elements.append(
+        f'<line x1="{x0:.1f}" y1="{y:.1f}" x2="{x0 + available:.1f}" y2="{y:.1f}" '
+        f'stroke="{theme.border_color}" stroke-width="1.25"/>'
+    )
+
+    for row_index, key in enumerate(keys):
+        row_label_lines = _wrap(key, font_size=row_label_size, width=row_label_w - 2 * pad_x, max_lines=999, bold=True)
+        cell_lines = [
+            _wrap(cell_value(node, key) or "—", font_size=cell_size, width=col_w - 2 * pad_x, max_lines=999)
+            for node in nodes
+        ]
+        row_h = max(
+            [len(row_label_lines) * row_label_size * LINE_HEIGHT]
+            + [len(lines) * cell_size * LINE_HEIGHT for lines in cell_lines]
+        ) + 2 * pad_y
+        if row_index % 2 == 1:
+            elements.append(
+                f'<rect x="{x0:.1f}" y="{y:.1f}" width="{available:.1f}" height="{row_h:.1f}" '
+                f'fill="{theme.surface_color}"/>'
+            )
+        label_svg, _ = _text(
+            x0 + pad_x, y + pad_y + row_label_size * 0.85, row_label_lines,
+            font_size=row_label_size, weight=700, color=theme.text_color,
+            font_family=theme.font_family, anchor="start",
+        )
+        elements.append(label_svg)
+        cx = x0 + row_label_w
+        for lines in cell_lines:
+            svg, _ = _text(
+                cx + col_w / 2, y + pad_y + cell_size * 0.85, lines,
+                font_size=cell_size, weight=400, color=theme.muted_color,
+                font_family=theme.font_family, anchor="middle",
+            )
+            elements.append(svg)
+            cx += col_w
+        y += row_h
+        elements.append(
+            f'<line x1="{x0:.1f}" y1="{y:.1f}" x2="{x0 + available:.1f}" y2="{y:.1f}" '
+            f'stroke="{theme.border_color}" stroke-width="0.75" opacity="0.5"/>'
+        )
+
+    cx = x0 + row_label_w
+    for _ in range(len(nodes) + 1):
+        elements.append(
+            f'<line x1="{cx:.1f}" y1="{top:.1f}" x2="{cx:.1f}" y2="{y:.1f}" '
+            f'stroke="{theme.border_color}" stroke-width="0.75" opacity="0.5"/>'
+        )
+        cx += col_w
+    elements.append(
+        f'<rect x="{x0:.1f}" y="{top:.1f}" width="{available:.1f}" height="{y - top:.1f}" '
+        f'fill="none" stroke="{theme.border_color}" stroke-width="1.25"/>'
+    )
+    return elements, y - top
 
 
 # --- circuit_schematic (kind == "circuit_schematic") ----------------------

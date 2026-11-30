@@ -22,7 +22,11 @@ import pytest
 
 from app.core.config import get_settings
 from app.course.templates.registry import load_template
-from app.render.concept_experience_renderer import estimate_pixel_size, render_concept_experience_html
+from app.render.concept_experience_renderer import (
+    _names_only_list_html,
+    estimate_pixel_size,
+    render_concept_experience_html,
+)
 from app.render.concept_visual_blueprints import (
     CONCEPT_BLUEPRINT_REGISTRY,
     ConceptVisualBlueprint,
@@ -623,17 +627,129 @@ class TestConceptMapRenderer:
         assert 'class="cev-instances"' not in body
         assert body.count('class="cev-card') == 0
 
-    def test_flat_entities_with_no_properties_at_all_still_render_as_a_card_row(self):
+    def test_flat_entities_with_no_properties_at_all_render_as_a_compact_name_list(self):
         """Guard against the table shape above firing on a plain named list
         with no properties to tabulate - a table with headers and zero data
-        rows would be a worse, more degenerate shape than the simple card
-        row these already get, so this case must stay untouched."""
+        rows would be a worse, more degenerate shape than this case needs.
+        It also must not fall back to the old large `.cev-card` row (a
+        genuinely bare, unconnected list of names is not an "object" worth a
+        hero card each): it gets the compact `_names_only_list_html` group
+        instead, with both labels present verbatim and no invented
+        property/relationship text anywhere in the output."""
         entities = [VisualEntity(id="e1", label="Red"), VisualEntity(id="e2", label="Blue")]
         spec = DiagramSpec(kind="concept_experience", representation="object", entities=entities)
         html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
         body = html.split("</style>", 1)[1]
-        assert 'class="cev-instances"' in body
+        assert 'class="cev-name-group"' in body
+        assert 'class="cev-name-tag"' in body
+        assert body.count('class="cev-name-tag"') == 2
+        assert ">Red<" in body
+        assert ">Blue<" in body
         assert 'class="cev-cmp-table"' not in body
+        assert body.count('class="cev-card') == 0
+
+    def test_a_single_isolated_property_bearing_entity_still_renders_as_a_card(self):
+        """The one real edge case the new `elif` must NOT capture: exactly
+        one unconnected entity that DOES have properties. The table branch
+        requires `instance_count >= 2`, so this falls through - and because
+        it has real content a name-only tag would silently lose, it must
+        keep rendering as the existing single `.cev-card`, not the new
+        compact list."""
+        entities = [VisualEntity(id="e1", label="Config", properties={"timeout": "30s"})]
+        spec = DiagramSpec(kind="concept_experience", representation="object", entities=entities)
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        body = html.split("</style>", 1)[1]
+        assert body.count('class="cev-card') == 1
+        assert 'class="cev-name-group"' not in body
+
+    def test_template_and_instances_are_unaffected_by_the_names_only_branch(self):
+        """A template + bare-named instances (the classic "a class and its
+        objects" metaphor) must keep rendering every instance as a full
+        `.cev-card`, never the compact name list - the new `elif` requires
+        `not template_entities`, so any spec with a template present should
+        never reach it, even when every instance itself has no properties."""
+        entities = [
+            VisualEntity(id="tmpl", label="Dog", role="template"),
+            VisualEntity(id="i1", label="Rex"),
+            VisualEntity(id="i2", label="Fido"),
+        ]
+        spec = DiagramSpec(kind="concept_experience", representation="object", entities=entities)
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        body = html.split("</style>", 1)[1]
+        assert body.count('class="cev-card') >= 2
+        assert 'class="cev-name-group"' not in body
+
+    def test_names_only_list_handles_a_single_entity_and_a_wrapping_row(self):
+        """0/1/2 entities are covered elsewhere; this locks in a single bare
+        entity (no row-wrap math needed) and a 5-entity list (exercises the
+        multi-row wrap case for both the renderer and, implicitly, the
+        pagination estimate's own per-row accounting)."""
+        one = DiagramSpec(
+            kind="concept_experience", representation="object",
+            entities=[VisualEntity(id="e1", label="Solo")],
+        )
+        html_one = render_concept_experience_html(one, TemplateTheme()).decode("utf-8")
+        body_one = html_one.split("</style>", 1)[1]
+        assert body_one.count('class="cev-name-tag"') == 1
+
+        five = DiagramSpec(
+            kind="concept_experience", representation="object",
+            entities=[VisualEntity(id=f"e{i}", label=f"Item {i}") for i in range(5)],
+        )
+        html_five = render_concept_experience_html(five, TemplateTheme()).decode("utf-8")
+        body_five = html_five.split("</style>", 1)[1]
+        assert body_five.count('class="cev-name-tag"') == 5
+        assert body_five.count('class="cev-card') == 0
+
+    def test_mixed_entities_route_to_the_table_with_a_placeholder_for_bare_ones(self):
+        """Some entities with properties, some genuinely bare - the routing
+        condition is `any(...)`, not `all(...)`, so this must still hit the
+        EXISTING comparison table (never the new names-only list, and never
+        a silent per-entity mix of two different shapes), with the bare
+        entity's missing cells showing the existing "-" placeholder rather
+        than inventing a value or leaving the cell blank."""
+        entities = [
+            VisualEntity(id="e1", label="Canonical Identity", properties={"id": "uuid"}),
+            VisualEntity(id="e2", label="Bare One"),
+        ]
+        spec = DiagramSpec(kind="concept_experience", representation="object", entities=entities)
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        body = html.split("</style>", 1)[1]
+        assert 'class="cev-cmp-table"' in body
+        assert 'class="cev-name-group"' not in body
+        assert body.count('class="cev-card') == 0
+        assert ">Bare One<" in body
+        assert "—" in body  # the existing missing-value placeholder ("—")
+
+    def test_empty_entities_list_does_not_crash_and_renders_nothing_misleading(self):
+        """`_names_only_list_html([])` must return "" (never a bordered
+        group box with nothing inside it), and the overall render must not
+        crash on a spec with zero entities."""
+        assert _names_only_list_html([]) == ""
+        spec = DiagramSpec(kind="concept_experience", representation="object", entities=[])
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        body = html.split("</style>", 1)[1]
+        assert 'class="cev-name-group"' not in body
+        assert 'class="cev-card' not in body
+
+    def test_names_only_list_pixel_estimate_is_smaller_than_the_old_card_row(self):
+        """A regression guard on the matching `_raw_pixel_size` branch: the
+        compact tag list must reserve materially less page height than the
+        flat `.cev-card` row the same entity count used to get - otherwise
+        pagination would silently reserve far more blank space than the new,
+        much shorter shape actually needs."""
+        bare = DiagramSpec(
+            kind="concept_experience", representation="object",
+            entities=[VisualEntity(id=f"e{i}", label=f"Item {i}") for i in range(4)],
+        )
+        card_row = DiagramSpec(
+            kind="concept_experience", representation="object",
+            entities=[VisualEntity(id="tmpl", label="Thing", role="template")]
+            + [VisualEntity(id=f"e{i}", label=f"Item {i}") for i in range(4)],
+        )
+        _, bare_height = estimate_pixel_size(bare)
+        _, card_height = estimate_pixel_size(card_row)
+        assert bare_height < card_height
 
     def test_data_structure_with_relationships_is_completely_unaffected(self):
         """_render_data_structure keeps its own established connector-row
@@ -1722,6 +1838,41 @@ class TestConceptQAStructural:
         ])
         result = await evaluate_concept_experience(spec)
         assert NO_INSTANCE_VARIATION in {i.reason for i in result.issues}
+
+    async def test_a_fully_bare_names_only_instance_list_is_not_treated_as_a_variation_defect(self):
+        """Root-cause fix: before the names-only compact-list renderer
+        existed, a 2+ instance list where EVERY entity has `properties={}`
+        got incidentally rejected here - every empty dict compares equal, so
+        the old unconditional signature check read "0 or 1 distinct
+        signatures found" as "these instances are identical" even though
+        there was never any property content to compare in the first place.
+        That shape now has its own intentional, correctly rendered
+        `_names_only_list_html` output (see concept_experience_renderer.py),
+        so QA must not flag it as a defect - this is a template+bare-
+        instances spec (the "object" case `_names_only_list_html` itself
+        does NOT apply to, see test_template_and_instances_are_unaffected_
+        by_the_names_only_branch - only `_instance_issues`'s own check is
+        under test here)."""
+        spec = _good_metaphor_spec(entities=[
+            VisualEntity(id="t", role="template"),
+            VisualEntity(id="a", role="instance"),
+            VisualEntity(id="b", role="instance"),
+        ])
+        result = await evaluate_concept_experience(spec)
+        assert NO_INSTANCE_VARIATION not in {i.reason for i in result.issues}
+
+    async def test_one_bare_and_one_property_bearing_instance_is_not_a_variation_defect(self):
+        """A mixed instance list (one bare, one with real properties) must
+        not be flagged either - the bare entity has no properties to
+        compare against anything, so it can never be a "duplicate" of the
+        other one."""
+        spec = _good_metaphor_spec(entities=[
+            VisualEntity(id="t", role="template"),
+            VisualEntity(id="a", role="instance"),
+            VisualEntity(id="b", role="instance", properties={"x": "1"}),
+        ])
+        result = await evaluate_concept_experience(spec)
+        assert NO_INSTANCE_VARIATION not in {i.reason for i in result.issues}
 
     async def test_generic_visual_flagged_when_metaphor_missing_for_metaphor_friendly_representation(self):
         spec = _good_metaphor_spec(visual_metaphor="")
@@ -2974,7 +3125,11 @@ class TestHierarchyTreeRenderer:
         body = html.split("</style>", 1)[1]
         assert 'class="cev-tree-link-label"' not in body
 
-    def test_entities_with_no_relationships_fall_back_to_a_flat_row(self):
+    def test_entities_with_no_relationships_fall_back_to_a_compact_name_list(self):
+        """Bare entities (no properties) with no relationships at all no
+        longer fall back to a flat `.cev-card` row - they get the same
+        compact `_names_only_list_html` group `_render_object`'s matching
+        branch uses (see that side's test of the same shape)."""
         spec = DiagramSpec(
             kind="concept_experience", representation="hierarchy",
             entities=[VisualEntity(id="a", label="A"), VisualEntity(id="b", label="B")],
@@ -2983,6 +3138,28 @@ class TestHierarchyTreeRenderer:
         body = html.split("</style>", 1)[1]
         assert 'class="cev-tree"' not in body
         assert 'class="cev-instances"' in body
+        assert 'class="cev-name-group"' in body
+        assert body.count('class="cev-name-tag"') == 2
+        assert body.count('class="cev-card') == 0
+
+    def test_property_bearing_entities_with_no_relationships_still_get_the_card_row(self):
+        """The same fallback, but with at least one entity carrying a real
+        property - no table option exists on this side (out of scope, see
+        the plan's "Known limitations"), so this must keep today's existing
+        flat `.cev-card` row exactly as before."""
+        spec = DiagramSpec(
+            kind="concept_experience", representation="hierarchy",
+            entities=[
+                VisualEntity(id="a", label="A", properties={"k": "v"}),
+                VisualEntity(id="b", label="B"),
+            ],
+        )
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        body = html.split("</style>", 1)[1]
+        assert 'class="cev-tree"' not in body
+        assert 'class="cev-instances"' in body
+        assert body.count('class="cev-card') == 2
+        assert 'class="cev-name-group"' not in body
 
     def test_a_pure_single_chain_hierarchy_renders_as_a_flowing_row_not_a_tall_vertical_stack(self):
         """A real, confirmed case: a 7-layer OSI-model-style hierarchy

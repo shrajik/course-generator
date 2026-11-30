@@ -68,6 +68,23 @@ def _normalise(text: str) -> str:
 # --- prompt brief ------------------------------------------------------------
 
 
+def sme_verification_brief() -> str:
+    """SME-verification flagging - genuinely unconditional, never gated
+    behind ADDIE being selected (unlike the rest of `design_model_brief`
+    below). Root-cause fix for a real, confirmed bug: the Create Course
+    screen's own "Always on" card promises this runs "on every deliverable
+    regardless of the choices above" and marks it "Not configurable" - but
+    it used to live entirely inside ADDIE's own branch of
+    `design_model_brief`, so it silently never fired for any course that
+    didn't select ADDIE in the (separate, optional) Instructional Design
+    Models panel. See `design_issues` below for the matching, now also
+    unconditional, reviewer-side check."""
+    return (
+        "SME VERIFICATION - flag every technical claim, code sample and procedure for "
+        "subject-matter-expert verification, in a callout titled SME verification."
+    )
+
+
 def design_model_brief(design: DesignModels | None, *, bloom_already_stated: bool = False) -> str:
     """Rules for the selected models, or "" when none is selected.
 
@@ -96,8 +113,6 @@ def design_model_brief(design: DesignModels | None, *, bloom_already_stated: boo
             '[do X]", one per task, and map every chapter to the objectives it serves. ' + bloom_note,
             "- Development: whenever supporting media would teach better than text (video, "
             "diagram, simulation), flag that need instead of describing it in prose alone.",
-            "- Development: flag every technical claim, code sample and procedure for "
-            "subject-matter-expert verification, in a callout titled SME verification.",
             "- ADDIE is how the course was PLANNED, not something the reader is being taught: the "
             "performance gap, audience profile and task list belong in the course summary only, "
             "stated briefly there and never expanded into their own chapter. A real, confirmed "
@@ -200,9 +215,8 @@ def _objective_verb(text: str) -> str:
 
 
 def design_issues(blocks: list[Block], design: DesignModels | None) -> list[ReviewIssue]:
-    """Deterministic checks for the selected models. [] when none is selected."""
-    if design is None or not design.models:
-        return []
+    """Deterministic checks for the selected models, plus the always-on SME
+    verification check below - never gated on any model being selected."""
     issues: list[ReviewIssue] = []
 
     def add(severity: str, category: str, index: int, description: str, suggestion: str) -> None:
@@ -215,6 +229,18 @@ def design_issues(blocks: list[Block], design: DesignModels | None) -> list[Revi
                 suggestion=suggestion,
             )
         )
+
+    # Unconditional - see sme_verification_brief()'s own docstring for why
+    # this must never be gated behind ADDIE (or any model) being selected.
+    has_code = any(b.type in {BlockType.CODE, BlockType.CODE_CELL} for b in blocks)
+    flagged = any("sme verification" in block_text(b).casefold() for b in blocks)
+    if has_code and not flagged:
+        add("minor", "sme_verification", -1,
+            "Code or technical procedures are present with no SME verification flag.",
+            "Add a callout titled SME verification listing the claims, code and procedures to verify.")
+
+    if design is None or not design.models:
+        return issues
 
     if design.has("gagne"):
         wanted = gagne_events(design)
@@ -247,14 +273,6 @@ def design_issues(blocks: list[Block], design: DesignModels | None) -> list[Revi
         if "open question" not in joined.casefold():
             add("major", "sam", -1, "No specific open questions for the reviewer.",
                 "End with a callout of open questions about tone, depth, structure and activity type.")
-
-    if design.has("addie"):
-        has_code = any(b.type in {BlockType.CODE, BlockType.CODE_CELL} for b in blocks)
-        flagged = any("sme verification" in block_text(b).casefold() for b in blocks)
-        if has_code and not flagged:
-            add("minor", "addie", -1,
-                "Code or technical procedures are present with no SME verification flag.",
-                "Add a callout titled SME verification listing the claims, code and procedures to verify.")
 
     if design.has("bloom") or design.has("addie"):
         for index, block in enumerate(blocks):

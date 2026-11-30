@@ -22,6 +22,8 @@ one-off tool.
 from __future__ import annotations
 
 import os
+import re
+from collections import Counter
 from io import BytesIO
 from pathlib import Path
 
@@ -33,11 +35,32 @@ from pptx.util import Emu, Pt
 
 from app.core.errors import RenderError
 from app.core.logging import get_logger
+from app.render.html_renderer import STATIC_DIR, strip_jargon
 from app.schemas.blocks import BlockType
 from app.schemas.document import Block, CourseDocument, Page
 from app.services.storage_service import StorageService, get_storage
 
 log = get_logger(__name__)
+
+_KATEX_DIR = STATIC_DIR / "katex"
+
+
+def _katex_file_uri(*parts: str) -> str:
+    return (_KATEX_DIR / Path(*parts)).resolve().as_uri()
+
+
+# Same delimiter set course.html.j2's own client-side `renderMathInElement`
+# call uses for the PDF path (see that template's own comment) - a text run
+# containing any of these is LaTeX math a .pptx cannot typeset natively (no
+# OOXML math-object API in python-pptx), so it is rasterised via the exact
+# same KaTeX assets instead of being inserted as raw, unrendered source text.
+_MATH_SPAN_RE = re.compile(
+    r"\$\$(?:.|\n)+?\$\$|\$[^$\n]+?\$|\\\[(?:.|\n)+?\\\]|\\\((?:.|\n)+?\\\)"
+)
+
+
+def _contains_math(text: str) -> bool:
+    return bool(text) and bool(_MATH_SPAN_RE.search(text))
 
 # 96 CSS px (the document's own coordinate system, see schemas/document.py's
 # PAGE_WIDTH/PAGE_HEIGHT) = 1 inch = 914400 EMU, so 1 px = 9525 EMU. The same
@@ -139,6 +162,121 @@ class PptxService:
             finally:
                 await browser.close()
 
+    @staticmethod
+    def _escape_html(text: str) -> str:
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    async def _rasterize_math_text(
+        self,
+        block: Block,
+        paragraphs: list[tuple[str, dict]],
+        *,
+        default_size: float,
+        default_bold: bool,
+    ) -> bytes | None:
+        """Render `paragraphs` - the exact same (text, overrides) list
+        `_add_textbox` would otherwise turn into native pptx paragraphs -
+        as one PNG via the same client-side KaTeX pipeline the PDF path
+        already uses (see course.html.j2's own comment on
+        `renderMathInElement`). A .pptx has no equation-object API
+        python-pptx exposes, so any text containing LaTeX math ($...$,
+        $$...$$, \\(...\\), \\[...\\]) would otherwise reach the slide as
+        raw, unrendered source text - a real, confirmed defect this closes.
+        Scoped to the ordinary rich-text path only (`_add_textbox`'s own
+        caller already excludes code blocks, where a literal `$` or `\\(`
+        is code, never math); a table cell's own text is out of scope -
+        no math was ever observed there in practice."""
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError as exc:  # pragma: no cover
+            raise RenderError(
+                "Playwright is not installed - cannot rasterise LaTeX math for PPTX export"
+            ) from exc
+
+        style = block.style
+        font_name = style.font_family or _DEFAULT_FONT
+        color = f"#{(style.color or _DEFAULT_TEXT_COLOR).lstrip('#')}"
+        width_px = max(1, int(round(block.layout.width)))
+        base_size = style.font_size or default_size
+        line_height = style.line_height or 1.3
+
+        lines_html: list[str] = []
+        for text, overrides in paragraphs:
+            size = overrides.get("size", base_size)
+            bold = overrides.get(
+                "bold", default_bold or bool(style.font_weight and style.font_weight >= 600)
+            )
+            italic = overrides.get("italic", bool(style.italic))
+            prefix = "•  " if overrides.get("bullet") else ""
+            lines_html.append(
+                f'<p style="margin:0 0 6px 0;font-size:{size}px;'
+                f'font-weight:{700 if bold else 400};'
+                f'font-style:{"italic" if italic else "normal"};">'
+                f"{self._escape_html(prefix + text)}</p>"
+            )
+
+        html = f"""<!doctype html><html><head>
+<link rel="stylesheet" href="{_katex_file_uri('katex.min.css')}">
+<style>
+html,body{{margin:0;padding:0;background:transparent;}}
+#content{{width:{width_px}px;font-family:{font_name}, sans-serif;color:{color};line-height:{line_height};}}
+</style></head><body>
+<div id="content">{"".join(lines_html)}</div>
+<script src="{_katex_file_uri('katex.min.js')}"></script>
+<script src="{_katex_file_uri('auto-render.min.js')}"></script>
+<script src="{_katex_file_uri('mhchem.min.js')}"></script>
+<script>
+(function () {{
+  try {{
+    window.renderMathInElement(document.getElementById('content'), {{
+      delimiters: [
+        {{ left: "$$", right: "$$", display: true }},
+        {{ left: "$", right: "$", display: false }},
+        {{ left: "\\\\[", right: "\\\\]", display: true }},
+        {{ left: "\\\\(", right: "\\\\)", display: false }}
+      ],
+      throwOnError: false
+    }});
+  }} finally {{
+    window.__mathRendered = true;
+  }}
+}})();
+</script>
+</body></html>"""
+
+        launch_kwargs: dict[str, object] = {"args": ["--no-sandbox"]}
+        executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+        if executable:
+            launch_kwargs["executable_path"] = executable
+
+        # Written to a real file and navigated to via `page.goto(file://...)`
+        # - not `page.set_content()` - on purpose: Chromium's own "not
+        # allowed to load local resource" restriction blocks a `file://`
+        # script/stylesheet (the KaTeX assets) from a page that was never
+        # itself given a `file://` origin, which `set_content()` never
+        # does. `pdf_service.py` already writes its HTML to disk and
+        # navigates to it for exactly this reason - this mirrors that
+        # proven pattern rather than inventing a second one.
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".html", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(html)
+            html_path = Path(handle.name)
+        try:
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(**launch_kwargs)
+                try:
+                    page = await browser.new_page(viewport={"width": width_px, "height": 50})
+                    await page.goto(html_path.resolve().as_uri(), wait_until="load")
+                    await page.wait_for_function("window.__mathRendered === true", timeout=5000)
+                    return await page.locator("#content").screenshot(type="png", omit_background=True)
+                finally:
+                    await browser.close()
+        finally:
+            html_path.unlink(missing_ok=True)
+
     async def _image_bytes_for(
         self, course_id: str, path: str, width_px: float, height_px: float
     ) -> bytes | None:
@@ -155,7 +293,7 @@ class PptxService:
 
     # --- text helpers ---------------------------------------------------------
 
-    def _add_textbox(
+    async def _add_textbox(
         self,
         slide,
         block: Block,
@@ -176,7 +314,31 @@ class PptxService:
         (`style.border_radius`) or a fill colour is supplied - a plain
         python-pptx text box is a dedicated placeholder type with no
         line/fill/corner-rounding of its own, so getting either requires a
-        genuine shape underneath it."""
+        genuine shape underneath it.
+
+        Root-cause fix for a real, confirmed bug: when ANY paragraph here
+        contains LaTeX math, this whole box is rasterised via
+        `_rasterize_math_text` instead of built as native pptx text runs -
+        a .pptx has no equation-object API to typeset it otherwise, so the
+        raw `$...$` source would reach the slide as literal, unrendered
+        text. Code blocks never reach this (see `_add_block`'s CODE/
+        CODE_CELL branch, which calls `_add_textbox` directly without
+        going through the math check - a literal `$` or `\\(` in code is
+        code, never math)."""
+        if block.type not in (BlockType.CODE, BlockType.CODE_CELL) and any(
+            _contains_math(text) for text, _ in paragraphs
+        ):
+            image_bytes = await self._rasterize_math_text(
+                block, paragraphs, default_size=default_size, default_bold=default_bold
+            )
+            if image_bytes is not None:
+                from PIL import Image
+
+                left, top = _emu(block.layout.x), _emu(block.layout.y)
+                with Image.open(BytesIO(image_bytes)) as rendered:
+                    width, height = _emu(rendered.width), _emu(rendered.height)
+                return slide.shapes.add_picture(BytesIO(image_bytes), left, top, width, height)
+
         style = block.style
         rounded = force_rounded or bool(style.border_radius)
         width, height = _emu(block.layout.width), _emu(max(block.layout.height, 20))
@@ -220,7 +382,7 @@ class PptxService:
                 _set_letter_spacing(run, style.letter_spacing)
         return box
 
-    def _add_card_block(self, slide, block: Block, paragraphs: list[tuple[str, dict]]):
+    async def _add_card_block(self, slide, block: Block, paragraphs: list[tuple[str, dict]]):
         """Quiz/exercise/case_study/challenge have no native OOXML or
         interactive-widget equivalent (and VBA macros are explicitly out of
         scope - a real security/compatibility risk, not a style choice) -
@@ -230,21 +392,31 @@ class PptxService:
         fill, label, accent_hex = _CARD_STYLES[block.type]
         accent = _hex_to_rgb(accent_hex)
         labelled = [(label, {"bold": True, "size": 11.0, "color": accent})] + paragraphs
-        return self._add_textbox(slide, block, labelled, fill=fill, force_rounded=True)
+        return await self._add_textbox(slide, block, labelled, fill=fill, force_rounded=True)
 
     # --- per-block-type renderers --------------------------------------------
 
     async def _add_block(self, slide, document: CourseDocument, block: Block) -> None:
-        content = block.content
+        # Root-cause fix for a real, confirmed bug: a `<jargon term="...">...
+        # </jargon>` tag (the interactive course player's own tappable-term
+        # marker - see strip_jargon's docstring) is content, so it stays in
+        # the stored Course Document; the PDF path (html_renderer.py) already
+        # strips it at its own render boundary for exactly that reason, but
+        # this exporter read `block.content` raw, so the literal markup -
+        # including the malformed `</jargon}` typo strip_jargon already
+        # defends against - rendered as visible garbage text on every
+        # affected slide. Stripped once here, the same way, rather than
+        # mutating the stored block.
+        content = strip_jargon(block.content)
         btype = block.type
 
         if btype == BlockType.HEADING:
             level = int(content.get("level") or 2)
             size = {1: 30.0, 2: 24.0, 3: 20.0, 4: 17.0}.get(level, 20.0)
-            self._add_textbox(slide, block, [(content.get("text", ""), {})], default_size=size, default_bold=True)
+            await self._add_textbox(slide, block, [(content.get("text", ""), {})], default_size=size, default_bold=True)
 
         elif btype == BlockType.PARAGRAPH:
-            self._add_textbox(slide, block, [(content.get("text", ""), {})])
+            await self._add_textbox(slide, block, [(content.get("text", ""), {})])
 
         elif btype == BlockType.IMAGE:
             await self._add_image_block(slide, document, block)
@@ -254,22 +426,22 @@ class PptxService:
             attribution = content.get("attribution")
             if attribution:
                 paras.append((f"— {attribution}", {"italic": True, "size": (block.style.font_size or 16.0) * 0.85}))
-            self._add_textbox(slide, block, paras)
+            await self._add_textbox(slide, block, paras)
 
         elif btype == BlockType.CALLOUT:
             title = content.get("title") or content.get("variant", "Note").replace("_", " ").title()
-            self._add_callout_box(slide, block, title, [content.get("text", "")])
+            await self._add_callout_box(slide, block, title, [content.get("text", "")])
 
         elif btype == BlockType.TIP:
-            self._add_callout_box(slide, block, content.get("title", "Pro Tip"), [content.get("text", "")])
+            await self._add_callout_box(slide, block, content.get("title", "Pro Tip"), [content.get("text", "")])
 
         elif btype == BlockType.WARNING:
-            self._add_callout_box(slide, block, content.get("title", "Common Mistake"), [content.get("text", "")])
+            await self._add_callout_box(slide, block, content.get("title", "Common Mistake"), [content.get("text", "")])
 
         elif btype == BlockType.SUMMARY:
             lines = [f"✓ {t}" for t in content.get("key_takeaways", [])]
             lines += [f"→ {t}" for t in content.get("next_steps", [])]
-            self._add_callout_box(slide, block, content.get("title", "Summary"), lines or [""])
+            await self._add_callout_box(slide, block, content.get("title", "Summary"), lines or [""])
 
         elif btype in _LIST_BLOCK_TYPES:
             title = content.get("title", "")
@@ -280,7 +452,7 @@ class PptxService:
             if content.get("intro"):
                 paras.append((content["intro"], {}))
             paras += [(item, {"bullet": True}) for item in items]
-            self._add_textbox(slide, block, paras or [("", {})])
+            await self._add_textbox(slide, block, paras or [("", {})])
 
         elif btype == BlockType.STORY:
             paras = []
@@ -289,7 +461,7 @@ class PptxService:
             paras.append((content.get("text", ""), {}))
             if content.get("takeaway"):
                 paras.append((f"Takeaway: {content['takeaway']}", {"italic": True}))
-            self._add_textbox(slide, block, paras)
+            await self._add_textbox(slide, block, paras)
 
         elif btype == BlockType.CASE_STUDY:
             paras = [(content.get("title", "Case Study"), {"bold": True})]
@@ -300,14 +472,14 @@ class PptxService:
                 paras.append((action, {"bullet": True}))
             for lesson in content.get("lessons", []):
                 paras.append((f"Lesson: {lesson}", {"bullet": True}))
-            self._add_card_block(slide, block, paras)
+            await self._add_card_block(slide, block, paras)
 
         elif btype in (BlockType.EXERCISE, BlockType.CHALLENGE):
             paras = [(content.get("title", "Exercise"), {"bold": True}), (content.get("instructions", ""), {})]
             paras += [(step, {"bullet": True}) for step in content.get("steps", [])]
             if content.get("expected_outcome"):
                 paras.append((f"Expected outcome: {content['expected_outcome']}", {"italic": True}))
-            self._add_card_block(slide, block, paras)
+            await self._add_card_block(slide, block, paras)
 
         elif btype == BlockType.QUIZ:
             paras = [(content.get("title", "Knowledge Check"), {"bold": True})]
@@ -317,14 +489,14 @@ class PptxService:
                     paras.append((option, {"bullet": True}))
                 if question.get("answer"):
                     paras.append((f"Answer: {question['answer']}", {"italic": True}))
-            self._add_card_block(slide, block, paras)
+            await self._add_card_block(slide, block, paras)
 
         elif btype in (BlockType.CODE, BlockType.CODE_CELL):
             code = content.get("code", "")
             code_color = _hex_to_rgb(_CODE_CARD_TEXT)
             lines: list[tuple[str, dict]] = [("CODE", {"bold": True, "size": 11.0, "color": code_color})]
             lines += [(line or " ", {"color": code_color}) for line in code.splitlines()] or [("", {"color": code_color})]
-            box = self._add_textbox(slide, block, lines, default_size=12.0, fill=_CODE_CARD_FILL)
+            box = await self._add_textbox(slide, block, lines, default_size=12.0, fill=_CODE_CARD_FILL)
             for para in box.text_frame.paragraphs:
                 for run in para.runs:
                     run.font.name = "Consolas"
@@ -345,18 +517,22 @@ class PptxService:
             # text rather than being silently dropped or crashing the export.
             preview = block.text_preview()
             if preview:
-                self._add_textbox(slide, block, [(preview, {})])
+                await self._add_textbox(slide, block, [(preview, {})])
 
-    def _add_callout_box(self, slide, block: Block, title: str, lines: list[str]) -> None:
+    async def _add_callout_box(self, slide, block: Block, title: str, lines: list[str]) -> None:
         paras: list[tuple[str, dict]] = [(title, {"bold": True, "size": (block.style.font_size or 16.0) + 1})]
         paras += [(line, {}) for line in lines]
-        box = self._add_textbox(
+        box = await self._add_textbox(
             slide, block, paras, fill=block.style.background or "F2F2F2", force_rounded=True
         )
-        box.text_frame.margin_left = Pt(10)
-        box.text_frame.margin_right = Pt(10)
-        box.text_frame.margin_top = Pt(6)
-        box.text_frame.margin_bottom = Pt(6)
+        # A math-containing callout rasterises to a picture (see
+        # `_add_textbox`'s own math check) - a picture shape has no text
+        # frame/margins to set, and its PNG already has no extra padding.
+        if box.has_text_frame:
+            box.text_frame.margin_left = Pt(10)
+            box.text_frame.margin_right = Pt(10)
+            box.text_frame.margin_top = Pt(6)
+            box.text_frame.margin_bottom = Pt(6)
 
     def _add_table_block(self, slide, block: Block) -> None:
         content = block.content
@@ -436,32 +612,66 @@ class PptxService:
     def _slide_size(self, document: CourseDocument) -> tuple[float, float]:
         """A single .pptx has exactly one global slide size - unlike PDF
         pages, which can each grow independently (see print.py's own
-        per-page fitting), every slide here must share one canvas. Using
-        only page 1's size was a real bug: a later page that grew taller
-        during print-fit (the same NEAR_FIT_TOLERANCE/overflow case
-        layout.py already handles for PDF) would have its own shapes
-        extend past that smaller global slide's bottom edge. Taking the
-        max width/height actually used by ANY page guarantees no block on
-        any page can ever overflow the shared canvas - a shorter page
-        just has blank space below its own content, which is a correct,
-        harmless tradeoff, not a new defect."""
+        per-page fitting), every slide here must share one canvas.
+
+        Root-cause fix for a real, confirmed bug: this used to take the
+        MAX width/height used by ANY page, reasoning that a shorter page
+        would just get harmless blank space below its content. That
+        holds for the modest, expected case (a last page that's naturally
+        a little short) - it does not hold for a page that genuinely
+        overflowed far past a normal page's height (print-fit's own "let
+        the CSS grow the box" allowance for an unsplittable block, see
+        layout.py). One such page is enough to stretch the shared canvas
+        to an extreme, tall-and-narrow aspect ratio - confirmed on a real
+        exported deck: 8.27in x 15.15in (ratio 0.55), far taller than
+        even an A4 page - which does not make the outlier page "fit
+        better"; it makes every OTHER, normal page render as a tiny
+        sliver of content at the top of a mostly blank, badly
+        proportioned canvas. The shared canvas is now the MODE (most
+        common size) - the shape this course's pages actually,
+        overwhelmingly use - and `_add_page` scales down the rare
+        outlier page's own blocks to fit it instead, so one unusual page
+        can no longer distort every normal slide in the deck."""
         if document.pages:
-            width = max(page.size.width for page in document.pages)
-            height = max(page.size.height for page in document.pages)
-            return width, height
+            widths = Counter(page.size.width for page in document.pages)
+            heights = Counter(page.size.height for page in document.pages)
+            return widths.most_common(1)[0][0], heights.most_common(1)[0][0]
         from app.schemas.document import PAGE_HEIGHT, PAGE_WIDTH
 
         return PAGE_WIDTH, PAGE_HEIGHT
 
-    async def _add_page(self, prs: Presentation, document: CourseDocument, page: Page) -> None:
+    @staticmethod
+    def _scaled_block(block: Block, scale: float) -> Block:
+        """A copy of `block` with its own layout (and font size, so text
+        keeps the same visual proportion to its now-smaller box) scaled
+        down - never mutates the original, which the caller's next page
+        (or the stored document) may still need at full size."""
+        scaled = block.model_copy(deep=True)
+        scaled.layout.x *= scale
+        scaled.layout.y *= scale
+        scaled.layout.width *= scale
+        scaled.layout.height *= scale
+        if scaled.style.font_size:
+            scaled.style.font_size *= scale
+        return scaled
+
+    async def _add_page(
+        self, prs: Presentation, document: CourseDocument, page: Page, canvas: tuple[float, float]
+    ) -> None:
+        canvas_width, canvas_height = canvas
         blank_layout = prs.slide_layouts[6]  # the standard "blank" built-in layout
         slide = prs.slides.add_slide(blank_layout)
         if page.background:
             slide.background.fill.solid()
             slide.background.fill.fore_color.rgb = _hex_to_rgb(page.background, "FFFFFF")
+        # This page is the rare outlier the shared canvas (see
+        # `_slide_size`) wasn't sized for - scale its own blocks down to
+        # fit rather than letting them run off the slide uncropped.
+        scale = min(1.0, canvas_width / page.size.width, canvas_height / page.size.height)
         for block in page.blocks:
             try:
-                await self._add_block(slide, document, block)
+                placed = self._scaled_block(block, scale) if scale < 1.0 else block
+                await self._add_block(slide, document, placed)
             except Exception as exc:  # noqa: BLE001 - one malformed block must
                 # never take down the whole export; every other page/block
                 # still needs to export successfully.
@@ -472,12 +682,12 @@ class PptxService:
 
     async def export_pptx(self, document: CourseDocument) -> bytes:
         prs = Presentation()
-        width_px, height_px = self._slide_size(document)
-        prs.slide_width = _emu(width_px)
-        prs.slide_height = _emu(height_px)
+        canvas = self._slide_size(document)
+        prs.slide_width = _emu(canvas[0])
+        prs.slide_height = _emu(canvas[1])
 
         for page in document.pages:
-            await self._add_page(prs, document, page)
+            await self._add_page(prs, document, page, canvas)
 
         buffer = BytesIO()
         prs.save(buffer)

@@ -348,8 +348,20 @@ def _instance_issues(spec: DiagramSpec, representation: str) -> list[DiagramQAIs
             "compare real examples.",
         ))
     else:
-        signatures = {tuple(sorted(e.properties.items())) for e in instances}
-        if len(signatures) < len(instances):
+        # Root-cause fix (names-only rendering, see concept_experience_
+        # renderer._names_only_list_html and the plan at
+        # linear-wobbling-puppy.md): a names-only instance list (every
+        # `properties` dict empty) is now an intentional, properly rendered
+        # shape - a compact tag list, not a defect - so it must not be
+        # judged against this check at all. Comparing signatures only among
+        # entities that actually HAVE properties keeps this check's real
+        # purpose (catch genuinely duplicated property *content*, as in
+        # test_identical_instance_properties_are_caught) without incidentally
+        # rejecting every bare list on the unrelated grounds that several
+        # empty dicts happen to be "identical".
+        with_properties = [e for e in instances if e.properties]
+        signatures = {tuple(sorted(e.properties.items())) for e in with_properties}
+        if len(with_properties) >= 2 and len(signatures) < len(with_properties):
             issues.append(DiagramQAIssue(
                 NO_INSTANCE_VARIATION,
                 "Two or more instance entities have identical property values - give each a "

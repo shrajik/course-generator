@@ -182,6 +182,18 @@ def test_addie_wants_code_flagged_for_sme_verification():
     assert design_issues(code, design) == []
 
 
+def test_sme_verification_is_flagged_even_with_no_design_model_selected():
+    """Root-cause fix (real, confirmed bug): the Create Course screen's own
+    "Always on" card claims SME verification runs on every deliverable,
+    "Not configurable" - but it used to be entirely inside ADDIE's branch,
+    so courses that never selected ADDIE never got this check at all."""
+    code = [_block(BlockType.CODE, code="print(1)", language="python")]
+    assert design_issues(code, None)
+    assert design_issues(code, DesignModels(models=["gagne"]))
+    code.append(_block(BlockType.CALLOUT, title="SME verification", text="Verify the sample."))
+    assert design_issues(code, None) == []
+
+
 def test_bloom_flags_verbs_outside_the_approved_bank():
     design = DesignModels(models=["bloom"])
     bad = [_block(BlockType.LEARNING_OBJECTIVES, items=["Learners will be able to ponder the pipeline."])]

@@ -19,8 +19,8 @@ from app.schemas.course import CourseInput, ImproveTocRequest
 from app.schemas.document import Block
 from app.schemas.research import ChapterResearch
 from app.schemas.review import ChapterReview
-from app.course.design_models import design_model_brief
-from app.course.pedagogy import learner_brief, pedagogy_rules_brief
+from app.course.design_models import design_model_brief, sme_verification_brief
+from app.course.pedagogy import information_mapping_brief, learner_brief, pedagogy_rules_brief
 from app.course.style_guide import style_guide_brief
 from app.course.templates.blueprint.brief import blueprint_brief
 from app.schemas.template import CourseTemplate
@@ -111,10 +111,14 @@ def _appended(section: str) -> str:
 
 
 def _rules_brief(course_input: CourseInput) -> str:
-    """Methodology rules; an explicit style guide replaces the default writing rules."""
-    return pedagogy_rules_brief(
+    """Methodology rules; an explicit style guide replaces the default writing
+    rules. `information_mapping_brief()` is unconditional - see its own
+    docstring - so it is prepended here regardless of `learner_profile`,
+    every place `_rules_brief` is used (writer/reviewer/revision)."""
+    rules = pedagogy_rules_brief(
         course_input.learner_profile, include_writing_style=course_input.style_guide is None
     )
+    return f"{information_mapping_brief()}\n\n{rules}" if rules else information_mapping_brief()
 
 
 def _style_brief(course_input: CourseInput) -> str:
@@ -172,11 +176,16 @@ def _brief_details_brief(course_input: CourseInput) -> str:
 
 
 def _design_brief(course_input: CourseInput) -> str:
-    """Rules for the selected instructional-design models ("" when none is)."""
-    return design_model_brief(
+    """Rules for the selected instructional-design models, plus the
+    unconditional SME-verification instruction - see
+    `sme_verification_brief`'s own docstring for why that one is never
+    gated on a model being selected, unlike everything else here."""
+    models_brief = design_model_brief(
         course_input.design_models,
         bloom_already_stated=course_input.learner_profile is not None,
     )
+    sme_brief = sme_verification_brief()
+    return f"{sme_brief}\n\n{models_brief}" if models_brief else sme_brief
 
 
 def code_cell_guidance(template: CourseTemplate) -> str:
@@ -751,22 +760,23 @@ How to produce blocks:
   system comparison, regardless of how many columns it has.
   One further exception to the "comparison" rule just above, for the SAME
   reason it exists (concept_experience's own entity-card renderer cannot
-  show this content either, and neither can a plain `comparison` card grid):
-  an ELECTRICAL CIRCUIT TOPOLOGY comparison - which specific components tie
-  to which SHARED nodes (series vs. parallel reductions, valid vs. invalid
-  simplifications, a bridge/Wheatstone network, a Thevenin/Norton
-  equivalent) - gets `diagram_kind: circuit_schematic`, never `comparison`.
-  A real, confirmed complaint about exactly this: "Series vs Parallel -
-  Valid and Invalid Reductions" shipped as four rectangular text cards
-  describing each case in prose, because `comparison` was the only kind that
-  existed for a multi-case comparison - it cannot draw an actual wire, so it
-  can only ever describe a circuit's topology in words, never show it. The
-  real test a circuit comparison needs to pass that a words-only card
-  cannot: can a reader SEE that two components land on the identical two
-  nodes (valid parallel) versus two visually-similar-but-different nodes
-  (invalid)? If the content's whole point is that visual distinction,
-  `comparison`'s prose-only cards cannot make it, so it is not a fit here
-  even though it technically is still "a comparison". Build it as one
+  show this content either, and neither can `comparison`'s own table -
+  a table cell holds text, never an actual wire): an ELECTRICAL CIRCUIT
+  TOPOLOGY comparison - which specific components tie to which SHARED
+  nodes (series vs. parallel reductions, valid vs. invalid simplifications,
+  a bridge/Wheatstone network, a Thevenin/Norton equivalent) - gets
+  `diagram_kind: circuit_schematic`, never `comparison`. A real, confirmed
+  complaint about exactly this: "Series vs Parallel - Valid and Invalid
+  Reductions" shipped as four rectangular text cards describing each case
+  in prose (comparison's old, now-replaced card-grid rendering), because
+  no kind at the time could draw an actual wire, so it could only ever
+  describe a circuit's topology in words, never show it. The real test a
+  circuit comparison needs to pass that a table cell cannot: can a reader
+  SEE that two components land on the identical two nodes (valid parallel)
+  versus two visually-similar-but-different nodes (invalid)? If the
+  content's whole point is that visual distinction, `comparison`'s
+  text-only table cells cannot make it, so it is not a fit here even
+  though it technically is still "a comparison". Build it as one
   `DiagramNode` per electrical junction (`id` unique per node ACROSS THE
   WHOLE SPEC, even across different panels/scenarios - never reuse a short
   id like "a"/"b" in two different panels, since nothing else scopes an
@@ -813,7 +823,7 @@ How to produce blocks:
   many things connected to many others (network_mesh), a parent/child
   breakdown (hierarchy), tiers stacked in a fixed order (layered_diagram) -
   pick THAT shape instead and let its own structure carry the comparison,
-  never flatten it into `comparison` cards merely because two or more
+  never flatten it into `comparison`'s table merely because two or more
   things are being set side by side. `comparison` describing the content
   correctly in English ("comparing X to Y") is not the same as it being
   the right SHAPE - ask whether a reader needs to see how the pieces
@@ -1012,9 +1022,9 @@ How to produce blocks:
     for "which external resource maps to which topic, with a coverage
     badge per pairing" was requested as concept_map and produced zero
     usable nodes/edges, because there is no actual relationship to label,
-    only a flat lookup. That shape is `diagram_kind: comparison` (one card
-    per item, its matched counterpart and rating as plain fields on the
-    card) instead.
+    only a flat lookup. That shape is `diagram_kind: comparison` (renders
+    as a real table - one column per item, its matched counterpart and
+    rating as rows/criteria) instead.
   * `diagram_kind: hierarchy` for a strict parent/child breakdown, and
     `diagram_kind: comparison` for two or more things compared side by side.
   * `diagram_kind: pyramid` for LEVELS of importance/priority/foundation
@@ -1968,6 +1978,39 @@ Rules:
   other new image block, and the existing picture (if the old block
   already was one) is simply discarded along with it, like any other
   block replacement.
+- To turn an EXISTING image/diagram block into a DIFFERENT block TYPE
+  entirely (e.g. "convert this comparison diagram into a table", "make
+  this a plain list instead") - the destination is NOT an image, so use
+  `replace_block` with that destination type's own content shape
+  (`table`: `caption`/`columns`/`rows`; `list`: `items`; etc. - never
+  `replace_image`, which only ever produces another image). Emit ONLY
+  `replace_block` for this block - never ALSO emit a `replace_image` for
+  the same block in the same patch "just in case"; `apply_patch` applies
+  operations in order and a `replace_image` against a block a preceding
+  op in the SAME patch already turned into a non-image type is rejected
+  outright ("block is {{type}}, not an image"), which is wasted, confusing
+  noise in the applied/rejected counts the user sees, not a harmless
+  belt-and-suspenders move.
+  CONTENT FIDELITY is the whole point of this conversion - a reader asked
+  for the SAME facts in a clearer shape, not new or different ones. If the
+  selected block's own `content.spec` holds a structured spec (nodes/
+  edges with real labels, or entities with real properties - the
+  generation pipeline persists this on every diagram/concept_experience
+  block), TRANSCRIBE those exact labels/values verbatim into the new
+  block - never paraphrase, summarise, drop, merge, or invent a fact
+  that isn't literally present in `spec`. For a `diagram_kind:
+  "comparison"` spec specifically: its `nodes` are already shaped for
+  exactly this - each node's `label` is one column header, and the union
+  of every node's `properties` keys (not `detail`) is the row set, each
+  row's cell being that node's own `properties` value for that key (or
+  blank if that node never set it) - a `table` conversion of this spec is
+  a direct, mechanical transcription, never a re-summarisation. If
+  `content.spec` is absent (an older block from before this field
+  existed) and the block's `caption`/`expected_labels`/`prompt` don't give
+  enough real, specific detail to faithfully fill every column/row, say so
+  plainly in `reasoning` and still produce your best-effort transcription
+  from whatever real text IS available - never pad gaps with generic,
+  plausible-sounding filler presented as if it were real source content.
 - update_style may only set presentation keys: font_size, font_weight, color,
   background, align, italic, padding, border_radius, border_color, line_height.
 - Never invent a block_id. Use only ids that appear in the context below.

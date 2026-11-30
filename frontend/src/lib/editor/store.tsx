@@ -214,6 +214,10 @@ export interface EditorApi extends EditorState {
   /** Mutations. `transient` skips the history entry (drag in progress). */
   updateContentPath: (blockId: string, path: string, value: unknown) => void;
   updateContent: (blockId: string, patch: Record<string, unknown>) => void;
+  /** Replaces a block entirely (type/content/style/layout) with an
+   * authoritative copy, keeping its id - see its own doc comment for why
+   * this exists separately from `updateContent`. */
+  replaceBlock: (blockId: string, block: Block) => void;
   updateStyle: (blockId: string, patch: BlockStyle) => void;
   updateLayout: (blockId: string, patch: Partial<BlockLayout>, transient?: boolean) => void;
   /** Make a block exactly `height` tall, moving the blocks below it by the
@@ -265,6 +269,30 @@ export function useEditor(): EditorApi {
         const block = draft.pages[found.pageIndex].blocks[found.blockIndex];
         block.content = { ...block.content, ...patch };
         block.meta = { ...block.meta, origin: "edited" };
+      });
+    },
+    [mutate],
+  );
+
+  const replaceBlock = useCallback(
+    (blockId: string, block: Block) => {
+      mutate((draft) => {
+        const found = locateBlock(draft, blockId);
+        if (!found) return;
+        // The WHOLE block (type/content/style/layout), not just content -
+        // a server-authoritative copy adopted after an AI edit (see
+        // CourseEditor.runAiEdit's own `hadLocalEdits` branch) must be able
+        // to carry a block-TYPE change (e.g. image -> table) onto the
+        // screen too; `updateContent` alone only ever merges `content`
+        // keys, so a type change the backend genuinely applied and
+        // persisted could never become visible without a full reload -
+        // a real, confirmed bug this closes. Keeps the original `id` and
+        // marks it edited, same convention `updateContent` already uses.
+        draft.pages[found.pageIndex].blocks[found.blockIndex] = {
+          ...block,
+          id: blockId,
+          meta: { ...block.meta, origin: "edited" },
+        };
       });
     },
     [mutate],
@@ -442,6 +470,7 @@ export function useEditor(): EditorApi {
     checkpoint: useCallback(() => dispatch({ type: "checkpoint" }), [dispatch]),
     updateContentPath,
     updateContent,
+    replaceBlock,
     updateStyle,
     updateLayout,
     fitBlock,

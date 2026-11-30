@@ -41,6 +41,7 @@ from app.core.errors import (
     QualityEvaluationFailedError,
     ValidationFailedError,
 )
+from app.course.compliance import build_report as build_compliance_report
 from app.course.review_brief import approval_blockers
 from app.artifacts.reuse import get_artifact_reuse
 from app.schemas.research import ChapterResearch
@@ -1858,6 +1859,45 @@ class CourseService:
             if record.input.source_ids and self.settings.enable_fact_check:
                 with metrics_phase("fact_check"):
                     warnings.extend(await self._audit_after_generation(record, document))
+
+            # Create Course screen's "Always on" card (Methodologies 3.3):
+            # "Quality Matters-style review across 8 checks ... never shown as
+            # final" - root-cause fix for a real, confirmed gap: this exact
+            # checklist (app.course.compliance._qa_checks) previously only
+            # ran on demand, when a person opened GET /documents/{id}/
+            # compliance - never automatically, so a course nobody opened
+            # that report for could ship with a genuine failing check (e.g.
+            # no learning objectives, no assessment anywhere) and nothing
+            # would ever surface it. No AI call (same pure, already-tested
+            # function the on-demand report uses) - unconditional, same
+            # advisory pattern as the PDF spacing QA gate above: logged and
+            # surfaced as a warning, never blocking or retrying generation.
+            with metrics_phase("compliance_qa"):
+                try:
+                    compliance_report = build_compliance_report(
+                        document,
+                        schema=(record.input.metadata.schema_preference if record.input.metadata else None)
+                        or "lom",
+                        language=record.input.language,
+                        profile=record.input.learner_profile,
+                        packaging=record.input.packaging,
+                        accessibility=record.input.accessibility,
+                        metadata_settings=record.input.metadata,
+                    )
+                    failing = [c for c in compliance_report.qa_checks if c.status == "fail"]
+                    if failing:
+                        log.warning(
+                            "Compliance QA for %s: %s",
+                            record.course_id,
+                            "; ".join(f"{c.name} - {c.note}" for c in failing),
+                        )
+                        warnings.append(
+                            f"Quality self-check found {len(failing)} failing item(s) "
+                            f"({', '.join(c.name for c in failing)}) - see the compliance report for detail."
+                        )
+                except Exception as exc:  # noqa: BLE001 - advisory only, never fatal to generation
+                    log.warning("Compliance QA failed for %s: %s", record.course_id, exc)
+
             pages = len(document.pages)
             record.has_document = True
 

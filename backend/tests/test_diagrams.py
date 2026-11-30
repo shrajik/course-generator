@@ -6000,6 +6000,109 @@ def test_comparison_with_many_columns_wraps_into_rows_instead_of_crushing_each_o
     assert validate_rendered_svg(svg_bytes, kind="comparison") == []
 
 
+def test_comparison_table_keys_union_in_first_seen_order():
+    from app.render.diagram_renderer import _comparison_table_keys
+
+    nodes = [
+        DiagramNode(id="a", label="A", properties={"Visual": "smooth line", "Continuity test": "passes"}),
+        DiagramNode(id="b", label="B", properties={"Continuity test": "fails", "Operational mapping": "patch"}),
+    ]
+    keys, used_properties = _comparison_table_keys(nodes)
+    assert used_properties is True
+    assert keys == ["Visual", "Continuity test", "Operational mapping"]
+
+
+def test_comparison_table_keys_falls_back_to_description_when_no_properties():
+    from app.render.diagram_renderer import _comparison_table_keys
+
+    nodes = [DiagramNode(id="a", label="A", detail="Some text"), DiagramNode(id="b", label="B", detail="")]
+    keys, used_properties = _comparison_table_keys(nodes)
+    assert used_properties is False
+    assert keys == ["Description"]
+
+
+def test_comparison_table_keys_is_empty_with_no_properties_and_no_detail():
+    from app.render.diagram_renderer import _comparison_table_keys
+
+    nodes = [DiagramNode(id="a", label="A"), DiagramNode(id="b", label="B")]
+    keys, used_properties = _comparison_table_keys(nodes)
+    assert keys == []
+    assert used_properties is False
+
+
+def test_comparison_with_properties_renders_as_a_real_table():
+    """The actual fix: a comparison with structured `properties` renders
+    every criterion/value, with each node's label as a column header and
+    a "-" placeholder for any node missing a given key - never a card, and
+    never silently dropped content."""
+    nodes = [
+        DiagramNode(
+            id="removable", label="Removable",
+            properties={
+                "Visual": "smooth line with a single tiny hole",
+                "Continuity test": "two-sided limit exists but value may be missing",
+            },
+        ),
+        DiagramNode(
+            id="jump", label="Jump",
+            properties={
+                "Visual": "step jump at x0",
+                "Continuity test": "fails because one-sided limits differ",
+                "Operational mapping": "segmentation or cohort-level treatment",
+            },
+        ),
+        DiagramNode(
+            id="infinite", label="Infinite",
+            properties={"Visual": "curve grows without bound", "Continuity test": "fails due to divergence"},
+        ),
+    ]
+    spec = DiagramSpec(kind="comparison", title="Common discontinuities", nodes=nodes)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    svg = svg_bytes.decode("utf-8")
+
+    assert "…" not in svg
+    # Column headers (the things being compared).
+    for label in ("Removable", "Jump", "Infinite"):
+        assert label in svg
+    # Row labels (the criteria) - including one only "jump" actually set.
+    # Checked word-by-word, not as one exact phrase: a longer row label can
+    # legitimately wrap across separate <tspan> lines in a narrow column.
+    for key in ("Visual", "Continuity test", "Operational mapping"):
+        for word in key.split():
+            assert word in svg, f"row label word lost: {word!r} (from {key!r})"
+    # Every real value survives, unbroken.
+    for text in (
+        "smooth line with a single tiny hole", "step jump at x0", "curve grows without bound",
+        "segmentation or cohort-level treatment",
+    ):
+        for word in text.split():
+            assert word in svg, f"word lost or broken: {word!r}"
+    # The missing (Removable/Infinite, Operational mapping) cells show a placeholder, not nothing.
+    assert "—" in svg
+    assert validate_rendered_svg(svg_bytes, kind="comparison") == []
+
+
+def test_comparison_table_degrades_gracefully_with_no_properties_and_no_detail():
+    """Neither `properties` nor `detail` set anywhere - nothing to show,
+    must not crash or render a headers-only empty table."""
+    nodes = [DiagramNode(id="a", label="A"), DiagramNode(id="b", label="B")]
+    spec = DiagramSpec(kind="comparison", title="t", nodes=nodes)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert svg_bytes  # still a valid, parseable SVG document, just without a table
+
+
+def test_diagram_node_properties_field_defaults_to_an_empty_dict():
+    assert DiagramNode(id="a", label="A").properties == {}
+    assert DiagramNode(id="a", label="A", properties={"x": "1"}).properties == {"x": "1"}
+
+
+def test_diagram_system_prompt_steers_comparison_toward_properties_not_detail():
+    from app.services.diagram_service import DIAGRAM_SYSTEM
+
+    assert "properties" in DIAGRAM_SYSTEM
+    assert "SAME criterion names" in DIAGRAM_SYSTEM
+
+
 def test_diagram_title_never_truncates_a_long_title_with_an_ellipsis():
     """The title caption (`render_diagram_svg`'s own `title_lines = _wrap(...)`
     call, separate from `_node_block`/`_circle_node`) used to hard-cap at

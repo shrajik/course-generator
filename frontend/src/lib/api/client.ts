@@ -83,12 +83,61 @@ export function apiUrl(path: string, query?: RequestOptions["query"]): string {
   return url.toString();
 }
 
+// Root-cause fix for a real, confirmed bug: the access-token cookie is
+// short-lived and only `AuthProvider`'s own one-time mount effect
+// (auth-provider.tsx) knew how to refresh it - every ordinary page's own
+// data fetch (Templates, My Courses, ...) went straight through `request`/
+// `requestBlob`/`requestForm`/`requestText` below with no such logic, so
+// once that cookie expired mid-session the very next call on any page threw
+// a raw 401 and the page showed "Authentication required", even though the
+// person was genuinely still logged in (the longer-lived refresh-token
+// cookie was still valid) - a full page reload "fixed" it only because it
+// re-ran AuthProvider's mount effect from scratch, refreshing the cookie
+// BEFORE the page's own fetch ever fired. Every caller here now gets the
+// same transparent "refresh once, retry once" behaviour on a 401, so this
+// is fixed everywhere at once rather than page by page.
+//
+// Never applied to `/auth/*` itself - retrying `/auth/refresh` against
+// itself, or auto-retrying `/auth/login`/`/auth/register`/`/auth/me`, would
+// be meaningless (a login/register 401 is a real credential failure, not an
+// expired session) and `/auth/me` already has its own explicit refresh-then-
+// retry fallback in AuthProvider's mount effect, which this must not
+// interfere with.
+let refreshInFlight: Promise<boolean> | null = null;
+
+function refreshSessionOnce(): Promise<boolean> {
+  if (!refreshInFlight) {
+    refreshInFlight = fetch(apiUrl("/auth/refresh"), {
+      method: "POST",
+      cache: "no-store",
+      credentials: "include",
+    })
+      .then((response) => response.ok)
+      .catch(() => false)
+      .finally(() => {
+        refreshInFlight = null;
+      });
+  }
+  return refreshInFlight;
+}
+
+function isRetryableUnauthorized(path: string, response: Response): boolean {
+  return response.status === 401 && !path.startsWith("/auth/");
+}
+
+function networkError(error: unknown): never {
+  if (error instanceof DOMException && error.name === "AbortError") throw error;
+  throw new ApiError(
+    `Cannot reach the backend at ${API_BASE_URL}. Is it running?`,
+    0,
+    "network_error",
+  );
+}
+
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { method = "GET", body, signal, query } = options;
-
-  let response: Response;
-  try {
-    response = await fetch(apiUrl(path, query), {
+  const doFetch = () =>
+    fetch(apiUrl(path, query), {
       method,
       headers: body === undefined ? undefined : { "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -96,13 +145,22 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       cache: "no-store",
       credentials: "include",
     });
+
+  let response: Response;
+  try {
+    response = await doFetch();
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
-    throw new ApiError(
-      `Cannot reach the backend at ${API_BASE_URL}. Is it running?`,
-      0,
-      "network_error",
-    );
+    networkError(error);
+  }
+
+  if (isRetryableUnauthorized(path, response)) {
+    if (await refreshSessionOnce()) {
+      try {
+        response = await doFetch();
+      } catch (error) {
+        networkError(error);
+      }
+    }
   }
 
   if (!response.ok) throw await toApiError(response);
@@ -115,9 +173,8 @@ export async function requestBlob(
   options: RequestOptions = {},
 ): Promise<Blob> {
   const { method = "GET", body, signal, query } = options;
-  let response: Response;
-  try {
-    response = await fetch(apiUrl(path, query), {
+  const doFetch = () =>
+    fetch(apiUrl(path, query), {
       method,
       headers: body === undefined ? undefined : { "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -125,8 +182,21 @@ export async function requestBlob(
       cache: "no-store",
       credentials: "include",
     });
-  } catch {
-    throw new ApiError(`Cannot reach the backend at ${API_BASE_URL}.`, 0, "network_error");
+
+  let response: Response;
+  try {
+    response = await doFetch();
+  } catch (error) {
+    networkError(error);
+  }
+  if (isRetryableUnauthorized(path, response)) {
+    if (await refreshSessionOnce()) {
+      try {
+        response = await doFetch();
+      } catch (error) {
+        networkError(error);
+      }
+    }
   }
   if (!response.ok) throw await toApiError(response);
   return response.blob();
@@ -137,18 +207,29 @@ export async function requestBlob(
  * `content-type` manually here, or the boundary gets lost and the backend
  * can't parse the parts. */
 export async function requestForm<T>(path: string, form: FormData, signal?: AbortSignal): Promise<T> {
-  let response: Response;
-  try {
-    response = await fetch(apiUrl(path), {
+  const doFetch = () =>
+    fetch(apiUrl(path), {
       method: "POST",
       body: form,
       signal,
       cache: "no-store",
       credentials: "include",
     });
+
+  let response: Response;
+  try {
+    response = await doFetch();
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
-    throw new ApiError(`Cannot reach the backend at ${API_BASE_URL}. Is it running?`, 0, "network_error");
+    networkError(error);
+  }
+  if (isRetryableUnauthorized(path, response)) {
+    if (await refreshSessionOnce()) {
+      try {
+        response = await doFetch();
+      } catch (error) {
+        networkError(error);
+      }
+    }
   }
   if (!response.ok) throw await toApiError(response);
   return (await response.json()) as T;
@@ -157,12 +238,22 @@ export async function requestForm<T>(path: string, form: FormData, signal?: Abor
 /** Raw text of an asset (used to inline an SVG diagram so its hover/focus
  * tooltips actually work - an `<img src>` reference can't do that). */
 export async function requestText(path: string, signal?: AbortSignal): Promise<string> {
+  const doFetch = () => fetch(apiUrl(path), { signal, cache: "no-store", credentials: "include" });
+
   let response: Response;
   try {
-    response = await fetch(apiUrl(path), { signal, cache: "no-store", credentials: "include" });
+    response = await doFetch();
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
-    throw new ApiError(`Cannot reach the backend at ${API_BASE_URL}.`, 0, "network_error");
+    networkError(error);
+  }
+  if (isRetryableUnauthorized(path, response)) {
+    if (await refreshSessionOnce()) {
+      try {
+        response = await doFetch();
+      } catch (error) {
+        networkError(error);
+      }
+    }
   }
   if (!response.ok) throw await toApiError(response);
   return response.text();

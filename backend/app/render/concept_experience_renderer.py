@@ -212,6 +212,30 @@ def _entity_card_html(entity: VisualEntity, *, extra_class: str = "", index: int
     )
 
 
+def _names_only_list_html(entities: list[VisualEntity]) -> str:
+    """A clean, compact group of plain name tags - never the full `.cev-card`
+    (see `_render_object`'s own branch-split comment for why that reads as
+    several separate important things when there's really just a set of
+    names). Reuses the same `_entity_icon_char`/`_esc` helpers `_entity_
+    card_html` already uses for those two fields - deliberately reads
+    NOTHING else off `entity` (no `properties`, no `actions`), so there is
+    nothing here that could invent a fact the entity doesn't actually have.
+    `""` for an empty list - no bordered group box with nothing inside it,
+    the same "render nothing rather than something misleading" contract
+    `_comparison_table_html`'s own caller already keeps for a header-less
+    table."""
+    if not entities:
+        return ""
+    tags = "".join(
+        f'<span class="cev-name-tag" data-entity-id="{_esc(e.id)}">'
+        f'<span class="cev-name-tag-icon">{_esc(_entity_icon_char(e))}</span>'
+        f'<span>{_esc(e.label.strip() or e.id)}</span>'
+        f"</span>"
+        for e in entities
+    )
+    return f'<div class="cev-name-group">{tags}</div>'
+
+
 # `SchematicRelationship.type` is a shared vocabulary (see RELATIONSHIP_TYPES
 # in app.schemas.diagram) also used by the `schematic` kind, where these four
 # are purely spatial anchoring hints and deliberately never drawn as a label
@@ -1053,6 +1077,30 @@ def _style_html(theme: TemplateTheme) -> str:
   margin:2px 3px;display:inline-block;background:color-mix(in srgb, var(--cev-stroke,{theme.muted_color}) 16%, #fff);
   border-radius:999px;padding:2px 9px;font-weight:600;
 }}
+/* A bare, unconnected list of plain names (_names_only_list_html) - a
+   single quiet "group box" holding several compact tags, deliberately
+   NOT another `.cev-card`: no gradient, no shadow, no fade-up animation,
+   a much smaller icon badge - there is only a name here, so nothing
+   about the box should read as "an important separate thing", the way
+   a full card does. The dashed border (vs. `.cev-root`'s own solid one)
+   signals "a plain set of items" at a glance. */
+.cev-name-group{{
+  display:flex;flex-wrap:wrap;gap:10px;justify-content:center;
+  padding:16px 20px;border-radius:16px;
+  border:1.5px dashed {theme.border_color};
+  background:color-mix(in srgb, {theme.surface_color} 45%, transparent);
+}}
+.cev-name-tag{{
+  display:inline-flex;align-items:center;gap:8px;
+  padding:7px 14px;border-radius:12px;
+  background:{theme.page_background};border:1px solid {theme.border_color};
+  color:{theme.text_color};font-size:13.5px;font-weight:700;
+}}
+.cev-name-tag-icon{{
+  width:24px;height:24px;border-radius:50%;flex:0 0 auto;
+  display:flex;align-items:center;justify-content:center;
+  background:{theme.accent_color};color:#fff;font-size:12px;font-weight:700;
+}}
 /* relationship connector (object renderer, relationship/hierarchy fallback) */
 .cev-connector{{display:flex;align-items:center;gap:4px;color:{theme.muted_color};font-size:11px;font-weight:600;animation:cevFadeUp .4s ease both;}}
 .cev-connector-line{{
@@ -1438,7 +1486,32 @@ def _render_object(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
         instances_html = _comparison_table_html(instance_entities)
         instances_class = "cev-cmp-wrap"
         root_class = "cev-root"
+    elif not template_entities and not any(e.properties for e in instance_entities):
+        # A genuinely bare, unconnected list - no template, no relationships,
+        # and not one instance has any `properties` (0, 1, or 2+ of them;
+        # the table branch above already claims every case with at least
+        # one property-bearing entity). A plain name has nothing to show
+        # but itself - the old `.cev-card` (20px radius, 50px icon badge,
+        # gradient, shadow, fade-up animation - the same "hero" primitive
+        # used for a template's own real instances elsewhere in this file)
+        # reads as several separate important things when there's really
+        # just a set of names, a real, confirmed complaint distinct from
+        # the property-bearing card-grid issue the table branch above
+        # already fixed. `_names_only_list_html` never invents a property
+        # or relationship - it only ever reads `label`/`id`/icon, same as
+        # `_entity_card_html` already does for those two fields.
+        instances_html = _names_only_list_html(instance_entities)
+        instances_class = "cev-instances"
+        root_class = "cev-root"
     else:
+        # Reached only by: a template + its instances (branches above all
+        # require `not template_entities`, so a template present skips
+        # straight here regardless of relationships/properties - the
+        # classic "a class and its objects" metaphor genuinely benefits
+        # from a real card per instance, left untouched), or a single
+        # isolated property-bearing entity (no template, no relationships,
+        # exactly one instance with properties - too little content for a
+        # table, too much real content to drop into a bare name tag).
         instances_html = _entities_row_html(instance_entities, spec.relationships, extra_class="cev-instance")
         instances_class = "cev-instances"
         root_class = "cev-root"
@@ -1583,6 +1656,16 @@ def _render_tree(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
         if spec.relationships:
             content_html = _render_concept_map_html(spec.entities, spec.relationships)
             wrapper_open, wrapper_close = "", ""
+        elif not any(e.properties for e in spec.entities):
+            # No relationships at all, and not one entity has a property -
+            # the identical bare-list case `_render_object`'s own matching
+            # branch handles (see its comment there) - the same compact
+            # name-tag group, never the full `.cev-card` row, and never a
+            # new table option here (property-bearing entities below keep
+            # today's existing card-row fallback unchanged; nothing in this
+            # function's own history suggested THAT case was a problem).
+            content_html = _names_only_list_html(spec.entities)
+            wrapper_open, wrapper_close = '<div class="cev-instances">', "</div>"
         else:
             content_html = _entities_row_html(spec.entities, spec.relationships, extra_class="cev-instance")
             wrapper_open, wrapper_close = '<div class="cev-instances">', "</div>"
@@ -2339,9 +2422,22 @@ def _raw_pixel_size(spec: DiagramSpec) -> tuple[int, float]:
                 height += container_h
             else:
                 height += _concept_flow_height_estimate(spec.entities, spec.relationships)
+        elif built is None and not any(e.properties for e in spec.entities):
+            # No relationships, and not one entity has a property - renders
+            # via `_names_only_list_html` (see the matching `_render_object`
+            # branch's identical accounting just below for why this needs
+            # its own, much smaller per-row numbers than the card-row math
+            # right after this).
+            if spec.entities:
+                busiest = max((_entity_chars(e) for e in spec.entities), default=0)
+                slot = _slot_width(busiest, compact=90, wide=220)
+                per_row = max(1, _INNER_WIDTH // slot)
+                height += 32.0  # .cev-name-group's own top+bottom padding
+                height += math.ceil(len(spec.entities) / per_row) * 48.0
         elif built is None:
-            # No relationships at all - falls back to the plain flat row
-            # (that's what it actually renders as - see _render_tree).
+            # No relationships at all, but at least one entity has a
+            # property - falls back to the plain flat card row (that's what
+            # it actually renders as - see _render_tree).
             busiest = max((_entity_chars(e) for e in spec.entities), default=0)
             slot = _slot_width(busiest, compact=120, wide=212)
             per_row = max(1, _INNER_WIDTH // slot)
@@ -2421,6 +2517,18 @@ def _raw_pixel_size(spec: DiagramSpec) -> tuple[int, float]:
                 keys.update(k for k in entity.properties if k.strip())
             height += 95.0  # column headers: icon badge + label + padding
             height += len(keys) * 40.0
+        elif not template_count and not any(e.properties for e in instances):
+            # Renders via `_names_only_list_html` (see the matching
+            # `_render_object` branch) - a single compact tag per entity,
+            # much shorter and narrower than the `.cev-card` row the final
+            # `else` below estimates, so more tags share a row and each row
+            # is far shorter.
+            if instances:
+                busiest = max((_entity_chars(e) for e in instances), default=0)
+                slot = _slot_width(busiest, compact=90, wide=220)
+                per_row = max(1, _INNER_WIDTH // slot)
+                height += 32.0  # .cev-name-group's own top+bottom padding
+                height += math.ceil(instance_count / per_row) * 48.0
         else:
             busiest = max((_entity_chars(e) for e in instances), default=0)
             if spec.relationships:

@@ -9,11 +9,52 @@ from __future__ import annotations
 import re
 
 from app.render.section_icons import (
+    _SECTION_ICON_KEYS,
     _SECTION_ICON_PATTERNS,
     match_generic_section_icon,
+    match_generic_section_icon_by_key,
     render_section_icon_svg,
 )
 from app.schemas.template import TemplateTheme
+
+
+def test_section_key_matches_regardless_of_how_the_heading_is_phrased():
+    """Root-cause fix for a real, confirmed bug: a generic section's own
+    heading can be paraphrased in ways `match_generic_section_icon`'s text
+    patterns don't catch ("Warning: Common setup errors and fixes", "Traps
+    to avoid" - both real, confirmed headings for the exact same
+    `common_mistakes` template section) - that block then fell through to
+    the full AI-illustration path and failed QA the same way every other
+    generic-icon case already does (see this module's own docstring).
+    `section_key` (from the TEMPLATE's own structured section, independent
+    of heading phrasing) must still resolve the right icon kind."""
+    cases = {
+        "common_mistakes": "common_mistakes",
+        "best_practices": "best_practices",
+        "pro_tips": "best_practices",  # non_technical_v1.json's own key
+        "learning_objectives": "learning_objectives",
+        "challenge": "challenge",
+        "exercise": "exercise",
+        "quiz": "quiz",
+        "summary": "summary",
+        "QUIZ": "quiz",  # case-insensitive
+    }
+    for section_key, expected_kind in cases.items():
+        assert match_generic_section_icon_by_key(section_key) == expected_kind, section_key
+
+
+def test_section_key_is_none_or_unrecognised_resolves_to_none():
+    assert match_generic_section_icon_by_key(None) is None
+    assert match_generic_section_icon_by_key("") is None
+    assert match_generic_section_icon_by_key("how_it_works") is None
+    assert match_generic_section_icon_by_key("core_concept") is None
+
+
+def test_every_section_icon_key_has_a_renderable_kind():
+    theme = TemplateTheme()
+    for kind in set(_SECTION_ICON_KEYS.values()):
+        svg = render_section_icon_svg(kind, theme)
+        assert svg.startswith(b"<svg")
 
 
 def test_known_generic_pedagogical_sections_match_their_icon_kind():

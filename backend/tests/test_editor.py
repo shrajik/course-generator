@@ -91,3 +91,26 @@ def test_editor_system_resolves_re_conversion_of_an_existing_image_block_to_repl
     assert "`replace_image`, not `replace_block`" in EDITOR_SYSTEM
     assert "no applicable operations" in EDITOR_SYSTEM
     assert "resolve it to either `replace_image` (most cases)" in EDITOR_SYSTEM
+
+
+# --- Bug 3: converting an image/diagram block into a non-image block type --
+
+
+def test_editor_system_covers_converting_an_image_into_a_different_block_type():
+    """Prompt-text-only check (same pattern as the other EDITOR_SYSTEM
+    regression tests): a request to turn an existing image/diagram block
+    into a genuinely different block type (a table, a list, ...) - not
+    another image - must be explicitly resolved to `replace_block` alone,
+    never a stray extra `replace_image` for the same block (confirmed real
+    cause of a "1 applied / 1 rejected" result: a `replace_image` against a
+    block a preceding op in the same patch already converted away from
+    "image" is rejected outright), and must demand verbatim content
+    fidelity from the block's own stored `spec` rather than a paraphrase or
+    invented filler."""
+    assert "DIFFERENT block TYPE" in EDITOR_SYSTEM
+    assert "Emit ONLY" in EDITOR_SYSTEM
+    assert "never ALSO emit a `replace_image`" in EDITOR_SYSTEM
+    assert "block is {type}, not an image" in EDITOR_SYSTEM
+    assert "CONTENT FIDELITY" in EDITOR_SYSTEM
+    assert "TRANSCRIBE those exact labels/values verbatim" in EDITOR_SYSTEM
+    assert "never pad gaps with generic" in EDITOR_SYSTEM

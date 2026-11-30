@@ -56,12 +56,51 @@ _SECTION_ICON_PATTERNS: dict[str, str] = {
     "summary": r"\bsummary\b",
 }
 
+# Root-cause fix for a real, confirmed bug: `match_generic_section_icon`
+# below only ever matched a section's own HEADING TEXT, which the writer is
+# free to phrase however it likes for a generic section - "Warning: Common
+# setup errors and fixes" or "Traps to avoid" for the exact same
+# `common_mistakes` template section "Common Mistakes" itself matches, but
+# a paraphrase like those two (both real, confirmed headings) does not.
+# That block then fell through to the full AI-illustration path, where a
+# subject-agnostic warning/gear icon got judged against the chapter's own
+# specific technical source text it was never meant to depict - exactly
+# the "garbled pseudo-text baked into a strictly-no-text icon prompt"
+# failure mode this module's own docstring already documents, now simply
+# reached through a different door. `block.meta.section_key` (set by the
+# writer from the TEMPLATE's own structured section key, see
+# app.agents.writer) names the section directly, independent of however
+# its heading text ended up phrased - checked FIRST, below, with the
+# heading-text patterns kept as a fallback only for a block with no
+# section_key at all (an uploaded custom template, or a user-inserted/
+# edited image with no section association).
+_SECTION_ICON_KEYS: dict[str, str] = {
+    "learning_objectives": "learning_objectives",
+    "common_mistakes": "common_mistakes",
+    "best_practices": "best_practices",
+    "pro_tips": "best_practices",  # non_technical_v1.json's own key for the same "Pro Tips" icon
+    "challenge": "challenge",
+    "exercise": "exercise",
+    "quiz": "quiz",
+    "summary": "summary",
+}
+
+
+def match_generic_section_icon_by_key(section_key: str | None) -> str | None:
+    """Returns the icon kind a block's own `meta.section_key` names, or
+    `None` when it's unset or names no known generic pedagogical section."""
+    if not section_key:
+        return None
+    return _SECTION_ICON_KEYS.get(section_key.strip().lower())
+
 
 def match_generic_section_icon(section_title: str) -> str | None:
     """Returns the icon kind a section's heading text matches, or `None`
     when it names no known generic pedagogical section - every other
     (subject-specific) section_intro keeps going through the ordinary AI
-    illustration path untouched."""
+    illustration path untouched. Heading-text fallback only - prefer
+    `match_generic_section_icon_by_key` when a block's own `section_key`
+    is available (see that function's own docstring for why)."""
     text = section_title.strip().lower()
     if not text:
         return None

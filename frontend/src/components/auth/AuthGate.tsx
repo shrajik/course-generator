@@ -8,6 +8,20 @@ import { useAuth } from "@/lib/auth/auth-provider";
 import { CreatorShell } from "@/components/course/CreatorShell";
 
 const PUBLIC_ROUTES = new Set(["/login", "/register", "/forgot-password", "/reset-password"]);
+// Of the public routes, only these make no sense for an already-authenticated
+// session to see (a logged-in user has no reason to see a login/register
+// form) - forgot-password/reset-password are deliberately NOT in this set.
+// Root-cause fix for a real, confirmed bug: an emailed reset-password link
+// was silently bouncing the user straight to the app dashboard with no
+// password form ever shown, whenever the browser opening it already carried
+// a valid (or refreshable) session cookie - very plausible, since "forgot
+// password" is typically requested from a device/browser the person is
+// still logged into elsewhere, or still has a stale session open in. An
+// already-authenticated user must still be able to complete the reset (e.g.
+// they suspect their current session/password is compromised - a primary
+// reason to use "forgot password" in the first place), so these two routes
+// must never redirect an authenticated session away.
+const AUTH_REDIRECT_ROUTES = new Set(["/login", "/register"]);
 const APP_ENTRY_ROUTE = "/";
 
 function isAdminRoute(pathname: string): boolean {
@@ -93,16 +107,17 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const { isAuthenticated, isLoading } = useAuth();
   const isPublicRoute = PUBLIC_ROUTES.has(pathname);
+  const isAuthRedirectRoute = AUTH_REDIRECT_ROUTES.has(pathname);
 
   useEffect(() => {
     if (isLoading) return;
     if (!isAuthenticated && !isPublicRoute) router.replace("/login");
-    if (isAuthenticated && isPublicRoute) router.replace(APP_ENTRY_ROUTE);
-  }, [isAuthenticated, isLoading, isPublicRoute, router]);
+    if (isAuthenticated && isAuthRedirectRoute) router.replace(APP_ENTRY_ROUTE);
+  }, [isAuthenticated, isLoading, isPublicRoute, isAuthRedirectRoute, router]);
 
   if (isLoading) return <AuthLoading />;
   if (!isAuthenticated && !isPublicRoute) return <AuthLoading />;
-  if (isAuthenticated && isPublicRoute) return <AuthLoading />;
+  if (isAuthenticated && isAuthRedirectRoute) return <AuthLoading />;
 
   if (isPublicRoute) return <>{children}</>;
   if (isAdminRoute(pathname)) return <>{children}</>;

@@ -270,15 +270,23 @@ export function CourseEditor({ documentId }: { documentId: string }) {
           // Safe to adopt the server copy verbatim.
           reconcile(authoritative);
         } else {
-          // Other unsaved edits must survive - merge in just the content of
-          // the block(s) this edit targeted (the real generated image among
-          // them), the same scope DocumentService.ai_edit itself persists
-          // for a `replace_image` operation, without touching anything else
-          // the user is mid-editing.
+          // Other unsaved edits must survive - adopt the server's full,
+          // authoritative copy of just the block(s) this edit targeted
+          // (the real generated image among them), without touching
+          // anything else the user is mid-editing. Root-cause fix for a
+          // real, confirmed bug: merging only `content` (via
+          // `updateContent`) could never surface a block-TYPE change
+          // (e.g. an AI edit that converts an image block into a table
+          // via `replace_block`) - the backend genuinely applied and
+          // persisted it, but the screen kept rendering the old block
+          // type until a manual reload. `replaceBlock` adopts the whole
+          // block (type/content/style/layout), so a type change becomes
+          // visible immediately, same as the no-local-edits `reconcile`
+          // path already gets for free.
           for (const blockId of ids) {
             const found = locateBlock(authoritative, blockId);
             if (found) {
-              editor.updateContent(blockId, found.block.content);
+              editor.replaceBlock(blockId, found.block);
             }
           }
         }
@@ -305,8 +313,13 @@ export function CourseEditor({ documentId }: { documentId: string }) {
               ? `${imagesFailed} image${imagesFailed === 1 ? "" : "s"} could not be generated - try again or adjust the prompt.`
               : "",
             response.patch.reasoning,
+            // Accurate now that the targeted block(s) are fully reconciled
+            // (see `replaceBlock` above, not just `updateContent`) - this
+            // no longer needs to warn that the just-requested change
+            // itself might be invisible, only that OTHER, unrelated
+            // unsaved edits elsewhere on the page were left alone.
             hadLocalEdits
-              ? "Your unsaved manual edits were kept, so this page may differ from the backend copy."
+              ? "Your other unsaved edits on this page were kept."
               : "",
           ]
             .filter(Boolean)

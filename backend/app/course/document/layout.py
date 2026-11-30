@@ -835,43 +835,68 @@ def split_code_cell(
 
 def _visual_run_height(run: list[Block], queue_after_current: list[Block]) -> float:
     """The height `flow_blocks` should reserve to keep `run` together on one
-    page - `sum(estimate_height(b) for b in run) + gaps`, with one real,
-    confirmed correction: when `run`'s own terminal visual is a
-    section_intro image about to be paired with the paragraph immediately
-    following it (see flow_blocks' own section_intro-pair special case),
-    `estimate_height` alone can only measure that image's small standalone
-    box (SECTION_INTRO_IMAGE_WIDTH, no caption) - it has no way to know a
-    pairing is coming, so it can't account for the paragraph's own wrapped
-    text, which usually dominates the pair's REAL combined height (see
-    `_section_intro_pair_height`).
+    page - `sum(estimate_height(b) for b in run) + gaps`, with two real,
+    confirmed corrections for what comes right after `run`'s own terminal
+    visual - `_pending_visual_run` itself stops AT that visual, so without
+    these this function only ever sees the visual's own small standalone
+    box, never the block right after it that (in practice) is almost always
+    the visual's own caption/explanation/callout:
 
-    Confirmed via instrumented runs on a real generated course: this
-    under-count let the lookahead conclude a heading+pair group "fits" by
-    a comfortable margin (an image-only estimate of ~157px against ~299px
-    available), when the pair's TRUE height (236px, paragraph-dominated)
-    left only ~220px once the heading itself was placed - so the heading
-    placed normally instead of bridging early, and the pair, now needing
-    its own separately (and correctly) computed full height, missed the
-    page by a narrow margin moments later and landed alone with 700+px of
-    the page wasted. Using the real pair height here instead lets the
-    lookahead make the SAME decision the section_intro-pair placement code
-    will actually make a few iterations later, instead of being blindsided
-    by it.
+    1. Section_intro pairing: when the terminal visual is a section_intro
+       image about to be floated beside the paragraph immediately following
+       it (see flow_blocks' own section_intro-pair special case),
+       `estimate_height` alone can only measure the image's small standalone
+       box (SECTION_INTRO_IMAGE_WIDTH, no caption) - it has no way to know a
+       float-pairing is coming, so it can't account for the paragraph's own
+       wrapped text, which usually dominates the pair's REAL combined height
+       (see `_section_intro_pair_height`). Confirmed via instrumented runs on
+       a real generated course: this under-count let the lookahead conclude
+       a heading+pair group "fits" by a comfortable margin (an image-only
+       estimate of ~157px against ~299px available), when the pair's TRUE
+       height (236px, paragraph-dominated) left only ~220px once the heading
+       itself was placed - so the heading placed normally instead of
+       bridging early, and the pair, now needing its own separately (and
+       correctly) computed full height, missed the page by a narrow margin
+       moments later and landed alone with 700+px of the page wasted.
+
+    2. Everything else: a terminal visual that is NOT float-paired (every
+       other image kind, including a plain decorative section icon with no
+       `illustration_style`, a diagram, a table - or a section_intro image
+       whose next block isn't a paragraph, which flow_blocks itself falls
+       back to rendering as an ordinary standalone picture) is placed as its
+       own separate, stacked block, immediately followed by whatever block
+       comes next - a callout, a list, a table - which this function must
+       simply ADD, not re-derive a float formula for. Root-cause fix for a
+       real, confirmed bug (identical in shape to the one above, just
+       un-gated from section_intro+paragraph): a heading plus a small
+       decorative icon "fit" the lookahead's old estimate by a wide margin,
+       placed normally, and the callout/table that was actually meant to
+       read right alongside it then missed the now-smaller remaining space
+       and bumped alone to a fresh page - stranding the heading+icon on the
+       first page with hundreds of pixels of blank space never reclaimed.
 
     `queue_after_current` is the block queue as seen immediately after
     `run[0]` (`run`'s own `current_block`) - exactly what
     `_pending_visual_run`/`_is_visual_pair` were already called with."""
     total = sum(estimate_height(b) for b in run) + BLOCK_GAP * (len(run) - 1)
     terminal = run[-1]
-    if _is_section_intro(terminal):
-        following_index = len(run) - 1  # run = [current_block, *bridged], so this many queue items were consumed
-        following = (
-            queue_after_current[following_index] if following_index < len(queue_after_current) else None
-        )
-        if following is not None and following.type is BlockType.PARAGRAPH:
-            image_h = image_box_height(terminal, width_hint=SECTION_INTRO_IMAGE_WIDTH) + 2 * _padding(terminal)
-            pair_h = _section_intro_pair_height(terminal, following, image_h)
-            total += pair_h - estimate_height(terminal)
+    following_index = len(run) - 1  # run = [current_block, *bridged], so this many queue items were consumed
+    following = (
+        queue_after_current[following_index] if following_index < len(queue_after_current) else None
+    )
+    if _is_section_intro(terminal) and following is not None and following.type is BlockType.PARAGRAPH:
+        image_h = image_box_height(terminal, width_hint=SECTION_INTRO_IMAGE_WIDTH) + 2 * _padding(terminal)
+        pair_h = _section_intro_pair_height(terminal, following, image_h)
+        total += pair_h - estimate_height(terminal)
+    elif (
+        following is not None
+        and following.type is not BlockType.HEADING
+        and following.type not in VISUAL_BLOCK_TYPES
+    ):
+        # A HEADING starts a new section (nothing to bridge to), and another
+        # visual is already its own protected case (_is_visual_pair) - both
+        # excluded here so this correction never double-counts either.
+        total += estimate_height(following) + BLOCK_GAP
     return total
 
 
@@ -983,19 +1008,38 @@ def flow_blocks(
         current = []
         y = margin_top
 
-    def try_shrink_trailing_visual(run: list[Block], space_here: float) -> bool:
+    def try_shrink_trailing_visual(run: list[Block], run_height: float, space_here: float) -> bool:
         """`run` doesn't fit in `space_here` at normal size. If `run` ends in
         an eligible image (not yet placed - its layout isn't set), see
         whether narrowing just that image (see shrink_image_width_to_fit)
         would make the WHOLE run fit after all, and if so record that width
         in `preset_widths` for when the image itself reaches the front of
         the queue. True on success - the caller should skip its own
-        start_new_page() and let the run place normally."""
+        start_new_page() and let the run place normally.
+
+        `run_height` is the caller's own (possibly corrected) reserved
+        height for `run` - see `_visual_run_height` - not re-derived from
+        `run`'s own blocks here. Root-cause fix for a real, confirmed bug:
+        the old `image_budget = space_here - non_trailing_total` ignored
+        any correction `_visual_run_height` added for a block that follows
+        the run's own terminal visual (a section_intro pairing, or the
+        trailing-block correction right below it) - so whenever the image
+        ALONE already fit comfortably, this reported "shrinking succeeded"
+        (trivially, no shrink even needed) and told the caller to skip its
+        own early page break, even though the REAL reason for that break -
+        the follow-up block - was never actually addressed. `deficit` is
+        "how far over the available space the corrected run really is";
+        only shrinking the image by at least that much can close it, since
+        nothing else in `run` (or whatever follows it) is shrinkable here.
+        `image_budget - deficit` reduces to the exact old formula whenever
+        `run_height` carries no such correction (run_height ==
+        non_trailing_total + estimate_height(trailing)), so this is a
+        strict generalisation, not a behaviour change for that case."""
         trailing = run[-1]
         if trailing.type is not BlockType.IMAGE:
             return False
-        non_trailing_total = sum(estimate_height(b) for b in run[:-1]) + BLOCK_GAP * (len(run) - 1)
-        image_budget = space_here - non_trailing_total
+        deficit = run_height - space_here
+        image_budget = estimate_height(trailing) - deficit
         if image_budget <= 0:
             return False
         trailing.layout.width = content_width  # the geometry-correct baseline shrink_image_width_to_fit measures from
@@ -1142,7 +1186,7 @@ def flow_blocks(
                 space_here = bottom - (y + gap)
                 would_strand_pair = pair_height > space_here + NEAR_FIT_TOLERANCE
                 pair_fits_a_fresh_page = pair_height <= box.content_height
-                if would_strand_pair and not try_shrink_trailing_visual(visual_pair, space_here) and pair_fits_a_fresh_page:
+                if would_strand_pair and not try_shrink_trailing_visual(visual_pair, pair_height, space_here) and pair_fits_a_fresh_page:
                     start_new_page()
                     gap = 0.0
 
@@ -1170,7 +1214,7 @@ def flow_blocks(
                 space_here = bottom - (y + gap)
                 would_strand_visual = run_height > space_here + NEAR_FIT_TOLERANCE
                 fits_a_fresh_page = run_height <= box.content_height
-                if would_strand_visual and not try_shrink_trailing_visual(run, space_here) and fits_a_fresh_page:
+                if would_strand_visual and not try_shrink_trailing_visual(run, run_height, space_here) and fits_a_fresh_page:
                     start_new_page()
                     gap = 0.0
 

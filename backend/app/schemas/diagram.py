@@ -525,6 +525,20 @@ class DiagramNode(BaseModel):
     # confident-looking 0. Ignored by
     # every other kind.
     value_pct: float | None = None
+    # comparison only: a short criterion-name -> value mapping - the
+    # structured columns this node's own column fills in the comparison
+    # table (rows = the union of every node's property keys, in first-seen
+    # order; columns = the nodes themselves - see app.render.diagram_
+    # renderer._layout_comparison_table). Use the SAME criterion names
+    # across every node being compared so they line up as real table rows;
+    # a node missing a key some other node sets simply shows "-" in that
+    # cell, never an error. Leave `detail` blank when using `properties` -
+    # a comparison reads as a scannable table, not a paragraph-per-item
+    # card, which is exactly what free-flowing `detail` text used to
+    # produce (root-cause fix - a real, confirmed complaint: every
+    # comparison rendered as a grid of text-paragraph cards instead of a
+    # real table). Ignored by every other kind.
+    properties: dict[str, str] = Field(default_factory=dict)
 
 
 class DiagramEdge(BaseModel):

@@ -485,6 +485,48 @@ def test_visual_run_height_matches_the_naive_sum_when_theres_no_pairing():
     assert _visual_run_height(run2, []) == pytest.approx(naive2)
 
 
+def test_visual_run_height_accounts_for_a_non_paired_visuals_own_follow_up_block():
+    """Root-cause fix for a real, confirmed bug (the same shape as the
+    section_intro-pair one above, just un-gated from it): a plain decorative
+    icon (no `illustration_style`, never floated beside anything) with a
+    callout immediately following it still only measured the icon's own
+    tiny standalone box - no visibility into the callout about to come right
+    after. That under-count let the lookahead decide a heading+icon group
+    "fit" by a wide margin, place it normally, and then the callout - which
+    actually needed to be bridged along with it - missed the now-smaller
+    remaining space and bumped alone to a fresh page, stranding the
+    heading+icon with hundreds of pixels of blank space never reclaimed."""
+    from app.course.document.layout import _visual_run_height
+
+    heading = _heading_block("Pro tips you can apply today")
+    icon = _image_block("illustration", width=144, height=144)
+    callout = Block(type=BlockType.CALLOUT, content={"title": "Practitioner moves", "text": "x " * 60})
+    run = [heading, icon]
+    naive = sum(estimate_height(b) for b in run) + BLOCK_GAP
+    corrected = _visual_run_height(run, [icon, callout])
+    assert corrected > naive
+    assert corrected == pytest.approx(naive + estimate_height(callout) + BLOCK_GAP)
+
+
+def test_visual_run_height_follow_up_correction_skips_a_heading_or_another_visual():
+    """The correction above must never fire when the next block starts a
+    new section (a HEADING - nothing to bridge to) or is itself a visual
+    (already protected separately by `_is_visual_pair`, so adding it here
+    too would double-count)."""
+    from app.course.document.layout import _visual_run_height
+
+    heading = _heading_block("A section")
+    icon = _image_block("illustration", width=144, height=144)
+    run = [heading, icon]
+    naive = sum(estimate_height(b) for b in run) + BLOCK_GAP
+
+    next_heading = _heading_block("Next section")
+    assert _visual_run_height(run, [icon, next_heading]) == pytest.approx(naive)
+
+    next_image = _image_block("illustration", width=144, height=144)
+    assert _visual_run_height(run, [icon, next_image]) == pytest.approx(naive)
+
+
 def test_near_fit_tolerance_lets_a_small_miss_place_on_the_current_page(monkeypatch):
     """Direct test of the tolerance mechanism itself (see
     NEAR_FIT_TOLERANCE's own docstring), via a patched `estimate_height`
@@ -557,6 +599,39 @@ def test_a_heading_bridges_early_with_its_pending_pair_not_just_the_image():
     heading_page = next(p for p in pages if heading in p)
     assert image in heading_page
     assert long_paragraph in heading_page
+
+
+def test_a_heading_bridges_early_with_a_plain_icon_and_its_own_callout():
+    """Integration-level regression for the real, confirmed PDF-spacing bug
+    (a generated course's "Pro tips"/"Common mistakes"/"Quiz" sub-sections):
+    a plain decorative icon (not a section_intro float) with a callout
+    immediately after it must bridge its WHOLE group early when the group
+    doesn't fit - never land the heading+icon alone on one page with the
+    callout stranded, alone, on the next. This is the end-to-end case
+    `test_visual_run_height_accounts_for_a_non_paired_visuals_own_follow_up_block`
+    verifies piece by piece - it also exercises `flow_blocks`' own
+    `try_shrink_trailing_visual` closure (not separately unit-testable,
+    it's nested), which needed its own matching fix: it used to compute
+    the image's shrink budget from `space_here` alone, ignoring this same
+    follow-up correction, so it could report "shrinking succeeded"
+    (trivially - no shrink was even needed) and tell the caller to skip the
+    early break even though the real problem, the callout, was never
+    addressed."""
+    found_strand = False
+    heading = _heading_block("Pro tips you can apply today")
+    callout_text = "x " * 80
+    for n in range(1, 400):
+        filler = _paragraph(n)
+        icon = _image_block("illustration", width=144, height=144)
+        callout = Block(type=BlockType.CALLOUT, content={"title": "Practitioner moves", "text": callout_text})
+        pages = flow_blocks([filler, heading, icon, callout])
+        heading_page = next(p for p in pages if heading in p)
+        if icon in heading_page and callout not in heading_page:
+            found_strand = True
+            break
+        if icon in heading_page:
+            assert callout in heading_page  # bridged together, or pushed together - never split
+    assert not found_strand
 
 
 def test_an_ordinary_illustration_followed_by_a_paragraph_is_not_paired():

@@ -70,6 +70,89 @@ def test_text_blocks_produce_real_text_runs():
     assert "A real paragraph of prose." in all_text
 
 
+def test_jargon_tags_are_stripped_like_the_pdf_path_already_does():
+    """Root-cause fix for a real, confirmed bug: `<jargon term="...">...
+    </jargon>` is the interactive course player's own tappable-term marker
+    and stays in the stored Course Document - the PDF path
+    (html_renderer.py's strip_jargon) already strips it at its own render
+    boundary, since a PDF has no such affordance, but this exporter read
+    `block.content` raw, so the literal tag markup - including the real,
+    confirmed `</jargon}` typo variant strip_jargon also defends against -
+    rendered as visible garbage text on every affected slide."""
+    template = load_template("technical_v1")
+    blocks = [
+        Block(
+            type=BlockType.PARAGRAPH,
+            content={"text": 'A <jargon term="limit">limit</jargon> is key here.'},
+            style=template.style_for(BlockType.PARAGRAPH),
+        ),
+        Block(
+            type=BlockType.PARAGRAPH,
+            content={"text": 'Ignoring <jargon term="sampling lag">lags</jargon} is risky.'},
+            style=template.style_for(BlockType.PARAGRAPH),
+        ),
+    ]
+    document = CourseDocument(
+        document_id="doc_pptx", course_id="crs_pptx", course_title="PPTX Test",
+        template_id="technical_v1",
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=blocks)],
+    )
+    data = _run(PptxService().export_pptx(document))
+    from pptx import Presentation
+
+    prs = Presentation(BytesIO(data))
+    all_text = "\n".join(
+        shape.text_frame.text for shape in prs.slides[0].shapes if shape.has_text_frame
+    )
+    assert "jargon" not in all_text
+    assert "<" not in all_text
+    assert "A limit is key here." in all_text
+    assert "Ignoring lags is risky." in all_text
+
+
+def test_latex_math_is_rendered_not_left_as_raw_source():
+    """Root-cause fix for a real, confirmed bug: a .pptx has no equation-
+    object API python-pptx exposes, so a paragraph containing LaTeX math
+    ($...$, $$...$$) used to reach the slide as raw, unrendered source
+    text - e.g. literally "$f'(x) = \\lim_{h \\to 0} ...$" instead of a
+    typeset formula. It must now be rasterised via the same KaTeX pipeline
+    the PDF path already uses (see course.html.j2) and inserted as a
+    picture, with the raw LaTeX source gone from the slide's own text."""
+    template = load_template("technical_v1")
+    blocks = [
+        Block(
+            type=BlockType.PARAGRAPH,
+            content={"text": "The slope is $f'(x) = \\lim_{h \\to 0} \\frac{f(x+h)-f(x)}{h}$ at a point."},
+            style=template.style_for(BlockType.PARAGRAPH),
+            layout={"x": 20, "y": 20, "width": 700, "height": 40},
+        ),
+        Block(
+            type=BlockType.PARAGRAPH,
+            content={"text": "This one has no math at all."},
+            style=template.style_for(BlockType.PARAGRAPH),
+            layout={"x": 20, "y": 80, "width": 700, "height": 30},
+        ),
+    ]
+    document = CourseDocument(
+        document_id="doc_pptx", course_id="crs_pptx", course_title="PPTX Test",
+        template_id="technical_v1",
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=blocks)],
+    )
+    data = _run(PptxService().export_pptx(document))
+    from pptx import Presentation
+    from pptx.shapes.picture import Picture
+
+    prs = Presentation(BytesIO(data))
+    shapes = list(prs.slides[0].shapes)
+    pictures = [s for s in shapes if isinstance(s, Picture)]
+    assert len(pictures) == 1  # only the math paragraph rasterised
+
+    all_text = "\n".join(shape.text_frame.text for shape in shapes if shape.has_text_frame)
+    assert "lim_" not in all_text
+    assert "\\frac" not in all_text
+    assert "This one has no math at all." in all_text  # the plain paragraph stayed real text
+
+
 def test_table_block_produces_a_real_table_shape_not_an_image():
     template = load_template("technical_v1")
     block = Block(
@@ -113,32 +196,50 @@ def test_an_ungenerated_image_block_renders_a_placeholder_not_a_crash():
     assert len(data) > 0
 
 
-def test_slide_size_derives_from_the_tallest_and_widest_page_not_just_page_one():
-    """A real bug this fixes: using only page 1's size meant a LATER page
-    that grew taller (the same print-fit overflow case layout.py already
-    handles for PDF) would have its own shapes extend past a smaller
-    global slide. Construct a document where page 1 is short/narrow and
-    page 2 is genuinely taller/wider, and confirm the shared slide canvas
-    is big enough for every page's content, with zero overflowing shapes."""
+def test_slide_size_follows_the_common_page_size_not_a_rare_overflow_page():
+    """Root-cause fix for a real, confirmed bug: the canvas previously took
+    the MAX width/height used by ANY page, reasoning that a shorter page
+    just gets harmless blank space. That breaks down for a page that
+    genuinely overflowed far past the normal page height (print-fit's own
+    "let the CSS grow the box" allowance) - on a real exported deck, one
+    such page stretched the WHOLE shared canvas to 8.27in x 15.15in (ratio
+    0.55), turning every other, normal page into a tiny sliver of content
+    on an otherwise blank slide. With several normal pages and one far
+    taller outlier, the canvas must follow the common size, and the
+    outlier's own blocks must be scaled down to fit it - never left to
+    overflow the slide, and never dragging the whole canvas's shape along
+    with them."""
     template = load_template("technical_v1")
-    small_block = Block(type=BlockType.PARAGRAPH, content={"text": "Short page."}, style=template.style_for(BlockType.PARAGRAPH),
-                         layout={"x": 20, "y": 20, "width": 200, "height": 30})
-    tall_block = Block(type=BlockType.PARAGRAPH, content={"text": "Tall page content near the bottom."}, style=template.style_for(BlockType.PARAGRAPH),
-                        layout={"x": 20, "y": 1400, "width": 860, "height": 60})
     from app.schemas.document import PageSize
 
-    small_page = Page(id="page_1", page_number=1, kind="content", size=PageSize(width=500, height=600), blocks=[small_block])
-    tall_page = Page(id="page_2", page_number=2, kind="content", size=PageSize(width=900, height=1500), blocks=[tall_block])
+    def normal_page(number: int) -> Page:
+        block = Block(
+            type=BlockType.PARAGRAPH, content={"text": f"Normal page {number}."},
+            style=template.style_for(BlockType.PARAGRAPH),
+            layout={"x": 20, "y": 20, "width": 700, "height": 30},
+        )
+        return Page(id=f"page_{number}", page_number=number, kind="content", size=PageSize(width=800, height=1100), blocks=[block])
+
+    overflow_block = Block(
+        type=BlockType.PARAGRAPH, content={"text": "Tall page content near the bottom."},
+        style=template.style_for(BlockType.PARAGRAPH),
+        layout={"x": 20, "y": 1400, "width": 760, "height": 60},
+    )
+    overflow_page = Page(
+        id="page_overflow", page_number=4, kind="content",
+        size=PageSize(width=800, height=1700), blocks=[overflow_block],
+    )
     document = CourseDocument(
         document_id="doc_pptx", course_id="crs_pptx", course_title="PPTX Test",
-        template_id="technical_v1", pages=[small_page, tall_page],
+        template_id="technical_v1",
+        pages=[normal_page(1), normal_page(2), normal_page(3), overflow_page],
     )
     data = _run(PptxService().export_pptx(document))
     from pptx import Presentation
 
     prs = Presentation(BytesIO(data))
-    assert prs.slide_width / 9525 == 900  # widest page
-    assert prs.slide_height / 9525 == 1500  # tallest page
+    assert prs.slide_width / 9525 == 800  # the common page width
+    assert prs.slide_height / 9525 == 1100  # the common page height, not the overflow page's 1700
     for slide in prs.slides:
         for shape in slide.shapes:
             assert shape.top + shape.height <= prs.slide_height + 100

@@ -297,7 +297,15 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   taxonomy, a category tree) -> hierarchy. Set every node's `level` (0 =
   root, 1 = its children, ...) and add one edge per parent -> child link.
 - The brief compares two or more things side by side -> comparison. Each
-  node is one thing being compared; leave `edges` empty.
+  node is one thing being compared; leave `edges` empty. This renders as a
+  real TABLE (rows = criteria, columns = the things being compared), not a
+  grid of cards - so fill in each node's `properties` (a criterion name ->
+  this thing's value for it), using the SAME criterion names on every node
+  so they line up as real table rows (e.g. every node gets a "Continuity
+  test" key and a "Visual" key, not a different ad hoc set per node).
+  Leave `label` as the short column header (the thing's own name) and
+  leave `detail` blank - a comparison's content belongs in `properties`,
+  never as one free-text paragraph per node.
 - The brief is specifically about how DATA moves through a system - a
   request/response pipeline, a pipeline of processing stages with an
   external caller and a data store, a system-design walkthrough -> data_flow_diagram.
