@@ -98,6 +98,29 @@ def test_course_input_rejects_empty_toc():
         CourseInput(course_title="X", toc=[], target_audience="Y", template="technical")
 
 
+def test_toc_item_strips_a_leading_ordinal_pasted_from_a_numbered_outline():
+    """Root-cause fix for a real, confirmed client bug: a chapter titled
+    literally "3. Identity fundamentals..." (pasted from a numbered outline
+    into the TOC editor) duplicated the auto-rendered chapter number
+    everywhere - "1.   3. Identity fundamentals...". A chapter's number is
+    always auto-computed from its position, never typed, so any leading
+    ordinal in the title text itself is stripped before it is even stored."""
+    assert TocItem(title="3. Identity fundamentals: principals vs authorization").title == (
+        "Identity fundamentals: principals vs authorization"
+    )
+    assert TocItem(title="12) Another chapter").title == "Another chapter"
+
+
+def test_toc_item_leaves_a_title_with_no_leading_ordinal_untouched():
+    assert TocItem(title="3D Printing Basics").title == "3D Printing Basics"
+    assert TocItem(title="Chapter 3: Identity").title == "Chapter 3: Identity"
+
+
+def test_toc_item_rejects_a_title_that_was_only_an_ordinal():
+    with pytest.raises(ValidationError):
+        TocItem(title="3. ")
+
+
 def test_document_lookup_helpers():
     block = Block(type=BlockType.PARAGRAPH, content={"text": "hello"})
     document = CourseDocument(

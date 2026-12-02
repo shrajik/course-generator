@@ -49,9 +49,10 @@ class CallRecord:
     megapixels: float = 0.0
     retries: int = 0
     failed: bool = False
-    # "azure" | "azure_mai" | "openai" - which backend actually served this
-    # call, not just which model name was requested (the same model name can
-    # resolve to different providers for images - see ImageService).
+    # "azure" | "azure_mai" | "azure_openai" | "openai" - which backend
+    # actually served this call, not just which model name was requested
+    # (the same model name can resolve to different providers for images -
+    # see ImageService).
     provider: str = ""
     timestamp: str = field(default_factory=utc_now_iso)
     # True when `model` is settings.fallback_model and the originally

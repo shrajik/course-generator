@@ -237,6 +237,69 @@ def _arrow_marker(id_: str, color: str) -> str:
     )
 
 
+# Shared, global soft-shadow filter id - unlike _arrow_marker (whose colour
+# varies per diagram/per accent theme, which is why render_diagram_svg's own
+# final assembly suffixes IT with a per-render-unique tag to stop one
+# diagram's accent colour leaking into a sibling diagram's arrows on the
+# same printed page), this filter's definition never varies: it's always
+# the exact same subtle drop-shadow regardless of theme or kind, so two
+# sibling diagrams on one page defining the identical id with the identical
+# content is harmless (the DOM just uses whichever matches - there is no
+# "wrong colour" failure mode here the way there was for markers), and it
+# is emitted unconditionally by render_diagram_svg's own final assembly
+# (once per render) rather than threaded through every one of the ~20
+# layout functions the way a per-diagram marker has to be.
+_SHADOW_FILTER_ID = "diagram-soft-shadow"
+
+
+def _soft_shadow_filter(id_: str = _SHADOW_FILTER_ID) -> str:
+    """A subtle, theme-independent drop shadow (small offset, soft blur, low
+    opacity) - the "lifted off the page" look real presentation-software
+    SmartArt cards/badges use, without needing a per-node/per-colour
+    variant (see this function's own id comment above)."""
+    return (
+        f'<filter id="{id_}" x="-40%" y="-40%" width="180%" height="180%">'
+        f'<feDropShadow dx="0" dy="2" stdDeviation="2.2" flood-color="#0f172a" flood-opacity="0.16"/>'
+        f"</filter>"
+    )
+
+
+def _sheen_overlay_rect(x: float, y: float, width: float, height: float, rx: float) -> str:
+    """A soft top-half highlight over a filled box - simulates a gentle
+    gradient/glossy sheen using only a second solid, semi-transparent white
+    shape (never an SVG <linearGradient>, which WOULD need a per-colour
+    def id - see _cycling_color's "every node can carry its own arbitrary
+    hex colour" contract - and would reintroduce exactly the kind of
+    per-render id-collision risk _arrow_marker's own uuid-suffix fix
+    exists to prevent). Purely decorative: drawn after the base box, before
+    any text, so it can never affect text layout or contrast."""
+    # `opacity`, not `fill-opacity` - a real, confirmed collision: this
+    # module's own swimlane renderer identifies its lane bands by querying
+    # for "the only <rect> elements with a fill-opacity" (test_diagrams.py's
+    # own test_swimlane_draws_a_full_height_lane_band_not_just_a_header),
+    # so a sheen overlay using that same attribute name silently inflated
+    # that count on every node box drawn inside a lane. `opacity` achieves
+    # the identical visible transparency (this rect has no stroke, so the
+    # two attributes are visually equivalent here) without colliding with
+    # that unrelated convention.
+    top_h = max(height * 0.46, 1.0)
+    return (
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{width:.1f}" height="{top_h:.1f}" rx="{rx:.1f}" '
+        f'fill="#ffffff" opacity="0.16" style="pointer-events:none"/>'
+    )
+
+
+def _sheen_overlay_circle(cx: float, cy: float, r: float) -> str:
+    """Same technique as _sheen_overlay_rect, for a circular icon badge - a
+    smaller, upward-and-left-offset semi-transparent white circle, the
+    classic "glossy sphere" highlight a real SmartArt icon-in-a-circle
+    uses."""
+    hr = r * 0.62
+    hx = cx - r * 0.28
+    hy = cy - r * 0.32
+    return f'<circle cx="{hx:.1f}" cy="{hy:.1f}" r="{hr:.1f}" fill="#ffffff" opacity="0.22" style="pointer-events:none"/>'
+
+
 # ---------------------------------------------------------------------------
 # icon badges (smart_art/chevron_process/funnel/honeycomb/puzzle_pieces)
 # ---------------------------------------------------------------------------
@@ -358,6 +421,33 @@ def _icon_document(color: str) -> str:
     )
 
 
+def _icon_scales(color: str) -> str:
+    """Scales of justice - a vertical post + horizontal beam, a pan (open
+    arc) hanging from each end, used for "policy"/"permission"/"compliance"
+    content (e.g. an IAM-style allow/deny evaluation) distinct from
+    _icon_check's single checkmark."""
+    return (
+        f'<line x1="0" y1="-9" x2="0" y2="8" stroke="{color}" stroke-width="2.2"/>'
+        f'<line x1="-9" y1="-7" x2="9" y2="-7" stroke="{color}" stroke-width="2.2" stroke-linecap="round"/>'
+        f'<line x1="-9" y1="-7" x2="-9" y2="-2" stroke="{color}" stroke-width="1.8"/>'
+        f'<line x1="9" y1="-7" x2="9" y2="-2" stroke="{color}" stroke-width="1.8"/>'
+        f'<path d="M-13,-2 A4.3,4.3 0 0 0 -4.7,-2 Z" fill="{color}"/>'
+        f'<path d="M4.7,-2 A4.3,4.3 0 0 0 13,-2 Z" fill="{color}"/>'
+        f'<rect x="-6" y="7" width="12" height="2.4" rx="1.2" fill="{color}"/>'
+    )
+
+
+def _icon_bucket(color: str) -> str:
+    """A storage bucket/pail (narrower base, wider rim, a handle arc) -
+    distinct from _icon_database's cylinder, for content that names a
+    concrete storage container (e.g. "S3 bucket") rather than a generic
+    database."""
+    return (
+        f'<path d="M-8,-5 L8,-5 L6,9 L-6,9 Z" fill="{color}"/>'
+        f'<path d="M-6,-5 A6,5 0 0 1 6,-5" fill="none" stroke="{color}" stroke-width="2"/>'
+    )
+
+
 def _icon_database(color: str) -> str:
     return (
         f'<rect x="-8" y="-7" width="16" height="14" fill="{color}"/>'
@@ -461,7 +551,9 @@ _ICON_DRAWERS: dict[str, Callable[[str], str]] = {
     "target": _icon_target, "goal": _icon_target, "objective": _icon_target, "focus": _icon_target,
     "arrow": _icon_arrow, "direction": _icon_arrow, "next": _icon_arrow,
     "document": _icon_document, "file": _icon_document, "report": _icon_document, "policy": _icon_document,
-    "database": _icon_database, "storage": _icon_database, "data_store": _icon_database,
+    "database": _icon_database, "data_store": _icon_database,
+    "bucket": _icon_bucket, "storage": _icon_bucket, "s3": _icon_bucket, "container": _icon_bucket,
+    "scales": _icon_scales, "justice": _icon_scales, "compliance": _icon_scales, "permission": _icon_scales, "evaluation": _icon_scales,
     "cloud": _icon_cloud, "network": _icon_cloud, "infrastructure": _icon_cloud,
     "globe": _icon_globe, "world": _icon_globe, "global": _icon_globe,
     "mail": _icon_mail, "email": _icon_mail, "message": _icon_mail, "communication": _icon_mail,
@@ -509,7 +601,9 @@ def _icon_badge(node: DiagramNode, *, cx: float, cy: float, theme: TemplateTheme
         return ""
     fill = color or theme.accent_color
     return (
-        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{_ICON_BADGE_RADIUS:.1f}" fill="{fill}"/>'
+        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{_ICON_BADGE_RADIUS:.1f}" fill="{fill}" '
+        f'filter="url(#{_SHADOW_FILTER_ID})"/>'
+        f"{_sheen_overlay_circle(cx, cy, _ICON_BADGE_RADIUS)}"
         f"{icon_svg}"
     )
 
@@ -651,8 +745,10 @@ def _node_block(
     if box_shape == "pill":
         parts.append(
             f'<rect class="diagram-box" x="{x:.1f}" y="{y:.1f}" width="{width:.1f}" height="{height:.1f}" '
-            f'rx="{height / 2:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="{stroke_width}"/>'
+            f'rx="{height / 2:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="{stroke_width}" '
+            f'filter="url(#{_SHADOW_FILTER_ID})"/>'
         )
+        parts.append(_sheen_overlay_rect(x, y, width, height, height / 2))
     elif box_shape == "store":
         # Open-ended: a borderless fill (for text contrast) plus separate
         # top/bottom lines only - never left/right, which is what makes this
@@ -673,8 +769,10 @@ def _node_block(
         rx = 0 if box_shape == "sharp" else 10
         parts.append(
             f'<rect class="diagram-box" x="{x:.1f}" y="{y:.1f}" width="{width:.1f}" height="{height:.1f}" '
-            f'rx="{rx}" fill="{fill}" stroke="{stroke}" stroke-width="{stroke_width}"/>'
+            f'rx="{rx}" fill="{fill}" stroke="{stroke}" stroke-width="{stroke_width}" '
+            f'filter="url(#{_SHADOW_FILTER_ID})"/>'
         )
+        parts.append(_sheen_overlay_rect(x, y, width, height, rx))
     if has_icon:
         icon_cx = x + BOX_PADDING + _ICON_BADGE_RADIUS
         icon_cy = y + height / 2
@@ -1773,7 +1871,24 @@ _DFD_COLORS = {
     "entity": ("#bfdbfe", "#1d4ed8"),  # external entity - blue box
     "store": ("#fef08a", "#ca8a04"),  # data store - yellow open box
 }
-_DFD_PROCESS_R = 68.0
+# Raised from the original 68.0 (136px diameter) - a real, confirmed
+# complaint: a DFD's entity/store boxes already use the FULL available
+# `box_w` (CANVAS_WIDTH - 2*MARGIN, ~800px - see _layout_dfd), but a
+# process circle only ever grew to fit its OWN label (via
+# `_circle_node_size`'s "never truncates, grows past its minimum radius"
+# contract - see that call site's own comment), never to use the width
+# already available to it - so a diagram stacked mostly or entirely of
+# process circles (no entity/store boxes to anchor the eye to the real
+# canvas width) read as a narrow column of small circles with a sea of
+# wasted margin on both sides, exactly like the concept_experience
+# renderer's own ":only-child" narrow-card bug this session already fixed
+# for the OTHER diagram pipeline. 130.0 (260px diameter, ~33% of the
+# ~800px canvas) is a deliberate, bounded increase - not dynamically sized
+# to the full canvas width, which would make a short one-word label's
+# circle absurdly large - comfortably legible and proportioned without
+# ever risking overlap (DFD nodes stack vertically, never share a row, so
+# a wider circle has no horizontal neighbour to collide with).
+_DFD_PROCESS_R = 130.0
 # Bigger than RING_LABEL_SIZE (15.0, the bare floor every other ring/mesh
 # kind shares) - a real, confirmed complaint: DFD's own canvas is always
 # the fixed CANVAS_WIDTH (it stacks vertically, never grows wider the way
@@ -1785,7 +1900,13 @@ _DFD_PROCESS_R = 68.0
 # own label size can never cascade into an oversized canvas the way it
 # could for network_mesh - see that kind's own font-shrink loop), so it
 # can safely sit well above the floor instead of right on top of it.
-_DFD_LABEL_SIZE = 18.0
+# Raised again from 18.0 to 22.0 for the same real complaint as the radius
+# increase above: at the page's own CONTENT_WIDTH scale-down (666/880),
+# 18.0 rendered at only ≈13.6px - legible but genuinely small at normal
+# reading size; 22.0 renders at ≈16.65px, matching the comfortable label
+# size this session's other diagram pipeline (concept_experience) already
+# uses for its own card labels (15-18px).
+_DFD_LABEL_SIZE = 22.0
 
 
 def _layout_dfd(
@@ -2351,8 +2472,62 @@ def _curved_connector(
     )
 
 
+#  Status-badge keyword classification for a Key table row's condition text
+#  (decision_tree's "If {edge.label}: leads to {child}" rows - see
+#  _layout_decision_tree's own "no text on arrows, a Key row instead" rule
+#  above). Deliberately narrow, whole-word matching only - a label that
+#  merely CONTAINS one of these as a substring of a longer word (e.g. a
+#  node genuinely named "Disallowed" or "Allowance") must never get
+#  mis-classified, so this never does a loose substring check.
+_STATUS_BADGE_POSITIVE_WORDS = {"yes", "true", "allow", "allowed", "approved", "pass", "ok"}
+_STATUS_BADGE_NEGATIVE_WORDS = {"no", "false", "deny", "denied", "rejected", "fail", "blocked"}
+
+
+def _status_badge_kind(text: str) -> str:
+    """"positive" (green), "negative" (red), or "" (no real status
+    semantics - the overwhelming majority of real decision labels, e.g.
+    "if cache hit" or a numeric threshold, which must keep today's plain
+    numbered-key look, never a guessed colour)."""
+    word = text.strip().strip(":").strip().lower()
+    if word in _STATUS_BADGE_POSITIVE_WORDS:
+        return "positive"
+    if word in _STATUS_BADGE_NEGATIVE_WORDS:
+        return "negative"
+    return ""
+
+
+# (fill, stroke, text) - only ever used for a Key row whose condition text
+# unambiguously named a yes/no-style outcome (see _status_badge_kind above).
+_STATUS_BADGE_COLORS = {
+    "positive": ("#dcfce7", "#16a34a", "#166534"),
+    "negative": ("#fee2e2", "#dc2626", "#991b1b"),
+}
+
+
+def _status_badge_pill(cx_left: float, cy: float, label: str) -> str:
+    """A small pill badge (e.g. "YES"/"ALLOW") in place of the Key table's
+    plain "1. "/"- " prefix, for a row whose condition is a real yes/no-
+    style outcome - the semantic ALLOW/DENY/YES/NO status badge look a
+    real textbook decision-flow diagram uses, reusing this module's own
+    shadow/sheen polish (see _SHADOW_FILTER_ID) for consistency with every
+    other badge/box this file now draws. Returns (svg, width) so the
+    caller can reserve exactly the room this pill actually used."""
+    fill, stroke, text_color = _STATUS_BADGE_COLORS[_status_badge_kind(label)]
+    text = label.strip().upper()
+    pill_w = max(44.0, len(text) * 7.2 + 16.0)
+    pill_h = 20.0
+    x = cx_left
+    y = cy - pill_h / 2
+    return (
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" rx="{pill_h / 2:.1f}" '
+        f'fill="{fill}" stroke="{stroke}" stroke-width="1.5" filter="url(#{_SHADOW_FILTER_ID})"/>'
+        f'<text x="{x + pill_w / 2:.1f}" y="{cy + 4.0:.1f}" font-size="11" font-weight="700" '
+        f'fill="{text_color}" text-anchor="middle">{escape(text)}</text>'
+    ), pill_w
+
+
 def _key_table_rows(
-    entries: list[tuple[str, str, str]],
+    entries: list[tuple[str, str, str]] | list[tuple[str, str, str, str]],
     *,
     top: float,
     width: float,
@@ -2361,25 +2536,38 @@ def _key_table_rows(
 ) -> tuple[list[str], float]:
     """The full explanation for each ring/wheel node, moved OUT of the
     diagram itself into a plain, textbook-style key below it - one row per
-    entry, `(number-or-"" , label, detail)`. Every line wraps generously
-    (`_wrap`'s own `max_lines` set high) rather than ever truncating -
-    the single reason this table exists at all is so a node's full
-    explanation has somewhere to go that ISN'T a cramped circle.
-    `row_gap_scale` (see _layout_ring_process's own docstring) only
-    compacts the whitespace BETWEEN rows - text size and content are
-    exactly as legible compacted as not."""
+    entry, `(number-or-"" , label, detail)`, or `(number-or-"", label,
+    detail, status_kind)` - the optional 4th element, only ever non-empty
+    for decision_tree's yes/no-style condition rows (see
+    _status_badge_kind), swaps the plain "1. "/"- " text prefix for a real
+    coloured status-badge pill; every existing 3-tuple caller is completely
+    unaffected. Every line wraps generously (`_wrap`'s own `max_lines` set
+    high) rather than ever truncating - the single reason this table
+    exists at all is so a node's full explanation has somewhere to go that
+    ISN'T a cramped circle. `row_gap_scale` (see _layout_ring_process's own
+    docstring) only compacts the whitespace BETWEEN rows - text size and
+    content are exactly as legible compacted as not."""
     row_font, detail_font = _scaled_font_size(KEY_TABLE_LABEL_SIZE), _scaled_font_size(12.0)
     elements: list[str] = [
         f'<line x1="{MARGIN:.1f}" y1="{top:.1f}" x2="{MARGIN + width:.1f}" y2="{top:.1f}" '
         f'stroke="{theme.border_color}" stroke-width="1"/>'
     ]
     y = top + 24.0 * row_gap_scale
-    for number, label, detail in entries:
+    for entry in entries:
+        number, label, detail = entry[0], entry[1], entry[2]
+        condition_text = entry[3] if len(entry) > 3 else ""
         if not label.strip():
             continue
-        prefix = f"{number}. " if number else "• "
+        text_x = MARGIN
+        if condition_text and _status_badge_kind(condition_text):
+            pill_svg, pill_w = _status_badge_pill(MARGIN, y - row_font * 0.32, condition_text)
+            elements.append(pill_svg)
+            text_x = MARGIN + pill_w + 10.0
+            prefix = ""
+        else:
+            prefix = f"{number}. " if number else "• "
         label_svg, label_h = _text(
-            MARGIN,
+            text_x,
             y,
             [f"{prefix}{label.strip()}"],
             font_size=row_font,
@@ -7328,7 +7516,9 @@ def _layout_decision_tree(
             )
             if edge.label.strip() and edge.target in by_id:
                 child_label = by_id[edge.target].label.strip()
-                key_entries.append(("", f"If {edge.label.strip()}", f"leads to “{child_label}”"))
+                key_entries.append(
+                    ("", f"If {edge.label.strip()}", f"leads to “{child_label}”", edge.label.strip())
+                )
 
     bottom = y - _DECISION_TREE_ROW_GAP
     key_gap = 28.0
@@ -9548,17 +9738,36 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
         # `top += title_h + 20` just below already sizes the rest of the
         # layout from the title's REAL height, so a second line costs
         # nothing but a little vertical space - never a layout bug.
+        # A gradient-less (see _sheen_overlay_rect's own comment on why -
+        # no per-render id-collision risk) accent banner behind the title,
+        # white bold text on top - the "clean section header/title banner"
+        # look real presentation-software infographics use, instead of
+        # plain text floating on the page background. The underlying
+        # title_lines/sizing/wrap contract is completely unchanged (same
+        # `_wrap`/`_text` calls, same 2-line-never-truncate guarantee) -
+        # only the background behind it and its colour are new, so every
+        # existing "does the title text say X" test keeps passing.
         title_font_size = _scaled_font_size(21)
-        title_lines = _wrap(spec.title, font_size=title_font_size, width=CANVAS_WIDTH - 2 * MARGIN, max_lines=2, bold=True)
-        title_svg, title_h = _text(
+        title_lines = _wrap(spec.title, font_size=title_font_size, width=CANVAS_WIDTH - 2 * MARGIN - 32, max_lines=2, bold=True)
+        bar_pad = 14.0
+        _title_text_svg, title_text_h = _text(
             CANVAS_WIDTH / 2,
-            top + title_font_size,
+            top + bar_pad + title_font_size,
             title_lines,
             font_size=title_font_size,
             weight=700,
-            color=theme.text_color,
+            color="#ffffff",
             font_family=theme.font_family,
         )
+        bar_h = title_text_h + 2 * bar_pad
+        bar_w = CANVAS_WIDTH - 2 * MARGIN
+        title_svg = (
+            f'<rect x="{MARGIN:.1f}" y="{top:.1f}" width="{bar_w:.1f}" height="{bar_h:.1f}" rx="12" '
+            f'fill="{theme.accent_color}" filter="url(#{_SHADOW_FILTER_ID})"/>'
+            f"{_sheen_overlay_rect(MARGIN, top, bar_w, bar_h, 12)}"
+            f"{_title_text_svg}"
+        )
+        title_h = bar_h
         top += title_h + 20
 
     canvas_w = CANVAS_WIDTH
@@ -9742,7 +9951,7 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {canvas_w:.0f} {canvas_h:.0f}" '
         f'width="{canvas_w:.0f}" height="{canvas_h:.0f}" role="img">'
-        f"{doc_title}{style}"
+        f"{doc_title}{style}{_soft_shadow_filter()}"
         f'<rect x="0" y="0" width="{canvas_w:.0f}" height="{canvas_h:.0f}" fill="{theme.page_background}"/>'
         f"{title_svg}{body}</svg>"
     )

@@ -710,8 +710,44 @@ async def test_generate_text_free_illustration_retries_once_if_text_survives(mon
     assert verify_calls["n"] == 3
 
 
+async def test_generate_text_free_illustration_makes_a_third_attempt_if_both_earlier_ones_still_have_text(
+    monkeypatch,
+):
+    """Root-cause fix for a real, confirmed client complaint: a plain
+    decorative icon with no text requirement at all was still getting
+    withheld because FLUX.2-flex hallucinated unwanted text on BOTH of the
+    previous two bounded attempts. FLUX.2-flex generation is cheap (see
+    app.core.pricing) compared to the labelled gpt-image path, so a third,
+    further-simplified attempt is worth making before giving up - this
+    locks in that the retry actually happens and actually succeeds when
+    the third attempt comes back clean."""
+    svc = ImageService()
+    prompts_used: list[str] = []
+    verify_calls = {"n": 0}
+
+    async def fake_image(*, prompt, size=None, phase="image", provider=None):
+        prompts_used.append(prompt)
+        return f"attempt-{len(prompts_used)}".encode()
+
+    async def fake_verify(image):
+        verify_calls["n"] += 1
+        # first two attempts still have text, the third (simplified) attempt is clean
+        return ["coan oicts"] if verify_calls["n"] <= 2 else []
+
+    svc.ai.image = fake_image  # type: ignore[method-assign]
+    svc._verify_image_has_no_text = fake_verify  # type: ignore[method-assign]
+
+    data, verified = await svc._generate_text_free_illustration("a prompt", block_id="b1")
+    assert data == b"attempt-3"
+    assert verified is True
+    assert len(prompts_used) == 3
+    assert "zero text" in prompts_used[1].lower()
+    assert "zero text" in prompts_used[2].lower()
+    assert "simplify" in prompts_used[2].lower()  # the third attempt is the simplified one
+
+
 async def test_generate_text_free_illustration_honestly_reports_unverified_if_still_has_text():
-    """Bounded at 2 attempts, never unlimited - whatever the final attempt
+    """Bounded at 3 attempts, never unlimited - whatever the final attempt
     produces ships, but with an HONEST verified=False if text is still
     there, never silently accepted as correct just because attempts ran
     out (the same contract _generate_with_text_check already keeps)."""
@@ -723,15 +759,15 @@ async def test_generate_text_free_illustration_honestly_reports_unverified_if_st
         return f"attempt-{len(prompts_used)}".encode()
 
     async def fake_verify(image):
-        return ["coan oicts"]  # every attempt, including the emphatic retry, still has text
+        return ["coan oicts"]  # every attempt, including both retries, still has text
 
     svc.ai.image = fake_image  # type: ignore[method-assign]
     svc._verify_image_has_no_text = fake_verify  # type: ignore[method-assign]
 
     data, verified = await svc._generate_text_free_illustration("a prompt", block_id="b1")
-    assert data == b"attempt-2"
+    assert data == b"attempt-3"
     assert verified is False  # honestly reported as unverified, not claimed correct
-    assert len(prompts_used) == 2  # bounded - never a third attempt
+    assert len(prompts_used) == 3  # bounded - never a fourth attempt
 
 
 async def test_a_false_clean_verdict_on_the_first_check_is_caught_by_the_second_opinion():
@@ -4007,15 +4043,17 @@ async def test_textbook_illustration_uses_the_textbook_image_provider_override()
     assert seen_providers == ["openai"]
 
 
-async def test_textbook_illustration_defaults_to_azure_mai_not_gpt_image_1():
+async def test_textbook_illustration_defaults_to_azure_openai_not_gpt_image_1():
     """The migration this test guards: `textbook_image_provider`'s own
-    DEFAULT (no override at all) must resolve to "azure_mai" - Azure
-    MAI-Image-2.6 - not fall through to the OpenAI gpt-image-1 path, which
-    is exactly what this category used to default to before the migration.
-    Unrelated illustrations are unaffected (see the next test) - only this
-    category's default changed."""
+    DEFAULT (no override at all) must resolve to "azure_openai" - Azure's
+    hosted GPT-Image-2.5-Sunburst - not fall through to the OpenAI
+    gpt-image-1 path (retired) or stay on the earlier "azure_mai" default
+    (MAI-Image-2.6 was measurably less reliable at precise text in this
+    project's own test - see Settings.textbook_image_provider's own
+    docstring). Unrelated illustrations are unaffected (see the next
+    test) - only this category's default changed."""
     settings = get_settings().model_copy(update={"image_provider": "openai"})
-    assert settings.textbook_image_provider == "azure_mai"  # the new default
+    assert settings.textbook_image_provider == "azure_openai"  # the new default
     svc = ImageService(ai=_FakeAI(is_mock=False), settings=settings)
     seen_providers = []
 
@@ -4031,7 +4069,7 @@ async def test_textbook_illustration_defaults_to_azure_mai_not_gpt_image_1():
         course_id="course_default_textbook_provider", block=block, template=template, course_title="Test Course",
     )
     assert ok is True
-    assert seen_providers == ["azure_mai"]
+    assert seen_providers == ["azure_openai"]
 
 
 async def test_non_textbook_illustration_does_not_override_the_provider():
@@ -4087,7 +4125,7 @@ async def test_section_intro_and_default_style_illustrations_default_to_azure_fl
         )
         assert ok is True
     # None == "use settings.image_provider" (azure) - never forced to
-    # azure_mai (textbook-only) or openai (no longer the default anywhere).
+    # azure_openai (textbook-only) or openai (no longer the default anywhere).
     assert seen_providers == [None, None]
 
 
@@ -5804,19 +5842,20 @@ async def test_case7_best_candidate_tracking_prefers_a_later_clean_attempt_over_
     assert block.content.get("visual_qa_findings") == []
 
 
-async def test_conditional_shipping_policy_applies_identically_on_the_azure_mai_textbook_path(monkeypatch):
-    """Identical policy semantics for Azure MAI (`is_textbook=True` ->
-    `provider = settings.textbook_image_provider`, "azure_mai") as for the
-    default FLUX path below - one shared decision point (`_scientific_
-    check_failed`'s classification inside `_generate_illustration`), never
-    two parallel implementations. (`provider` is derived internally from
-    `is_textbook`, not an argument of this method - set via the real
-    `illustration_style` trigger, not injected directly, so this exercises
-    the real dispatch, not a stub of it.)"""
+async def test_conditional_shipping_policy_applies_identically_on_the_azure_openai_textbook_path(monkeypatch):
+    """Identical policy semantics for the Azure-hosted GPT-Image-2.5-Sunburst
+    textbook path (`is_textbook=True` -> `provider = settings.
+    textbook_image_provider`, "azure_openai") as for the default FLUX path
+    below - one shared decision point (`_scientific_check_failed`'s
+    classification inside `_generate_illustration`), never two parallel
+    implementations. (`provider` is derived internally from `is_textbook`,
+    not an argument of this method - set via the real `illustration_style`
+    trigger, not injected directly, so this exercises the real dispatch,
+    not a stub of it.)"""
     svc = ImageService()
 
     async def fake_image(*, prompt, size=None, phase="image", provider=None):
-        assert provider == svc.settings.textbook_image_provider == "azure_mai"
+        assert provider == svc.settings.textbook_image_provider == "azure_openai"
         return b"png-bytes"
 
     async def fake_structured(*, schema, **kwargs):
@@ -5833,7 +5872,7 @@ async def test_conditional_shipping_policy_applies_identically_on_the_azure_mai_
     template = load_template("technical")
 
     ok = await svc._generate_illustration(
-        course_id="course_parity_azure_mai", block=block, template=template, course_title="Physics",
+        course_id="course_parity_azure_openai", block=block, template=template, course_title="Physics",
     )
 
     assert ok is True
@@ -6017,3 +6056,131 @@ async def test_automatic_generation_without_an_explicit_replace_still_uses_the_g
     assert ok is True
     assert block.content["path"].endswith(".svg")
     assert "generation_mode" not in block.content
+
+
+# ---------------------------------------------------------------------------
+# ImageService._crop_to_content_bbox / _resize_section_intro - root-cause fix
+# for a real, confirmed client complaint: a section_intro icon's own card
+# showed a lot of dead blank space around a small subject. Confirmed NOT a
+# layout/box-sizing bug (image_box_height already sizes the box to the real
+# image's real aspect ratio correctly) - the blank margin is baked into the
+# generated PNG's own pixels (FLUX routinely leaves flat background canvas
+# around a small icon even when asked for one clear centred subject).
+# ---------------------------------------------------------------------------
+
+
+def _solid_png(width: int, height: int, background, patch: tuple[int, int, int, int] | None = None) -> bytes:
+    """A real PNG: `background` color everywhere, with an optional
+    `patch` rect (left, top, right, bottom) filled a different, visibly
+    distinct color - a minimal stand-in for "a small icon on a big blank
+    canvas" without needing a real generated asset."""
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (width, height), background)
+    if patch is not None:
+        ImageDraw.Draw(image).rectangle(patch, fill=(20, 120, 200))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class TestCropToContentBbox:
+    def test_trims_a_uniform_background_margin_around_a_small_subject(self):
+        from PIL import Image
+
+        # A 400x300 canvas, cream background, with a small 100x100 "icon"
+        # patch roughly centred - the exact shape of the confirmed real bug.
+        data = _solid_png(400, 300, (250, 248, 240), patch=(150, 100, 250, 200))
+        image = Image.open(__import__("io").BytesIO(data)).convert("RGB")
+
+        cropped = ImageService._crop_to_content_bbox(image)
+
+        # Tightly cropped (plus padding) - nowhere near the original 400x300
+        # canvas, but still comfortably larger than the bare 100x100 patch
+        # (padding is added, never a pixel-tight crop).
+        assert cropped.size != (400, 300)
+        assert cropped.width < 300
+        assert cropped.height < 250
+        assert cropped.width >= 100 and cropped.height >= 100
+
+    def test_leaves_a_full_bleed_image_untouched(self):
+        """No confident background margin to find (content already fills
+        the frame) - must never crop into a genuinely full-bleed picture."""
+        from PIL import Image
+
+        data = _solid_png(400, 300, (20, 120, 200))  # one solid color, no patch at all
+        image = Image.open(__import__("io").BytesIO(data)).convert("RGB")
+
+        result = ImageService._crop_to_content_bbox(image)
+        assert result.size == (400, 300)
+
+    def test_leaves_an_image_whose_corners_disagree_untouched(self):
+        """Different colors in different corners - never confidently a
+        single flat background - so this must not guess and crop."""
+        from PIL import Image
+
+        data = _solid_png(400, 300, (250, 248, 240), patch=(0, 0, 400, 150))
+        image = Image.open(__import__("io").BytesIO(data)).convert("RGB")
+
+        result = ImageService._crop_to_content_bbox(image)
+        assert result.size == (400, 300)
+
+
+class TestResizeSectionIntro:
+    def test_output_is_always_the_fixed_target_size(self):
+        data = _solid_png(1024, 1024, (250, 248, 240), patch=(400, 400, 600, 600))
+        resized = ImageService._resize_section_intro(data)
+
+        from io import BytesIO
+
+        from PIL import Image
+
+        with Image.open(BytesIO(resized)) as image:
+            assert image.size == (ImageService._SECTION_INTRO_WIDTH, ImageService._SECTION_INTRO_HEIGHT)
+
+    def test_a_small_subject_on_a_big_blank_canvas_fills_more_of_the_output_frame(self):
+        """The actual, end-to-end regression check: compare how much of the
+        final 400x300 output the subject occupies with vs. without the
+        content-bbox crop - the real fix must make the subject visibly
+        bigger in the final frame, not just change intermediate sizes."""
+        from io import BytesIO
+
+        from PIL import Image
+
+        raw = _solid_png(1024, 1024, (250, 248, 240), patch=(450, 450, 574, 574))  # a small, centred 124x124 patch
+
+        resized = ImageService._resize_section_intro(raw)
+        with Image.open(BytesIO(resized)) as fixed_image:
+            fixed_pixels = sum(
+                1 for pixel in fixed_image.getdata() if pixel != fixed_image.getpixel((0, 0))
+            )
+
+        # The OLD behaviour (center-crop-to-4:3 + resize, no content-bbox
+        # trim first) - reproduced here directly to prove the fix actually
+        # changes the outcome, not just that a method runs without error.
+        with Image.open(BytesIO(raw)) as old:
+            old = old.convert("RGB")
+            w, h = old.size
+            target_ratio = ImageService._SECTION_INTRO_WIDTH / ImageService._SECTION_INTRO_HEIGHT
+            current_ratio = w / h
+            if current_ratio > target_ratio:
+                new_w = round(h * target_ratio)
+                left = (w - new_w) // 2
+                old = old.crop((left, 0, left + new_w, h))
+            elif current_ratio < target_ratio:
+                new_h = round(w / target_ratio)
+                top = (h - new_h) // 2
+                old = old.crop((0, top, w, top + new_h))
+            old = old.resize(
+                (ImageService._SECTION_INTRO_WIDTH, ImageService._SECTION_INTRO_HEIGHT), Image.LANCZOS
+            )
+            old_pixels = sum(1 for pixel in old.getdata() if pixel != old.getpixel((0, 0)))
+
+        assert fixed_pixels > old_pixels
+
+    def test_never_blocks_generation_on_a_resize_failure(self):
+        garbage = b"not a real png at all"
+        result = ImageService._resize_section_intro(garbage)
+        assert result == garbage  # ships the original bytes rather than raising

@@ -121,11 +121,24 @@ function reducer(state: EditorState, action: Action): EditorState {
       };
 
     case "set":
+      // Root-cause fix for a real, confirmed bug ("Unknown block ids:
+      // block_...", rejected by the backend before it even reaches the AI
+      // model - see EditorAgent._resolve_selection): unlike "sync"/
+      // "reconcile"/"undo"/"redo" right below, this case never re-validated
+      // `selectedIds` against the document it just adopted. `mutate()`
+      // dispatches this for EVERY local change (including
+      // `applyDocumentPatch`'s own optimistic application of an AI patch,
+      // which can legitimately replace a block with a brand-new id via
+      // `replace_block`) - so a still-selected id could silently survive
+      // pointing at a block that no longer exists, and the next AI Assistant
+      // message sent while it's selected would send that stale id straight
+      // to the backend.
       return {
         ...state,
         document: action.document,
         dirty: true,
         activePageIndex: clampPage(action.document, state.activePageIndex),
+        selectedIds: state.selectedIds.filter((id) => locateBlock(action.document, id)),
       };
 
     case "select":

@@ -105,12 +105,15 @@
   }
   code { font-family: {{ theme.mono_font_family }}; }
 
-  table { width: 100%; border-collapse: collapse; }
-  th, td {
-    text-align: left; padding: 8px 10px; vertical-align: top;
-    border-bottom: 1px solid {{ theme.table_border }};
+  table {
+    width: 100%; border-collapse: separate; border-spacing: 0;
+    border-radius: 10px; overflow: hidden; border: 1px solid {{ theme.table_border }};
   }
-  th { font-weight: 700; background: {{ theme.table_header_bg }}; }
+  th, td { text-align: left; padding: 10px 14px; vertical-align: top; }
+  th { font-weight: 700; background: {{ theme.table_header_bg }}; border-bottom: 2px solid {{ theme.table_border }}; }
+  td { border-bottom: 1px solid {{ theme.table_border }}; }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:nth-child(even) td { background: color-mix(in srgb, {{ theme.table_border }} 12%, transparent); }
 
   .quiz-q { margin-bottom: 12px; }
   .quiz-q .q { font-weight: 600; }
@@ -295,7 +298,7 @@
       <div class="label" style="color:{{ b.accent }}">{{ c.get('title', 'Knowledge Check') }}</div>
       {% for q in c.get('questions', []) %}
       <div class="quiz-q">
-        <div class="q">{{ loop.index }}. {{ q.get('question', '') }}</div>
+        <div class="q">{{ c.get('question_offset', 0) + loop.index }}. {{ q.get('question', '') }}</div>
         {% if q.get('options') %}
         <ol class="quiz-opts" type="A">{% for opt in q.get('options') %}<li>{{ opt }}</li>{% endfor %}</ol>
         {% endif %}

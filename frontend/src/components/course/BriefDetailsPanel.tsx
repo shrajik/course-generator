@@ -105,10 +105,18 @@ export function BriefDetailsPanel({ tasks, businessGoal, performanceGap, compani
               value={tasks.join("\n")}
               onChange={(event) =>
                 onChange({
+                  // Root-cause fix for a real, confirmed bug: trimming each
+                  // line on every keystroke (the old `.map((line) =>
+                  // line.trim())`) stripped a just-typed trailing space the
+                  // very next render, before the learner could type the next
+                  // word - this controlled textarea's own `value` snapped
+                  // back without it, which read as "the spacebar doesn't
+                  // work". Blank lines are still dropped (same end result),
+                  // but a line's own text is no longer mutated while the
+                  // person is still typing it.
                   tasks: event.target.value
                     .split("\n")
-                    .map((line) => line.trim())
-                    .filter(Boolean),
+                    .filter((line) => line.trim() !== ""),
                 })
               }
               placeholder={"Recognise a reportable data incident\nClassify the incident by severity"}

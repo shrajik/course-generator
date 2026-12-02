@@ -14,15 +14,18 @@ export function TableBlock({ block, editable, onEdit }: BlockViewProps) {
 
   return (
     <div>
-      <table className="w-full border-collapse text-left">
+      <table
+        className="w-full border-separate border-spacing-0 rounded-[10px] overflow-hidden text-left"
+        style={{ border: `1px solid ${border}` }}
+      >
         {columns.length > 0 ? (
           <thead>
             <tr>
               {columns.map((column, index) => (
                 <th
                   key={index}
-                  className="px-2.5 py-2 align-top font-bold"
-                  style={{ background: headerBg, borderBottom: `1px solid ${border}` }}
+                  className="px-3.5 py-2.5 align-top font-bold"
+                  style={{ background: headerBg, borderBottom: `2px solid ${border}` }}
                 >
                   <EditableText
                     as="span"
@@ -38,12 +41,15 @@ export function TableBlock({ block, editable, onEdit }: BlockViewProps) {
         ) : null}
         <tbody>
           {rows.map((row, rowIndex) => (
-            <tr key={rowIndex}>
+            <tr
+              key={rowIndex}
+              style={rowIndex % 2 === 1 ? { background: `color-mix(in srgb, ${border} 12%, transparent)` } : undefined}
+            >
               {asStringArray(row?.cells).map((cell, cellIndex) => (
                 <td
                   key={cellIndex}
-                  className="px-2.5 py-2 align-top"
-                  style={{ borderBottom: `1px solid ${border}` }}
+                  className="px-3.5 py-2.5 align-top"
+                  style={rowIndex === rows.length - 1 ? undefined : { borderBottom: `1px solid ${border}` }}
                 >
                   <EditableText
                     as="span"

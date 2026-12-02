@@ -24,8 +24,10 @@ appears" contract every other fallback in this pipeline uses.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 from html import escape as _esc
 
@@ -71,7 +73,91 @@ _CEV_PALETTE: dict[str, _CevColorRole] = {
 
 def _resolve_color_role(color_role: str) -> _CevColorRole:
     """Unknown/blank roles fall back to "neutral" - never a hard failure."""
-    return _CEV_PALETTE.get((color_role or "").strip().lower(), _CEV_PALETTE["neutral"])
+    key = (color_role or "").strip().lower()
+    if key in _CEV_PALETTE:
+        return _CEV_PALETTE[key]
+    # A genuinely unrecognised/blank role - the CURRENT diagram's own
+    # neutral (see _diagram_neutral_role/_diagram_accent_theme below),
+    # never the fixed global one directly - this is what makes an unroled
+    # entity's own card actually vary per diagram, not just the arrows/
+    # stems. Defaults to the original fixed slate for any caller that
+    # never went through render_concept_experience_html's own context
+    # (every existing test that builds a card directly, unaffected).
+    return _diagram_neutral_role.get()
+
+
+# ---------------------------------------------------------------------------
+# Root-cause fix for a real, confirmed client complaint: every
+# concept_experience diagram in a course drew its unroled cards' fill/
+# stroke AND its shared arrows/stems/rails from the SAME two fixed
+# constants - `_CEV_PALETTE["neutral"]` and `theme.accent_color` - neither
+# ever varying, so every diagram's own look (independent of whatever
+# per-entity `color_role` colours its ROLED cards specifically) read as
+# "the same flowchart over and over" rather than the varied, deliberately-
+# styled visuals a real course's own illustrations already get (see
+# DEFAULT_ILLUSTRATION_GUIDANCE's own per-topic colour variety). Reuses the
+# exact, already-validated (fill, stroke) hex pairs from app.render.
+# diagram_renderer._CYCLING_PALETTES["vibrant"]/["muted"] - the same
+# colourblind-checked hues this codebase already trusts for a DIFFERENT
+# diagram pipeline's per-node cycling - rather than inventing a second,
+# untested colour set. 10 combinations, picked for maximum separation
+# across the set (not just "the first 10 in the dict"). `text` stays the
+# existing neutral's own dark slate (#1e293b) for every variant - legible
+# over any of these pale fills, so only fill/stroke (the part that reads as
+# "this diagram's colour") vary, never contrast/readability.
+# ---------------------------------------------------------------------------
+_DIAGRAM_STYLE_PALETTES: list[_CevColorRole] = [
+    _CevColorRole(fill="#cde2fb", stroke="#2a78d6", text="#1e293b"),  # blue
+    _CevColorRole(fill="#fbdbc9", stroke="#eb6834", text="#1e293b"),  # orange
+    _CevColorRole(fill="#c3f0dc", stroke="#1baf7a", text="#1e293b"),  # aqua
+    _CevColorRole(fill="#fad7e4", stroke="#e87ba4", text="#1e293b"),  # magenta
+    _CevColorRole(fill="#c2e8c2", stroke="#008300", text="#1e293b"),  # green
+    _CevColorRole(fill="#e1dcf8", stroke="#6250d6", text="#1e293b"),  # violet
+    _CevColorRole(fill="#fbd6d6", stroke="#e34948", text="#1e293b"),  # red
+    _CevColorRole(fill="#e2e9f0", stroke="#5b7a9d", text="#1e293b"),  # dusty blue
+    _CevColorRole(fill="#f2e2d8", stroke="#b76e49", text="#1e293b"),  # terracotta
+    _CevColorRole(fill="#e8e4f2", stroke="#7c6f9e", text="#1e293b"),  # muted lavender
+]
+
+# The currently-rendering diagram's own "neutral" (unroled-entity) colour -
+# a contextvar rather than a parameter threaded through the dozen-plus
+# card/step/hub functions that call `_resolve_color_role` today (every one
+# of them takes just the entity/step itself, never a theme - changing all
+# of their signatures for this would be a far larger, riskier change than
+# the actual fix needs). Defaults to the existing fixed neutral, so any
+# caller that builds a card directly (every existing test that doesn't go
+# through `render_concept_experience_html`) keeps byte-identical output.
+_diagram_neutral_role: "ContextVar[_CevColorRole]" = ContextVar(
+    "_diagram_neutral_role", default=_CEV_PALETTE["neutral"]
+)
+
+
+def _diagram_style_choice(spec: DiagramSpec) -> _CevColorRole:
+    """Picks one of the 10 combinations above, deterministically, from this
+    SPECIFIC diagram's own content (its title + every entity id, order-
+    independent) - the same diagram always picks the same combination on
+    any rebuild (idempotent, never a surprise diff), while two DIFFERENT
+    diagrams almost always land on different ones."""
+    key = spec.title.strip() + "|" + "|".join(sorted(e.id for e in spec.entities))
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return _DIAGRAM_STYLE_PALETTES[int(digest, 16) % len(_DIAGRAM_STYLE_PALETTES)]
+
+
+def _diagram_accent_theme(spec: DiagramSpec, theme: TemplateTheme) -> tuple[TemplateTheme, _CevColorRole]:
+    """Returns (theme with `accent_color`/`accent_soft` swapped to this
+    diagram's chosen combination, that same combination as a `_CevColorRole`
+    for the caller to install via `_diagram_neutral_role` for the duration
+    of this one render). An explicit `theme.diagram_palette` override (see
+    that field's own docstring - today only consulted by diagram_renderer's
+    SVG pipeline) is deliberately left alone here: that field is a single
+    course-wide choice, while the whole point here is PER-DIAGRAM variety -
+    a future per-course override would need its own, separate field, not a
+    repurposing of this one. Never touches `border_color`/`muted_color`/
+    `text_color` on the returned theme - a ROLED card already sets its own
+    `--cev-fill`/`--cev-stroke`/`--cev-text` inline from a real semantic
+    `color_role`, untouched by either mechanism here."""
+    role = _diagram_style_choice(spec)
+    return theme.model_copy(update={"accent_color": role.stroke, "accent_soft": role.fill}), role
 
 
 # --- shared chrome (title/core message/technical signature) ----------------
@@ -118,11 +204,23 @@ def _entity_icon_char(entity: VisualEntity) -> str:
     parenthetical annotation is stripped before judging word count (so
     "Car (Class)" still correctly yields "C"); anything left with more than
     one word falls back to the same neutral "◆" a non-alphabetic label
-    already gets, rather than a misleading initial."""
-    label = entity.label.strip() or entity.id
+    already gets, rather than a misleading initial.
+
+    Second root-cause fix, found while widening/colouring `_render_tree`'s
+    own badges this session: a planner-SUPPLIED `entity.icon` used to be
+    trusted completely unchecked and returned verbatim, with none of the
+    length reasoning above ever applied to it - a real, confirmed case had
+    `icon` set to whole words ("action", "service", "bucket"), which fits
+    fine in an `auto`-sized container (as `_render_tree`'s badge used to be
+    before this session) but overflows and visibly clips mid-word in any
+    FIXED-size badge (50px circle/diamond/hexagon). An explicit icon this
+    long was never a deliberate "short glyph" choice in the first place -
+    it's run through the exact same "short label or neutral ◆" reasoning a
+    missing icon already gets, rather than special-cased as always-safe."""
     icon = entity.icon.strip()
-    if icon:
+    if icon and len(icon) <= 2:
         return icon
+    label = icon or entity.label.strip() or entity.id
     core = re.sub(r"\s*\([^)]*\)\s*$", "", label).strip()
     if not core or " " in core:
         return "◆"
@@ -492,17 +590,24 @@ def _concept_map_ring_positions(count: int, radius: float) -> list[tuple[float, 
     return [(radius * math.cos(a), radius * math.sin(a)) for a in _concept_map_satellite_angles(count)]
 
 
-def _concept_map_hub_circle_html(hub: VisualEntity, *, diameter: float) -> str:
+def _concept_map_hub_circle_html(hub: VisualEntity, *, diameter: float, font_size: float | None = None) -> str:
     """The hub's own markup for the circular concept-map (hub mode only) -
     a solid-filled CIRCLE (icon + title, an optional short subtitle from
     the hub's own properties) rather than the rounded-rectangle card every
     other entity/renderer in this module uses, matching a real circular
     concept-map's own visual convention (the centre idea reads as the
-    "hub" of a wheel, not just another card)."""
+    "hub" of a wheel, not just another card).
+
+    `font_size`, when given (see `_hub_circle_diameter_and_font`), overrides
+    the CSS default 15.5px for a label too long to read comfortably even at
+    `diameter`'s own safe-grown size - the inline style only appears when a
+    caller actually passes one, so a short, ordinary label's markup (and
+    every existing test asserting on it) is completely unchanged."""
     role = _resolve_color_role(hub.color_role)
     css_vars = f"--cev-fill:{role.fill};--cev-stroke:{role.stroke};--cev-text:{role.text};"
     icon_html = f'<div class="cev-icon-badge"><span class="cev-icon">{_esc(_entity_icon_char(hub))}</span></div>'
-    label_html = f'<div class="cev-label">{_esc(hub.label.strip() or hub.id)}</div>'
+    label_style = f' style="font-size:{font_size:.1f}px;"' if font_size is not None else ""
+    label_html = f'<div class="cev-label"{label_style}>{_esc(hub.label.strip() or hub.id)}</div>'
     sub_items = "".join(
         _render_prop(k, v)
         for k, v in hub.properties.items()
@@ -515,8 +620,50 @@ def _concept_map_hub_circle_html(hub: VisualEntity, *, diameter: float) -> str:
     )
 
 
+# A real, confirmed bug (production PDF export, AWS IAM-policy course): the
+# hub circle's diameter was a FIXED fraction of the width tier
+# (`_CONCEPT_MAP_HUB_WIDTH(_COMPACT)` * 0.85 = 170px/136px) with a fixed
+# 15.5px label font, regardless of how long the hub's own label actually is -
+# unlike every other shape in this module (a `.cev-card` simply grows), a
+# CIRCLE can't grow in only one direction, so a longer-than-short label had
+# nowhere to go: real-browser measurement confirmed a realistic ~140-char
+# hub label overflowing the circle's own bottom edge by >30px, with the font
+# never shrinking to compensate. Fixed by growing the circle - using the
+# SAME content-aware size estimate (`_concept_map_card_height`) the
+# surrounding radius/clearance math already computes for this exact hub (see
+# `_concept_map_hub_layout`) - up to, but never past, `hub_w`'s own tier
+# width (200/160): that's the radius math's existing HORIZONTAL clearance
+# budget, already proven big enough for a hub of that width, so growing the
+# circle up to it (never beyond) can only ever tighten a bounding box that
+# was already safe, never reopen the overlap bug the hub/satellite
+# clearance maths are there to prevent. Only a label too long even for that
+# safe ceiling falls through to a bounded font-size shrink instead (floor
+# `_CONCEPT_MAP_HUB_LABEL_MIN_FONT`) - the same "grow within a provably safe
+# bound, then shrink only as a last resort" two-stage pattern this module's
+# other diagram-geometry fixes already use.
+_CONCEPT_MAP_HUB_LABEL_MIN_FONT = 11.5
+_CONCEPT_MAP_HUB_LABEL_BASE_FONT = 15.5
+
+
+def _hub_circle_diameter_and_font(
+    hub: VisualEntity, *, base_diameter: float, tier_width: float
+) -> tuple[float, float | None]:
+    """Returns (diameter, font_size) for `hub`'s circle - `font_size` is
+    `None` (CSS default) unless the label is long enough to need the shrink
+    stage. See the module comment above `_CONCEPT_MAP_HUB_LABEL_MIN_FONT`
+    for why `tier_width` (not an unbounded grow) is the safe ceiling."""
+    content_size = _concept_map_card_height(hub)
+    diameter = min(max(base_diameter, content_size), tier_width)
+    if content_size <= tier_width:
+        return diameter, None
+    shrink = tier_width / content_size
+    font_size = max(_CONCEPT_MAP_HUB_LABEL_MIN_FONT, _CONCEPT_MAP_HUB_LABEL_BASE_FONT * shrink)
+    return diameter, font_size
+
+
 def _concept_map_node_html(
-    entity: VisualEntity, *, dx: float, dy: float, is_hub: bool = False, hub_diameter: float = 0.0
+    entity: VisualEntity, *, dx: float, dy: float, is_hub: bool = False, hub_diameter: float = 0.0,
+    hub_font_size: float | None = None,
 ) -> str:
     """The outer wrapper's own `class` is always exactly `"cev-cmap-node"`
     (never a hub-specific variant) - existing callers/tests key off
@@ -526,7 +673,7 @@ def _concept_map_node_html(
     hub's own circle - see _concept_map_hub_circle_html) a given node
     wraps."""
     inner = (
-        _concept_map_hub_circle_html(entity, diameter=hub_diameter)
+        _concept_map_hub_circle_html(entity, diameter=hub_diameter, font_size=hub_font_size)
         if is_hub
         else _entity_card_html(entity, extra_class="cev-instance")
     )
@@ -575,10 +722,13 @@ def _concept_map_curved_spokes_svg(
     presentation-agnostic" pattern `.cev-cmap-spoke-line` already uses),
     except the arrowhead's own `fill`, which SVG `<marker>` content can't
     reliably inherit from an external stylesheet - its value is baked in
-    directly from the one color this module's style block already commits
-    to for this element at the CSS level (`_CEV_PALETTE["neutral"].stroke`
-    at `#475569`, exactly what `.cev-cmap-curve-path`'s own stroke resolves
-    to), so the two can never visually mismatch."""
+    directly from the CURRENT diagram's own neutral stroke
+    (`_diagram_neutral_role`), exactly what `.cev-cmap-curve-path`'s own
+    stroke resolves to (same contextvar, read at the same render call), so
+    the two can never visually mismatch - including across diagrams, now
+    that colour varies per diagram instead of being the single fixed
+    `#475569` slate every diagram used to share."""
+    neutral_stroke = _diagram_neutral_role.get().stroke
     paths: list[str] = []
     labels: list[str] = []
     for x1, y1, x2, y2, label in spokes:
@@ -592,7 +742,7 @@ def _concept_map_curved_spokes_svg(
     marker = (
         f'<marker id="{_CONCEPT_MAP_ARROW_MARKER_ID}" markerWidth="9" markerHeight="9" '
         f'refX="6.5" refY="3.5" orient="auto-start-reverse">'
-        f'<path d="M0,0 L7,3.5 L0,7 Z" fill="#475569"/></marker>'
+        f'<path d="M0,0 L7,3.5 L0,7 Z" fill="{neutral_stroke}"/></marker>'
     )
     view_box = f"{-container_w / 2:.1f} {-container_h / 2:.1f} {container_w:.1f} {container_h:.1f}"
     return (
@@ -757,7 +907,10 @@ def _render_concept_map_html(entities: list[VisualEntity], relationships) -> str
         radius, compact, container_w, container_h = _concept_map_hub_layout(hub, satellites)
         if compact:
             container_class += " cev-cmap-compact"
-        hub_diameter = (_CONCEPT_MAP_HUB_WIDTH_COMPACT if compact else _CONCEPT_MAP_HUB_WIDTH) * 0.85
+        tier_width = _CONCEPT_MAP_HUB_WIDTH_COMPACT if compact else _CONCEPT_MAP_HUB_WIDTH
+        hub_diameter, hub_font_size = _hub_circle_diameter_and_font(
+            hub, base_diameter=tier_width * 0.85, tier_width=tier_width
+        )
         angles = _concept_map_satellite_angles(len(satellites))
         ring = _concept_map_ring_positions(len(satellites), radius)
         positions = {satellite.id: pos for satellite, pos in zip(satellites, ring)}
@@ -765,7 +918,11 @@ def _render_concept_map_html(entities: list[VisualEntity], relationships) -> str
         label_by_target: dict[str, str] = {}
         for rel in relationships:
             label_by_target.setdefault(rel.target, _connector_label(rel.type))
-        nodes_html.append(_concept_map_node_html(hub, dx=0.0, dy=0.0, is_hub=True, hub_diameter=hub_diameter))
+        nodes_html.append(
+            _concept_map_node_html(
+                hub, dx=0.0, dy=0.0, is_hub=True, hub_diameter=hub_diameter, hub_font_size=hub_font_size,
+            )
+        )
         spokes: list[tuple[float, float, float, float, str]] = []
         for entity in satellites:
             dx, dy = positions[entity.id]
@@ -1068,6 +1225,40 @@ def _style_html(theme: TemplateTheme) -> str:
   box-shadow:0 1px 3px rgba(0,0,0,.1);
 }}
 .cev-icon{{font-size:26px;line-height:1;font-weight:700;color:#fff;}}
+/* Root-cause fix for a real, confirmed client complaint: a tree's cards
+   were still plain rounded rectangles, each with an identical circular
+   icon badge - every hierarchy diagram read as "the same boxes-in-a-grid
+   flowchart", even after width/colour variety were fixed. The CARD itself
+   stays a rounded rectangle on purpose (a hexagonal/diamond-shaped text
+   container is a real readability anti-pattern - wrapped text inside a
+   non-rectangular shape either overflows the silhouette or has to shrink
+   far more than its neighbours), but the badge - the one purely-
+   decorative accent already proven safe to vary on `.cev-zig-badge` for
+   the zig-grid chain's own cards - gets the SAME three-shape cycling here,
+   scoped to `.cev-tree-card` only so every other representation's own
+   `.cev-icon-badge` (comparison columns, concept-map hub/satellites,
+   flow-style steps) is completely untouched. "hierarchy"/"decision_tree"
+   also get `.cev-style-flow` added to the root (see _FLOW_STYLE_
+   REPRESENTATIONS) - a REAL, CONFIRMED gap this uncovered: `.cev-style-
+   flow .cev-icon-badge` (below) strips every badge's background/shape to
+   a bare, colourless icon, by design, for every OTHER flow-style kind
+   (process/cycle/etc. where a plain numbered step reads better plain) -
+   but a tree's own badge is this fix's whole point, so these selectors
+   are prefixed with `.cev-style-flow` too, to definitively out-specify
+   that rule (4 class-selectors vs its 2) rather than depend on source
+   order - restoring a real, coloured, shaped badge specifically for
+   `.cev-tree-card`, without touching what flow-style does for any other
+   representation that shares it. */
+.cev-style-flow .cev-tree-card .cev-icon-badge{{
+  width:50px;height:50px;border-radius:50%;margin:0 auto 8px;
+  background:var(--cev-stroke,{theme.accent_color});box-shadow:0 1px 3px rgba(0,0,0,.1);
+}}
+.cev-style-flow .cev-tree-card .cev-icon{{color:#fff;font-size:26px;}}
+.cev-style-flow .cev-tree-card .cev-icon-badge.cev-badge-diamond{{border-radius:20%;transform:rotate(45deg);}}
+.cev-style-flow .cev-tree-card .cev-icon-badge.cev-badge-diamond .cev-icon{{display:block;transform:rotate(-45deg);}}
+.cev-style-flow .cev-tree-card .cev-icon-badge.cev-badge-hexagon{{
+  border-radius:0;clip-path:polygon(25% 3%, 75% 3%, 100% 50%, 75% 97%, 25% 97%, 0% 50%);
+}}
 .cev-label{{font-size:15px;font-weight:800;margin-top:2px;}}
 .cev-props{{font-size:11.5px;margin-top:7px;display:flex;flex-direction:column;gap:3px;}}
 .cev-prop{{display:block;}}
@@ -1283,13 +1474,72 @@ def _style_html(theme: TemplateTheme) -> str:
    children, so a stem always lines up under its own card purely from CSS
    flex distribution - no pixel coordinates computed anywhere. */
 .cev-tree{{display:flex;flex-direction:column;align-items:stretch;}}
-.cev-tree-level{{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;}}
+.cev-tree-level{{display:flex;gap:28px;justify-content:center;flex-wrap:wrap;align-items:flex-start;}}
+/* A level below the root groups its own entities into one `.cev-tree-
+   branch` per REAL parent (see _render_tree) instead of one flat row of
+   cards - each branch stacks its own links-row directly above its own
+   cards-row, so a reader can actually see which cards share a parent,
+   rather than every card at a given depth reading as one undifferentiated
+   row regardless of lineage. `.cev-tree-branch-cards` reuses the exact
+   row layout `.cev-tree-level` always used directly on `.cev-card` before
+   this - the visual result for a SINGLE branch is unchanged, the gap
+   above (28px, was 14px) only ever shows up BETWEEN branches/root cards. */
+.cev-tree-branch{{display:flex;flex-direction:column;align-items:stretch;flex:0 0 auto;}}
+/* NOT flex-wrap:wrap, deliberately: a flex item (this branch) that is
+   ITSELF a flex-wrap container confuses the OUTER `.cev-tree-level`'s own
+   width arbitration - a real, confirmed browser behaviour, not a guess:
+   with wrap allowed here, Chromium sized a 4-card branch down to under
+   half its real content width, which then wrapped EVERY card onto its own
+   line regardless of how much page width was actually free (verified via
+   a real rendered screenshot showing exactly this). A sibling group is
+   typically a handful of cards (never the whole level); keeping this row
+   non-wrapping makes the BRANCH's true full width always win, and lets
+   `.cev-tree-level`'s own flex-wrap move the whole branch to a new line
+   as one unit if it doesn't fit - which is also the more correct
+   behaviour anyway (a branch's own cards should never split apart from
+   each other, only the branch as a whole should ever wrap). */
+.cev-tree-branch-cards{{display:flex;gap:14px;justify-content:center;}}
 .cev-tree-level .cev-card{{flex:1 1 140px;max-width:220px;}}
+/* A level with only ONE card (a mostly-linear tree with one isolated
+   branch point elsewhere - e.g. the OSI model's 7 nested layers, a real
+   confirmed case - does NOT qualify for `_render_tree`'s own whole-tree
+   "pure chain" fast path above, since that path requires EVERY level to
+   have exactly one entity) would otherwise sit at the same cramped 220px
+   cap as a genuinely 4-wide branching row, wasting most of the page's
+   real width and forcing its own text down to an illegibly small size.
+   `:only-child` targets exactly this case - a level that happens to have
+   just one card right now - without touching the Python level-building
+   logic or risking a genuinely branching row (2+ cards, `:only-child`
+   never matches). The matching link-cell gets the same treatment so a
+   solo card's stem still lines up centered underneath/above it. */
+.cev-tree-level .cev-card:only-child{{flex:0 1 520px;max-width:520px;}}
+/* A solo card now has real room to grow into (520px, not 220px) - its
+   label/icon stayed at the shared, narrow-card default size even though
+   the box around them got much wider, which still read as "small text
+   in a big empty card" rather than genuinely easier to read. Scoped to
+   :only-child specifically - a genuinely branching row's cards stay at
+   today's existing size, unaffected. */
+.cev-tree-level .cev-card:only-child .cev-label{{font-size:18px;}}
+.cev-tree-level .cev-card:only-child .cev-icon-badge{{width:58px;height:58px;}}
+.cev-tree-level .cev-card:only-child .cev-icon{{font-size:30px;}}
+.cev-tree-level .cev-card:only-child .cev-props{{font-size:13px;}}
 .cev-tree-links{{display:flex;gap:14px;justify-content:center;height:34px;}}
 .cev-tree-links .cev-tree-link-cell{{flex:1 1 140px;max-width:220px;position:relative;}}
+.cev-tree-links .cev-tree-link-cell:only-child{{flex:0 1 520px;max-width:520px;}}
 .cev-tree-link-cell::after{{
-  content:"";position:absolute;left:50%;top:0;bottom:0;width:4px;border-radius:2px;
+  content:"";position:absolute;left:50%;top:0;bottom:11px;width:4px;border-radius:2px;
   background:{theme.accent_color};transform:translateX(-50%);
+}}
+/* A real arrowhead at the stem's own end - the exact proven technique
+   `.cev-flow-link-cell::before` already uses for the flowchart connector
+   (see that rule's own comment) - a tree's stem was plainer than every
+   other connector in this renderer; this makes it match instead of
+   introducing a new, untested connector style. */
+.cev-tree-link-cell::before{{
+  content:"";position:absolute;left:50%;bottom:0;width:0;height:0;
+  transform:translateX(-50%);
+  border-left:8px solid transparent;border-right:8px solid transparent;
+  border-top:11px solid {theme.accent_color};
 }}
 .cev-tree-links-fanned{{border-top:4px solid {theme.accent_color};}}
 .cev-tree-link-label{{
@@ -1392,7 +1642,7 @@ def _style_html(theme: TemplateTheme) -> str:
    same centre-origin coordinate space every node's own transform already
    uses (see that function's own viewBox). */
 .cev-cmap-curves{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;}}
-.cev-cmap-curve-path{{stroke:#475569;stroke-width:2.5;stroke-linecap:round;}}
+.cev-cmap-curve-path{{stroke:{_diagram_neutral_role.get().stroke};stroke-width:2.5;stroke-linecap:round;}}
 .cev-cmap-curve-label{{
   font-size:10.5px;font-weight:700;fill:{theme.muted_color};text-anchor:middle;dominant-baseline:middle;
   paint-order:stroke;stroke:{theme.page_background};stroke-width:4px;stroke-linejoin:round;
@@ -1556,9 +1806,13 @@ def _build_tree_levels(
     "never a hard failure, never fake a shape the data doesn't actually
     have" contract `_is_linear_chain` already keeps for the chain case.
 
-    Returns (levels, level_labels) - `level_labels[i]` maps an entity id in
-    `levels[i]` to the label of the edge that reached it (empty for level 0,
-    which has no parent)."""
+    Returns (levels, level_labels, level_parents) - `level_labels[i]` maps an
+    entity id in `levels[i]` to the label of the edge that reached it (empty
+    for level 0, which has no parent); `level_parents[i]` maps that same
+    entity id to its actual parent's id (also empty for level 0) - see
+    `_render_tree`'s branch-grouping, which is the reason this exists at
+    all: two different parents at the same depth must never read as one
+    undifferentiated row."""
     if not relationships:
         return None
     by_id = {e.id: e for e in entities}
@@ -1576,11 +1830,13 @@ def _build_tree_levels(
 
     levels: list[list[VisualEntity]] = [[by_id[eid] for eid in roots]]
     level_labels: list[dict[str, str]] = [{}]
+    level_parents: list[dict[str, str]] = [{}]
     visited = set(roots)
     current = roots
     for _ in range(len(entities) + 1):  # bounded - a real DAG can't need more hops than it has entities
         next_ids: list[str] = []
         next_labels: dict[str, str] = {}
+        next_parents: dict[str, str] = {}
         for parent_id in current:
             for child_id, label in children.get(parent_id, []):
                 if child_id in visited:
@@ -1588,21 +1844,40 @@ def _build_tree_levels(
                 visited.add(child_id)
                 next_ids.append(child_id)
                 next_labels[child_id] = label
+                next_parents[child_id] = parent_id
         if not next_ids:
             break
         levels.append([by_id[eid] for eid in next_ids])
         level_labels.append(next_labels)
+        level_parents.append(next_parents)
         current = next_ids
 
     if visited != set(by_id):
         return None  # a disconnected entity never reached from any root - not one clean tree
-    return levels, level_labels
+    return levels, level_labels, level_parents
 
 
-def _tree_card_html(entity: VisualEntity, index: int) -> str:
+def _tree_card_html(entity: VisualEntity, index: int, *, shape_index: int | None = None) -> str:
     role = _resolve_color_role(entity.color_role)
     css_vars = f"--cev-fill:{role.fill};--cev-stroke:{role.stroke};--cev-text:{role.text};"
-    icon_html = f'<div class="cev-icon-badge"><span class="cev-icon">{_esc(_entity_icon_char(entity))}</span></div>'
+    # Shape cycled by this card's own position by default (see the matching
+    # CSS's own comment) - "circle" needs no extra class, it's
+    # .cev-icon-badge's existing default shape. `shape_index`, when given
+    # (see _render_tree's branch grouping), overrides this with the whole
+    # BRANCH's own shared position instead of this one card's - every
+    # sibling under the same real parent then gets the identical badge
+    # shape, which reads as "these belong together" (reinforcing the
+    # grouping the branch layout itself already shows); cycling by raw
+    # per-card index instead made literal siblings (e.g. two children of
+    # the same parent) land on different, unrelated shapes for no reason
+    # tied to the data - a real, confirmed source of the "messy, shapes
+    # feel arbitrary" complaint this was built to fix. Every OTHER caller
+    # (the root level, and `_render_object`'s unrelated `.cev-flow-level`
+    # cycle-fallback) never passes this, so their own existing per-card
+    # cycling is completely unchanged.
+    shape = _ZIG_BADGE_SHAPES[(shape_index if shape_index is not None else index) % len(_ZIG_BADGE_SHAPES)]
+    badge_class = "cev-icon-badge" if shape == "circle" else f"cev-icon-badge cev-badge-{shape}"
+    icon_html = f'<div class="{badge_class}"><span class="cev-icon">{_esc(_entity_icon_char(entity))}</span></div>'
     prop_items = "".join(
         _render_prop(key, value)
         for key, value in entity.properties.items()
@@ -1677,7 +1952,7 @@ def _render_tree(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
 </div>"""
         return body.encode("utf-8")
 
-    levels, level_labels = built
+    levels, level_labels, level_parents = built
 
     if len(levels) > 1 and all(len(lvl) == 1 for lvl in levels):
         # A pure linear chain dressed up as a hierarchy - every level has
@@ -1705,12 +1980,55 @@ def _render_tree(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
 
     parts: list[str] = []
     index = 0
+    branch_counter = 0  # one shared shape per branch group - see _tree_card_html's shape_index
     for level_index, level_entities in enumerate(levels):
-        cards = "".join(_tree_card_html(e, index + i) for i, e in enumerate(level_entities))
-        parts.append(f'<div class="cev-tree-level">{cards}</div>')
-        index += len(level_entities)
-        if level_index + 1 < len(levels):
-            parts.append(_tree_links_html(levels[level_index + 1], level_labels[level_index + 1]))
+        if level_index == 0:
+            # The root level has no parent to group by - a plain row, same
+            # as always.
+            cards = "".join(_tree_card_html(e, index + i) for i, e in enumerate(level_entities))
+            parts.append(f'<div class="cev-tree-level">{cards}</div>')
+            index += len(level_entities)
+            continue
+        # Every level below the root: group this level's own entities by
+        # their REAL parent (see _build_tree_levels' level_parents), so two
+        # different parents' children in the same level never read as one
+        # undifferentiated row - a real, confirmed problem (e.g. "Principal"
+        # and "Action"'s children sitting in the exact same flat row as
+        # each other with no visual distinction of which belongs to which).
+        # Each group becomes its own vertical "branch": its own links-cell
+        # row directly above its own cards row, laid out next to its
+        # sibling branches with a wider gap than the gap WITHIN a branch
+        # (see .cev-tree-branch's CSS). This also fixes a second real,
+        # confirmed bug: a wide level that flex-wrapped onto a second row
+        # used to leave a lone overflow card looking like its own orphaned
+        # "solo level" (the :only-child wide-card rule matching it purely
+        # by wrapping accident, not by the data's real shape) - grouping by
+        # actual parent means a single-child group still correctly gets
+        # that wide treatment (it IS genuinely solo), while a multi-child
+        # group's own siblings can never spuriously wrap apart from it,
+        # since they're now one flex item's own internal row, not
+        # independent items in the level's outer row.
+        parent_of = level_parents[level_index]
+        groups: list[list[VisualEntity]] = []
+        for e in level_entities:
+            parent_id = parent_of.get(e.id, "")
+            if groups and parent_of.get(groups[-1][-1].id, "") == parent_id:
+                groups[-1].append(e)
+            else:
+                groups.append([e])
+        branch_parts: list[str] = []
+        for group in groups:
+            group_cards = "".join(
+                _tree_card_html(e, index + i, shape_index=branch_counter) for i, e in enumerate(group)
+            )
+            links_html = _tree_links_html(group, level_labels[level_index])
+            branch_parts.append(
+                f'<div class="cev-tree-branch">{links_html}'
+                f'<div class="cev-tree-branch-cards">{group_cards}</div></div>'
+            )
+            index += len(group)
+            branch_counter += 1
+        parts.append(f'<div class="cev-tree-level">{"".join(branch_parts)}</div>')
     tree_html = "".join(parts)
 
     body = f"""\
@@ -2185,15 +2503,28 @@ def render_concept_experience_html(spec: DiagramSpec, theme: TemplateTheme) -> b
     layout engine only ever reserves what `estimate_pixel_size` reports),
     the whole fragment is uniformly shrunk - via a CSS transform, not by
     dropping any content - to the exact box `estimate_pixel_size` reserved
-    for it, so the two always agree."""
-    representation = spec.representation.strip()
-    renderer = _REPRESENTATION_RENDERERS.get(representation) or _render_object
-    body = renderer(spec, theme)
-    if representation in _FLOW_STYLE_REPRESENTATIONS:
-        # Every renderer's very first element is literally `<div class="cev-root">`
-        # (see each _render_* function) - a single, one-time, start-anchored
-        # replace is safe and can't collide with anything later in the markup.
-        body = body.replace(b'<div class="cev-root">', b'<div class="cev-root cev-style-flow">', 1)
+    for it, so the two always agree.
+
+    `theme` is first run through `_diagram_accent_theme` so this ONE
+    diagram's own arrows/stems/rails get one of 10 varied, validated accent
+    combinations instead of the course's single fixed accent_color repeated
+    on every diagram, and the SAME combination is installed (for the
+    duration of this call only, via `_diagram_neutral_role`) as what an
+    unroled entity's own card resolves to - see both functions' own
+    docstrings for why and the exact, narrow scope of what each changes."""
+    theme, neutral_role = _diagram_accent_theme(spec, theme)
+    token = _diagram_neutral_role.set(neutral_role)
+    try:
+        representation = spec.representation.strip()
+        renderer = _REPRESENTATION_RENDERERS.get(representation) or _render_object
+        body = renderer(spec, theme)
+        if representation in _FLOW_STYLE_REPRESENTATIONS:
+            # Every renderer's very first element is literally `<div class="cev-root">`
+            # (see each _render_* function) - a single, one-time, start-anchored
+            # replace is safe and can't collide with anything later in the markup.
+            body = body.replace(b'<div class="cev-root">', b'<div class="cev-root cev-style-flow">', 1)
+    finally:
+        _diagram_neutral_role.reset(token)
     width, natural_height, capped_height, scale = _fit_scale(spec)
     if scale >= 1.0:
         return body
@@ -2444,7 +2775,7 @@ def _raw_pixel_size(spec: DiagramSpec) -> tuple[int, float]:
             if spec.entities:
                 height += math.ceil(len(spec.entities) / per_row) * 168.0
         else:
-            levels, _labels = built
+            levels, _labels, _parents = built
             if len(levels) > 1 and all(len(lvl) == 1 for lvl in levels):
                 # A pure linear chain (see _render_tree's own matching
                 # branch) - renders via _chain_row_html's own two-column

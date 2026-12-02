@@ -21,6 +21,7 @@ from app.render.diagram_renderer import (
     PANEL_HEIGHT,
     RING_LABEL_SIZE,
     _DFD_LABEL_SIZE,
+    _DFD_PROCESS_R,
     render_diagram_svg,
 )
 from app.render.schematic_layout import resolve_schematic_layout
@@ -4905,6 +4906,34 @@ def test_data_flow_diagram_process_circle_uses_its_own_comfortable_label_size():
     text = svg_bytes.decode("utf-8")
     assert f'font-size="{_DFD_LABEL_SIZE:.1f}"' in text
     assert 'font-size="13.0"' not in text
+    assert validate_rendered_svg(svg_bytes, kind="data_flow_diagram") == []
+
+
+def test_data_flow_diagram_process_circle_uses_the_available_canvas_width():
+    """Root-cause fix for a real, confirmed client complaint: a data_flow_
+    diagram's entity/store boxes already use the FULL available canvas
+    width (box_w = CANVAS_WIDTH - 2*MARGIN), but a process circle only
+    ever grew to fit its own (short) label, staying at the fixed minimum
+    radius - so a diagram built mostly or entirely of process circles (no
+    box to anchor the eye to the real canvas width) read as a narrow
+    column of small circles with wasted margin on both sides. `_DFD_
+    PROCESS_R` is now a deliberate, bounded increase (260px diameter,
+    ~33% of the ~800px canvas) - checked here as a real proportion, not
+    just "some arbitrary number went up", so a future, well-meaning tweak
+    can't silently shrink it back toward the old cramped look."""
+    box_w = CANVAS_WIDTH - 2 * MARGIN
+    diameter = _DFD_PROCESS_R * 2
+    assert diameter / box_w >= 0.3, "a process circle should visibly use a meaningful share of the canvas width"
+
+    spec = DiagramSpec(
+        kind="data_flow_diagram",
+        nodes=[DiagramNode(id="a", label="Validate")],  # short label - radius comes from the MINIMUM, not text-fit
+        edges=[],
+    )
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    match = re.search(r'<circle[^>]*\br="([\d.]+)"', svg_bytes.decode("utf-8"))
+    assert match is not None
+    assert float(match.group(1)) >= _DFD_PROCESS_R
     assert validate_rendered_svg(svg_bytes, kind="data_flow_diagram") == []
 
 

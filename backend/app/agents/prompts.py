@@ -1041,6 +1041,18 @@ How to produce blocks:
     TOGETHER, as interlocking parts of one whole strategy/solution/
     framework - content that would naturally be shown as jigsaw pieces
     fitting together. Keep this to at most 6 components.
+  * `diagram_kind: smart_art` for a SHORT list (2-6) of named items where
+    EACH ONE has its own clear, concrete, real-world identity worth
+    showing as a recognisable icon next to its label - a person, a role,
+    a physical object, a well-known tool or concept (the four parts of an
+    access-control rule: Principal/a person, Action/a gear, Resource/a
+    database, Effect/a checkmark; a short list of job roles or tools,
+    each with its own icon) - distinct from `honeycomb` (abstract pillars/
+    categories with no natural pictogram per item) and `puzzle_pieces`
+    (interlocking parts of one solution, not individually icon-able
+    things). If no item in the list has a genuine icon-able identity,
+    this is `honeycomb` instead - never force an icon onto an abstract
+    concept just to use this kind.
   * `diagram_kind: gears_process` for a short MECHANISM whose steps
     genuinely work together as one system, each step driving the next the
     way gears literally mesh (not just an ordinary sequence - the brief

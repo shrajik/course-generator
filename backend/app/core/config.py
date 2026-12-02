@@ -120,10 +120,13 @@ class Settings(BaseSettings):
     #  fails clearly (a missing-endpoint/key error) rather than quietly
     #  spending OpenAI credit again.
     image_provider: str = "azure"
-    #  Migrated from "openai" to "azure_mai": textbook-style images now use
-    #  Microsoft Foundry's MAI-Image-2.6 (see app.services.
-    #  azure_mai_image_provider) instead of OpenAI's gpt-image-1, to use our
-    #  Azure deployment rather than OpenAI credits for this category.
+    #  Migrated "openai" -> "azure_mai" -> "azure_openai": textbook-style
+    #  images now use an Azure-hosted deployment of GPT-Image-2.5-Sunburst
+    #  (see app.services.openai_service.OpenAIClient._image_azure_openai)
+    #  rather than Microsoft Foundry's MAI-Image-2.6, to get back the text-
+    #  label accuracy gpt-image-1's lineage already proved (below) while
+    #  still billing through this project's own Azure subscription, not a
+    #  separate OpenAI account/credit.
     #
     #  History this override exists at all: an earlier real, confirmed
     #  side-by-side comparison (3 topics, both providers, identical prompts)
@@ -131,9 +134,14 @@ class Settings(BaseSettings):
     #  one real run produced a genuinely garbled label ("Irrlstior" instead
     #  of "Indicator") and missed requested labels outright on 2 of 3 topics
     #  (text_verified=False), while gpt-image-1 rendered every requested
-    #  label correctly on all 3. MAI-Image-2.6 is a different model with
-    #  Microsoft's own documented "stronger text rendering" claim versus
-    #  earlier MAI generations - not the same FLUX.2-flex tradeoff - but
+    #  label correctly on all 3. gpt-image-1 itself was later retired by
+    #  OpenAI; GPT-Image-2.5-Sunburst is its documented direct successor,
+    #  confirmed (with a fresh real side-by-side test in this project's own
+    #  Foundry project, Dec 2026) to render dense, multi-panel labelled text
+    #  cleanly and correctly - see this project's own test prompts/images
+    #  from that run for the confirming evidence. MAI-Image-2.6 remains
+    #  available as `image_provider`'s own fallback value, just no longer
+    #  the default for this specific, label-accuracy-sensitive category.
     #  `_verify_generated_text`'s bounded verify-and-retry in ImageService
     #  stays in place regardless, so a real label failure is still caught
     #  and flagged (text_verified=False) rather than silently shipped.
@@ -142,7 +150,7 @@ class Settings(BaseSettings):
     #  illustration_style / TEXTBOOK_ILLUSTRATION_GUIDANCE), which is why
     #  this category gets its own override instead of inheriting
     #  `image_provider` (see ImageService._generate_illustration).
-    textbook_image_provider: str = "azure_mai"
+    textbook_image_provider: str = "azure_openai"
     #  Azure AI Foundry FLUX.2-flex. Both are required only when
     #  image_provider == "azure" - validated at call time (in
     #  azure_image_provider.generate_image), not here, so constructing
@@ -170,6 +178,33 @@ class Settings(BaseSettings):
     azure_mai_image_endpoint: str = ""
     azure_mai_image_api_key: str = ""
     azure_mai_image_deployment: str = ""
+    #  Azure OpenAI (Microsoft Foundry) - GPT-Image-2.5-Sunburst, deployed in
+    #  the user's own Foundry project specifically to replace MAI-Image-2.6
+    #  for `textbook_image_provider` (see that setting's own docstring on
+    #  why: gpt-image-1's lineage got every requested label right in this
+    #  project's own side-by-side test, while FLUX.2-flex/MAI-Image-2.6 did
+    #  not - and gpt-image-1 itself is retired, Sunburst is its documented
+    #  successor). Unlike MAI/FLUX, this is a genuine Azure-hosted OpenAI
+    #  model reached through Azure's own `/openai/v1` compatibility
+    #  endpoint, which (per Microsoft's own docs - see `_client_for`'s
+    #  docstring in openai_service.py) works with the PLAIN `AsyncOpenAI`
+    #  SDK client unmodified: same request/response shape as direct OpenAI
+    #  (`images.generate(model=deployment, prompt=..., size=..., n=1)` ->
+    #  `data[0].b64_json`), just `base_url`+`api_key` pointed at this
+    #  resource - no `AsyncAzureOpenAI`, no `api-version`, no custom body
+    #  shape the way MAI/FLUX need. `azure_gpt25_sunburst_endpoint` is the
+    #  resource's `/openai/v1` base URL (e.g. "https://<resource-name>.
+    #  services.ai.azure.com/openai/v1"), NOT a full `.../images/
+    #  generations` URL like azure_mai_image_endpoint above - the SDK
+    #  appends the operation path itself. `azure_gpt25_sunburst_deployment`
+    #  is the deployment name chosen in Foundry, never the literal model
+    #  string. All three required together, validated at call time (in
+    #  OpenAIClient._image_azure_openai_client), same "never silently fail
+    #  over to a different provider" contract as every other Azure setting
+    #  here.
+    azure_gpt25_sunburst_endpoint: str = ""
+    azure_gpt25_sunburst_api_key: str = ""
+    azure_gpt25_sunburst_deployment: str = ""
 
     # --- Azure Cost Management reconciliation (admin-only) ------------------
     #  A separate Azure AD SERVICE PRINCIPAL (an app registration), NOT an
@@ -248,7 +283,19 @@ class Settings(BaseSettings):
     #  On review failure, rewrite only the offending blocks rather than the
     #  whole chapter.
     surgical_revision: bool = True
-    max_review_revisions: int = Field(default=1, ge=0, le=3)
+    #  Root-cause fix for a real, confirmed client complaint: a chapter
+    #  whose ONE revision attempt still left a genuinely required block
+    #  missing (e.g. "Challenge content is missing - the chapter contract
+    #  requires a challenge that demonstrates session expiration impact")
+    #  was reported as a permanent, un-retried failure, even though the
+    #  schema has always allowed up to 3 bounded attempts (`le=3` below).
+    #  This never loosens what counts as passing - `needs_revision()`'s own
+    #  check is untouched - it only spends more of the budget this setting
+    #  already allowed, giving the existing missing_required_blocks ->
+    #  full-rewrite path (see app.agents.reviewer's own Content Level 3
+    #  docstring) a second real shot before giving up and reporting the
+    #  blocker honestly.
+    max_review_revisions: int = Field(default=2, ge=0, le=3)
 
     # --- code execution --------------------------------------------------
     # The sandboxed executor is a separate service on an internal-only network

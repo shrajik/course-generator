@@ -152,6 +152,68 @@ def test_summary_lists_split_and_keep_every_item():
     assert len(head.content["key_takeaways"]) + len(tail.content["key_takeaways"]) == 60
 
 
+def _quiz_question(i: int) -> dict:
+    return {
+        "question": f"Question number {i}?",
+        "options": ["Option A", "Option B", "Option C", "Option D"],
+        "answer": "Option A",
+        "explanation": f"Explanation for question {i} - some real detail worth reading.",
+    }
+
+
+def test_quiz_blocks_split_and_keep_every_question():
+    """Root-cause fix for a real, confirmed bug: a QUIZ block long enough
+    to exceed a full page used to be unsplittable at all (missing from
+    _SPLITTABLE_LIST_KEYS), so the layout engine's own "fresh page,
+    unsplittable and taller than a page" fallback let the PAGE grow past
+    the sheet height instead - which produced a near/fully-blank spilled
+    PDF page at print time that the spacing QA gate never saw (it only
+    checks the pre-print page list, not what print-repagination
+    produces)."""
+    block = Block(
+        type=BlockType.QUIZ,
+        content={"title": "Knowledge Check", "questions": [_quiz_question(i) for i in range(30)]},
+        style=BlockStyle(font_size=15, padding=18),
+    )
+    result = split_block(block, 400)
+    assert result is not None
+    head, tail = result
+    assert len(head.content["questions"]) + len(tail.content["questions"]) == 30
+    assert head.content["questions"][0]["question"] == "Question number 0?"
+    assert tail.content["questions"][-1]["question"] == "Question number 29?"
+    # The continuation fragment never repeats the quiz's own title - same
+    # contract every other entry in _SPLITTABLE_LIST_KEYS already gets.
+    assert tail.content["title"] == ""
+    # The continuation's own questions keep counting up from where the
+    # first fragment left off (course.html.j2 adds this to loop.index),
+    # never silently restarting the visible numbering at "1." - same
+    # "carry an offset across the split" contract split_code_cell already
+    # keeps for a code cell's own line numbers.
+    assert tail.content["question_offset"] == len(head.content["questions"])
+    assert estimate_height(head) <= 400
+
+
+def test_an_oversized_quiz_no_longer_grows_a_page_past_sheet_height():
+    """End-to-end regression guard: a quiz this long used to leave ONE
+    page taller than CONTENT_HEIGHT (flow_blocks's own "let the CSS grow
+    the box" fallback, see split_block's new QUIZ branch) - now it must
+    split across two ordinary, correctly-sized pages instead."""
+    block = Block(
+        type=BlockType.QUIZ,
+        content={"title": "Knowledge Check", "questions": [_quiz_question(i) for i in range(30)]},
+        style=BlockStyle(font_size=15, padding=18),
+    )
+    pages = flow_blocks([block])
+    assert len(pages) > 1
+    for page in pages:
+        last = page[-1]
+        assert last.layout.y + last.layout.height <= PAGE_MARGIN_TOP + CONTENT_HEIGHT + NEAR_FIT_TOLERANCE + 1
+    total_questions = sum(
+        len(b.content.get("questions") or []) for page in pages for b in page if b.type is BlockType.QUIZ
+    )
+    assert total_questions == 30
+
+
 def test_headings_are_not_orphaned_at_the_page_bottom():
     blocks = [_paragraph(45) for _ in range(9)]
     blocks.append(Block(type=BlockType.HEADING, content={"text": "New Section"}))

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, GripVertical, Plus, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronUp, GripVertical, Pencil, Plus, Trash2 } from "lucide-react";
 import { IconButton } from "@/components/ui/IconButton";
 import { cn } from "@/lib/utils/cn";
 import type { TocItem } from "@/lib/types/course";
@@ -131,6 +131,17 @@ export function ChapterItem({
         )}
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {/* Root-cause fix for a real, confirmed bug ("chapter name is
+              not editable"): renaming only ever worked via an undiscoverable
+              double-click, with no visible affordance at all - unlike
+              SectionItem's own identical rename flow, which already has
+              this exact button right next to its own Delete icon. */}
+          <IconButton
+            aria-label={`Rename ${chapter.title}`}
+            onClick={() => setEditing(true)}
+          >
+            <Pencil size={13} />
+          </IconButton>
           <IconButton
             aria-label={expanded ? "Collapse chapter" : "Expand chapter"}
             onClick={onToggle}

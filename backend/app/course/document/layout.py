@@ -658,6 +658,22 @@ _SPLITTABLE_LIST_KEYS: dict[BlockType, str] = {
     BlockType.LEARNING_OBJECTIVES: "items",
     BlockType.REFLECTION: "items",
     BlockType.SUMMARY: "key_takeaways",
+    # Root-cause fix for a real, confirmed bug: a QUIZ block with enough
+    # questions to exceed a full page was never splittable at all (missing
+    # from this table), so `flow_blocks`'s own "Fresh page, unsplittable
+    # and taller than a page" fallback let the PAGE grow past the sheet
+    # height instead - which `paginate_for_print` can only repair for a
+    # CODE_CELL (`split_code_cell`), never a quiz, so the leftover sliver
+    # spilled onto its own near/fully-blank PDF page that the spacing QA
+    # gate (checking the pre-print page list, never what print-repagination
+    # produces) never saw. `estimate_height`'s own QUIZ branch already
+    # sums a fixed `questions` list item-by-item, exactly the shape
+    # `_split_list` already splits correctly for every entry above - same
+    # mechanism, no new splitting logic needed. `_split_list`'s own
+    # `tail_content["title"] = ""` already keeps "Knowledge Check" from
+    # repeating on the continuation fragment, the same contract every
+    # other entry in this table already gets for its own title/heading.
+    BlockType.QUIZ: "questions",
 }
 
 MIN_FRAGMENT_HEIGHT = 70.0
@@ -751,6 +767,18 @@ def _split_list(block: Block, key: str, available: float) -> tuple[Block, Block]
             if key == "key_takeaways":
                 tail_content["next_steps"] = block.content.get("next_steps") or []
                 head.content["next_steps"] = []
+            if key == "questions":
+                # A quiz's own questions are numbered "1.", "2.", ... purely
+                # from their position within THIS block's own list (see
+                # course.html.j2's `{{ loop.index }}`) - a continuation
+                # fragment's list starts over at index 0, which would
+                # silently restart the visible numbering at "1." instead of
+                # continuing from where the previous page left off. Same
+                # "carry an offset across the split" contract
+                # split_code_cell already keeps for a code cell's own line
+                # numbers (`cell_line_offset`) - course.html.j2 adds this to
+                # `loop.index` when rendering.
+                tail_content["question_offset"] = int(block.content.get("question_offset") or 0) + cut
             return head, _clone(block, tail_content, continued=True)
     return None
 

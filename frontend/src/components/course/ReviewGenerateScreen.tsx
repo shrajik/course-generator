@@ -154,11 +154,21 @@ export function ReviewGenerateScreen() {
     }
   };
 
-  const deliverables: string[] = ["Course document"];
-  if (models.includes("bloom")) deliverables.push("Bloom's objectives table");
-  if (models.includes("kirkpatrick")) deliverables.push("Kirkpatrick evaluation plan");
-  for (const companion of draft.companions) deliverables.push(COMPANION_LABELS[companion]);
-  deliverables.push("Compliance appendix");
+  // Root-cause fix for a real, confirmed client complaint ("Deliverable
+  // bundle has one pdf, but it is showing 4 items" / "What is compliance
+  // bundle, why isn't it under Audience"): every one of these besides
+  // "Course document" is a view computed on demand from that SAME document
+  // (app.course.design_models.design_outputs, app.course.companions.
+  // companion_deliverables, the /compliance report) - there is no separate
+  // file for any of them, so listing them all as flat, equal-looking
+  // "deliverables" read as four separate files you'd receive. Split into
+  // the one real downloadable file and everything else, which is only
+  // ever viewable inside the editor.
+  const inEditorViews: string[] = [];
+  if (models.includes("bloom")) inEditorViews.push("Bloom's objectives table");
+  if (models.includes("kirkpatrick")) inEditorViews.push("Kirkpatrick evaluation plan");
+  for (const companion of draft.companions) inEditorViews.push(COMPANION_LABELS[companion]);
+  inEditorViews.push("Compliance appendix");
 
   return (
     <section className="panel p-6">
@@ -312,14 +322,27 @@ export function ReviewGenerateScreen() {
 
           <aside className="space-y-3">
             <div className="rounded-card border border-line bg-white px-4 py-4">
-              <p className="text-[12.5px] font-semibold text-ink">Deliverable bundle</p>
-              <ul className="mt-3 space-y-2">
-                {deliverables.map((item) => (
-                  <li key={item} className="text-[12.5px] text-ink-700">
-                    {item}
-                  </li>
-                ))}
-              </ul>
+              <p className="text-[12.5px] font-semibold text-ink">What you'll get</p>
+              <p className="mt-2 text-[11.5px] text-ink-700">
+                <span className="font-medium">Course document</span> — your one downloadable file (PDF or PPTX).
+              </p>
+              {inEditorViews.length > 0 ? (
+                <>
+                  <p className="mt-3 text-[11px] font-medium uppercase tracking-wide text-ink-400">
+                    Also included, viewable in the editor
+                  </p>
+                  <ul className="mt-1.5 space-y-1.5">
+                    {inEditorViews.map((item) => (
+                      <li key={item} className="text-[12.5px] text-ink-700">
+                        {item}
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="mt-2 text-[11px] text-ink-400">
+                    Not separate files — computed from the same course document and opened from the editor.
+                  </p>
+                </>
+              ) : null}
             </div>
             <div className="rounded-card border border-brand-100 bg-brand-50 px-3.5 py-3">
               <p className="text-[11.5px] leading-[1.5] text-ink-700">

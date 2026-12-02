@@ -197,6 +197,38 @@ async def test_building_a_document_without_chapters_fails_clearly(service, techn
         await service.build_course_document(record.course_id)
 
 
+async def test_rebuilding_the_document_follows_a_toc_edit_not_a_chapters_own_stale_number(
+    service, technical_input,
+):
+    """Root-cause fix for a real, confirmed client bug: "I edit the TOC and
+    click Generate, the chapter is numbered 3 (or here, 2) instead of 1."
+    A chapter's own `chapter_number` is written ONCE, from the blueprint's
+    order AT THAT TIME, and never touched again - editing the TOC afterwards
+    (simulated here by swapping the blueprint's own `order` values, exactly
+    what an edit would change) must still be reflected the next time the
+    document is rebuilt, by re-deriving each chapter's number from the
+    blueprint's CURRENT order rather than trusting the stale, already-
+    written value."""
+    record = await service.create_course(technical_input)
+    await service.generate(record.course_id, GenerateRequest(mode="sync"))
+
+    blueprint = service.storage.load_blueprint(record.course_id)
+    by_id = {c.id: c for c in blueprint.chapters}
+    # Simulate a TOC edit that moves "Chunking and Embeddings" (originally
+    # chapter_2) to the front.
+    by_id["chapter_1"].order, by_id["chapter_2"].order = 2, 1
+    service.storage.save_blueprint(record.course_id, blueprint)
+
+    document = await service.build_course_document(record.course_id)
+    numbers = {
+        block.meta.chapter_id: block.meta.chapter_number
+        for _, block in document.iter_blocks()
+        if block.meta.chapter_id in ("chapter_1", "chapter_2")
+    }
+    assert numbers["chapter_2"] == 1  # now first, per the edited TOC - not its stale original "2"
+    assert numbers["chapter_1"] == 2
+
+
 async def test_reviewer_detects_missing_required_blocks():
     template = load_template("technical_v1")
     review = ChapterReview(approved=True, issues=[])

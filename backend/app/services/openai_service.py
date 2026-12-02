@@ -837,9 +837,11 @@ class OpenAIClient(AIClient):
             return await self._image_azure(prompt=prompt, size=size, phase=phase)
         if resolved == "azure_mai":
             return await self._image_azure_mai(prompt=prompt, size=size, phase=phase)
+        if resolved == "azure_openai":
+            return await self._image_azure_openai(prompt=prompt, size=size, phase=phase)
         if resolved != "openai":
             raise AIServiceError(
-                f"Unsupported image_provider {resolved!r} - expected 'openai', 'azure' or 'azure_mai'"
+                f"Unsupported image_provider {resolved!r} - expected 'openai', 'azure', 'azure_mai' or 'azure_openai'"
             )
         return await self._image_openai(prompt=prompt, size=size, phase=phase)
 
@@ -974,6 +976,96 @@ class OpenAIClient(AIClient):
             if metrics:
                 metrics.call_finished()
 
+    def _image_azure_openai_client(self) -> tuple[Any, str]:
+        """(client, deployment_name) for the Azure-hosted GPT-Image-2.5-
+        Sunburst deployment (`textbook_image_provider == "azure_openai"`).
+
+        Same shape as `_client_for` (required-together validation, one
+        cached `AsyncOpenAI` client per endpoint in `self._azure_clients`)
+        but for a single dedicated image resource rather than a lookup
+        table of several text models - same reasoning as
+        `_embedding_client` above. Per Microsoft's own docs (see
+        Settings.azure_gpt25_sunburst_endpoint's own docstring), this
+        resource's `/openai/v1` endpoint works with the PLAIN `AsyncOpenAI`
+        SDK client unmodified - no `AsyncAzureOpenAI`, no `api-version`."""
+        endpoint = self.settings.azure_gpt25_sunburst_endpoint
+        api_key = self.settings.azure_gpt25_sunburst_api_key
+        deployment = self.settings.azure_gpt25_sunburst_deployment
+        if not (endpoint.strip() and api_key.strip() and deployment.strip()):
+            raise AIServiceError(
+                "Azure GPT-Image-2.5-Sunburst configuration is incomplete - set "
+                "AZURE_GPT25_SUNBURST_ENDPOINT, AZURE_GPT25_SUNBURST_API_KEY and "
+                "AZURE_GPT25_SUNBURST_DEPLOYMENT"
+            )
+        if endpoint not in self._azure_clients:
+            try:
+                from openai import AsyncOpenAI
+            except ImportError as exc:  # pragma: no cover
+                raise AIServiceError("The `openai` package is not installed") from exc
+            self._azure_clients[endpoint] = AsyncOpenAI(
+                base_url=endpoint,
+                api_key=api_key,
+                timeout=self.settings.request_timeout,
+                max_retries=0,  # we handle retries ourselves
+            )
+        return self._azure_clients[endpoint], deployment
+
+    async def _image_azure_openai(
+        self, *, prompt: str, size: str | None, phase: str
+    ) -> bytes:
+        """Azure-hosted GPT-Image-2.5-Sunburst, reached through the plain
+        OpenAI SDK (see `_image_azure_openai_client`) - same request/
+        response shape as `_image_openai` (direct OpenAI), just a
+        different client/deployment, so `_with_retries` (which assumes
+        OpenAI SDK exception shapes) applies unchanged here too, unlike
+        `_image_azure`/`_image_azure_mai`'s raw-httpx providers."""
+        started = time.perf_counter()
+        metrics = current_metrics()
+        if metrics:
+            metrics.call_started()
+
+        async def call():
+            client, deployment = self._image_azure_openai_client()
+            return await client.images.generate(
+                model=deployment,
+                prompt=prompt,
+                size=size or self.settings.image_size,
+                n=1,
+            )
+
+        retries = 0
+        failed = True
+        try:
+            response, retries = await self._with_retries("image", phase, call)
+            item = response.data[0]
+            b64 = getattr(item, "b64_json", None)
+            if b64:
+                failed = False
+                return base64.b64decode(b64)
+            url = getattr(item, "url", None)
+            if url:
+                import httpx
+
+                async with httpx.AsyncClient(timeout=120) as http:
+                    fetched = await http.get(url)
+                    fetched.raise_for_status()
+                    failed = False
+                    return fetched.content
+            raise AIServiceError("Image response contained neither b64_json nor url")
+        finally:
+            self._record(
+                kind="image",
+                purpose="image",
+                model="gpt-image-2.5-sunburst",
+                started=started,
+                retries=retries,
+                failed=failed,
+                provider="azure_openai",
+                megapixels=self._megapixels_for(size or self.settings.image_size),
+            )
+            if metrics:
+                metrics.call_finished()
+
     async def image_edit(
         self,
         *,
@@ -996,9 +1088,11 @@ class OpenAIClient(AIClient):
             return await self._image_edit_azure(prompt=prompt, image=image, size=size, phase=phase)
         if resolved == "azure_mai":
             return await self._image_edit_azure_mai(prompt=prompt, image=image, size=size, phase=phase)
+        if resolved == "azure_openai":
+            return await self._image_edit_azure_openai(prompt=prompt, image=image, size=size, phase=phase)
         if resolved != "openai":
             raise AIServiceError(
-                f"Unsupported image_provider {resolved!r} - expected 'openai', 'azure' or 'azure_mai'"
+                f"Unsupported image_provider {resolved!r} - expected 'openai', 'azure', 'azure_mai' or 'azure_openai'"
             )
         return await self._image_edit_openai(prompt=prompt, image=image, size=size, phase=phase)
 
@@ -1055,6 +1149,64 @@ class OpenAIClient(AIClient):
                 retries=retries,
                 failed=failed,
                 provider="openai",
+            )
+            if metrics:
+                metrics.call_finished()
+
+    async def _image_edit_azure_openai(
+        self, *, prompt: str, image: bytes, size: str | None, phase: str
+    ) -> bytes:
+        """Same `images.edit` call as `_image_edit_openai`, against the
+        Azure-hosted GPT-Image-2.5-Sunburst deployment instead (see
+        `_image_azure_openai_client`/`_image_azure_openai` above for why
+        the plain SDK client applies unchanged here)."""
+        import io
+
+        started = time.perf_counter()
+        metrics = current_metrics()
+        if metrics:
+            metrics.call_started()
+
+        async def call():
+            client, deployment = self._image_azure_openai_client()
+            source = io.BytesIO(image)
+            source.name = "original.png"
+            return await client.images.edit(
+                model=deployment,
+                image=source,
+                prompt=prompt,
+                n=1,
+                size=size or self.settings.image_size,
+            )
+
+        retries = 0
+        failed = True
+        try:
+            response, retries = await self._with_retries("image_edit", phase, call)
+            item = response.data[0]
+            b64 = getattr(item, "b64_json", None)
+            if b64:
+                failed = False
+                return base64.b64decode(b64)
+            url = getattr(item, "url", None)
+            if url:
+                import httpx
+
+                async with httpx.AsyncClient(timeout=120) as http:
+                    fetched = await http.get(url)
+                    fetched.raise_for_status()
+                    failed = False
+                    return fetched.content
+            raise AIServiceError("Image edit response contained neither b64_json nor url")
+        finally:
+            self._record(
+                kind="image",
+                purpose="image_edit",
+                model="gpt-image-2.5-sunburst",
+                started=started,
+                retries=retries,
+                failed=failed,
+                provider="azure_openai",
             )
             if metrics:
                 metrics.call_finished()

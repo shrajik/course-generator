@@ -2119,6 +2119,29 @@ class CourseService:
             raise NotFoundError(
                 f"Course '{course_id}' has no generated chapters yet - run generation first"
             )
+        # Root-cause fix for a real, confirmed bug ("edit the TOC, click
+        # Generate, the chapter is numbered 3 instead of 1"): each
+        # GeneratedChapter's own `chapter_number` is set ONCE, at the
+        # moment it was written, from the blueprint's `order` AT THAT TIME
+        # (see writer.py) - persisted to that chapter's own JSON file and
+        # never touched again. `load_all_chapters` (storage_service.py)
+        # then sorts by that same, potentially stale field. If the TOC is
+        # edited afterwards (reordering/removing chapters), the blueprint's
+        # own `order` for each surviving chapter_id changes, but an
+        # already-written chapter's persisted number does not - so the
+        # document kept showing the OLD number from before the edit. The
+        # blueprint just loaded above is the authoritative, CURRENT source
+        # of truth for chapter order (editing the TOC updates it, not the
+        # individual chapter files) - re-deriving each chapter's number
+        # from it here, every time the document is built, is what makes a
+        # TOC edit actually take effect without needing to rewrite every
+        # chapter's own file.
+        current_order_by_chapter_id = {chapter.id: chapter.order for chapter in blueprint.chapters}
+        for chapter in chapters:
+            current_order = current_order_by_chapter_id.get(chapter.chapter_id)
+            if current_order is not None:
+                chapter.chapter_number = current_order
+        chapters.sort(key=lambda c: c.chapter_number)
         existing = (
             await self._load_document(course_id) if await self._has_document(course_id) else None
         )

@@ -226,7 +226,11 @@ def _toc_page(
     editor/preview/PDF all render it identically without any new plumbing."""
     geometry = template.theme.geometry()
     toc_chapters = [
-        TocChapter(number=chapter.chapter_number, title=chapter.title, summary=_first_sentence(chapter.summary))
+        TocChapter(
+            number=chapter.chapter_number,
+            title=_strip_leading_ordinal(chapter.title),
+            summary=_first_sentence(chapter.summary),
+        )
         for chapter in chapters
     ]
     html_bytes = render_toc_html(toc_chapters, course_title=course_title, theme=template.theme)
@@ -376,15 +380,46 @@ def _source_blocks(sources: list[SourceRecord]) -> list[Block]:
     return blocks
 
 
+_LEADING_ORDINAL_RE = re.compile(r"^\s*\d{1,3}[.)]\s+")
+
+
+def _strip_leading_ordinal(title: str) -> str:
+    """A chapter title can already carry its own leading number - e.g. the
+    user pasted it from a numbered outline in the TOC editor, before a
+    TocItem.title validator started stripping that on new courses (see
+    app.schemas.course.TocItem). Every chapter number actually shown
+    anywhere (the TOC page's "No." column, the chapter heading's own
+    "Chapter N" badge) is always the chapter's CURRENT, auto-computed
+    position - so a leading ordinal baked into the title text itself can
+    only ever be a stale duplicate, never a second, different number worth
+    keeping. Stripped at display time, not at storage time, so this also
+    repairs courses generated before that validator existed without a data
+    migration."""
+    return _LEADING_ORDINAL_RE.sub("", title)
+
+
 def blocks_from_chapters(chapters: list[GeneratedChapter]) -> list[Block]:
     blocks: list[Block] = []
     for chapter in chapters:
         for index, payload in enumerate(chapter.blocks):
             block = Block.model_validate(payload)
             block.meta.chapter_id = block.meta.chapter_id or chapter.chapter_id
-            block.meta.chapter_number = block.meta.chapter_number or chapter.chapter_number
+            # Root-cause fix for a real, confirmed bug: always take THIS
+            # chapter's own number - never `or block.meta.chapter_number`,
+            # which kept a block's own stale, previously-persisted number
+            # over the chapter's current (possibly just-corrected, see
+            # CourseService.build_course_document's own re-sync against the
+            # blueprint's current order) one. A block's chapter_number only
+            # ever means "which chapter is this on" - there is no
+            # legitimate case for it to differ from the chapter it is
+            # actually in, so preserving an old value here could only ever
+            # reintroduce staleness, never protect anything real.
+            block.meta.chapter_number = chapter.chapter_number
             if index == 0 and block.type is BlockType.HEADING:
                 block.content["level"] = 1
+                text = block.content.get("text")
+                if isinstance(text, str):
+                    block.content["text"] = _strip_leading_ordinal(text)
             blocks.append(block)
     return blocks
 
@@ -630,7 +665,7 @@ def finalize_toc_page(
     toc_chapters = [
         TocChapter(
             number=chapter.chapter_number,
-            title=chapter.title,
+            title=_strip_leading_ordinal(chapter.title),
             summary=_first_sentence(chapter.summary),
             page=first_pages.get(chapter.chapter_id, 0),
             sections=_chapter_sections(document, chapter),

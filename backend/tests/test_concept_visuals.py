@@ -23,6 +23,7 @@ import pytest
 from app.core.config import get_settings
 from app.course.templates.registry import load_template
 from app.render.concept_experience_renderer import (
+    _diagram_accent_theme,
     _names_only_list_html,
     estimate_pixel_size,
     render_concept_experience_html,
@@ -1364,6 +1365,67 @@ class TestConceptMapRealBrowserGeometry:
         async with async_playwright() as playwright:
             await self._assert_clean_layout(playwright, entities, relationships, expect_compact=False, title="Central Idea")
 
+    @needs_browser
+    async def test_a_realistically_long_hub_label_never_overflows_its_own_circle(self):
+        """Regression test for a real, confirmed production bug (AWS
+        IAM-policy course PDF export): the hub circle's diameter and label
+        font-size used to be fixed regardless of the hub's own label length
+        - real-browser measurement confirmed a ~145-char hub label
+        overflowing the circle's bottom edge by over 30px. The fix grows
+        the circle (bounded by the SAME tier width the hub/satellite
+        clearance math already reserves, so this can only ever happen
+        within space already proven collision-safe - see
+        `_assert_clean_layout` below for that same no-overlap guarantee)
+        and, only past that safe ceiling, shrinks the label's own font -
+        this test proves both: no clipping/overlap at all (inherited from
+        `_assert_clean_layout`), AND the label text itself stays within the
+        circle's own rendered box, for a label long enough to need both
+        the grow and the shrink stage."""
+        from playwright.async_api import async_playwright
+
+        long_label = (
+            "Effective permissions = intersection of identity-based policy grants, "
+            "resource-based policy grants, permission boundary, and session policy restrictions."
+        )
+        entities = [VisualEntity(id="hub", label=long_label)] + [
+            VisualEntity(id="a", label="Identity policy"),
+            VisualEntity(id="b", label="Permission boundary"),
+        ]
+        relationships = [SchematicRelationship(source="hub", target=e.id, type="connected_to") for e in entities[1:]]
+        async with async_playwright() as playwright:
+            await self._assert_clean_layout(playwright, entities, relationships, title="IAM Policy Evaluation")
+
+            browser = await playwright.chromium.launch(args=["--no-sandbox"])
+            try:
+                page = await browser.new_page(viewport=self.DESKTOP_VIEWPORT)
+                spec = DiagramSpec(
+                    kind="concept_experience", representation="relationship", title="IAM Policy Evaluation",
+                    entities=entities, relationships=relationships,
+                )
+                fragment = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+                await page.set_content(f"<!doctype html><html><body>{fragment}</body></html>", wait_until="load")
+                circle = await page.eval_on_selector(".cev-cmap-hub-circle", "el => el.getBoundingClientRect().toJSON()")
+                label = await page.eval_on_selector(
+                    ".cev-cmap-hub-circle .cev-label", "el => el.getBoundingClientRect().toJSON()"
+                )
+                tolerance = 2.0  # sub-pixel layout rounding only, not a real miss
+                assert label["y"] >= circle["y"] - tolerance, "hub label overflows the circle's top edge"
+                assert label["x"] >= circle["x"] - tolerance, "hub label overflows the circle's left edge"
+                assert label["x"] + label["width"] <= circle["x"] + circle["width"] + tolerance, (
+                    "hub label overflows the circle's right edge"
+                )
+                assert label["y"] + label["height"] <= circle["y"] + circle["height"] + tolerance, (
+                    "hub label overflows the circle's bottom edge"
+                )
+                # The shrink stage should actually have fired for a label this
+                # long - proves the fix's second safety net isn't dead code.
+                font_size = await page.eval_on_selector(
+                    ".cev-cmap-hub-circle .cev-label", "el => getComputedStyle(el).fontSize"
+                )
+                assert float(font_size.replace("px", "")) < 15.5, "expected the shrink stage to reduce the base font"
+            finally:
+                await browser.close()
+
 
 class TestTextNeverOverflowsItsBox:
     """A long, unbroken token (a function signature, an identifier with no
@@ -1764,6 +1826,34 @@ class TestMultiDomainConcepts:
         html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
         assert '<span class="cev-icon">C</span>' in html  # "Car (Class)" unaffected
         assert html.count('<span class="cev-icon">◆</span>') == 2  # both phrase labels
+
+    def test_a_planner_supplied_icon_that_is_actually_a_whole_word_falls_back_too(self):
+        """Second root-cause fix, found while widening/colouring
+        `_render_tree`'s own badges this session: a real, confirmed case
+        had `entity.icon` set to whole words ("action", "service",
+        "bucket") - fine in an `auto`-sized container, but overflowing and
+        visibly clipping mid-word in any FIXED-size badge. An explicit icon
+        goes through the exact same "short label or neutral ◆" reasoning a
+        MISSING icon already gets - never trusted verbatim just because
+        the planner supplied something. A genuinely short icon (an emoji,
+        a 1-2 character glyph) still passes through unchanged."""
+        spec = DiagramSpec(
+            kind="concept_experience", representation="hierarchy", title="Icon Overflow Test",
+            entities=[
+                VisualEntity(id="a", label="Action", icon="action"),  # a whole word, not a glyph
+                VisualEntity(id="b", label="Bucket", icon="🪣"),  # a genuine short emoji - untouched
+                VisualEntity(id="c", label="Car"),  # no icon at all - derives "C" as before
+            ],
+            relationships=[
+                SchematicRelationship(source="a", type="contains", target="b"),
+                SchematicRelationship(source="a", type="contains", target="c"),
+            ],
+        )
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        assert '<span class="cev-icon">action</span>' not in html
+        assert '<span class="cev-icon">A</span>' in html  # "Action" -> single-word fallback letter
+        assert '<span class="cev-icon">🪣</span>' in html  # short emoji icon untouched
+        assert '<span class="cev-icon">C</span>' in html
 
     def test_print_media_disables_entrance_animations(self):
         """PDF export (Playwright) emulates print media and snapshots the
@@ -3116,6 +3206,205 @@ class TestHierarchyTreeRenderer:
         html = render_concept_experience_html(self._three_level_spec(), TemplateTheme()).decode("utf-8")
         assert 'class="cev-root cev-style-flow"' in html
 
+    def test_a_mostly_linear_tree_with_one_branch_widens_its_solo_levels(self):
+        """Root-cause fix for a real, confirmed client complaint: a mostly
+        linear hierarchy (nearly every level has exactly one entity - the
+        OSI model's 7 nested layers is the real, confirmed case) with just
+        ONE branch point somewhere does NOT qualify for _render_tree's own
+        whole-tree "pure chain" fast path (that path requires EVERY level
+        to have exactly one entity - a single branch disqualifies the
+        whole tree from it), so every one of its solo levels used to sit
+        at the same cramped 220px cap as a genuinely multi-entity row,
+        wasting most of the page's width and forcing illegibly small text.
+        The `:only-child` CSS rule widens exactly those solo levels without
+        touching the genuinely-branching one."""
+        entities = [VisualEntity(id=eid, label=eid.title()) for eid in
+                    ("root", "a", "b", "c", "d")]
+        relationships = [
+            SchematicRelationship(source="root", type="contains", target="a"),
+            SchematicRelationship(source="a", type="contains", target="b"),
+            SchematicRelationship(source="a", type="contains", target="c"),  # the one branch point
+            SchematicRelationship(source="b", type="contains", target="d"),
+        ]
+        spec = DiagramSpec(
+            kind="concept_experience", representation="hierarchy",
+            entities=entities, relationships=relationships,
+        )
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        # Genuinely branching (len(levels) > 1 but not every level has
+        # exactly one entity) - must NOT take the pure-chain fast path.
+        assert 'class="cev-tree"' in html
+        assert 'class="cev-zig-grid"' not in html
+        # The CSS that widens a solo level's lone card (and its matching
+        # stem) is present - this is what actually fixes the real bug.
+        assert ".cev-tree-level .cev-card:only-child{flex:0 1 520px;max-width:520px;}" in html
+        assert ".cev-tree-links .cev-tree-link-cell:only-child{flex:0 1 520px;max-width:520px;}" in html
+
+    def test_solo_level_cards_also_get_a_larger_font_size(self):
+        """A solo card's label/icon stayed at the shared, narrow-card
+        default size even after :only-child widened the box around them -
+        still reading as small text in a big empty card. Scoped to
+        :only-child only - a genuinely branching row is untouched."""
+        html = render_concept_experience_html(self._three_level_spec(), TemplateTheme()).decode("utf-8")
+        assert ".cev-tree-level .cev-card:only-child .cev-label{font-size:18px;}" in html
+
+    def test_card_badges_cycle_through_three_shapes(self):
+        """Root-cause fix for a real, confirmed client complaint: a tree's
+        cards were plain rounded rectangles, each with an identical
+        circular icon badge - every hierarchy diagram read as "the same
+        boxes-in-a-grid flowchart" even after width/colour variety were
+        fixed. Badges cycle diamond/hexagon/circle - by BRANCH (one shared
+        shape per group of siblings under the same real parent, see
+        test_sibling_cards_share_one_badge_shape below), not by raw card
+        position, so this needs a tree with at least 3 distinct branches
+        to actually see all 3 shapes (the 2-branch `_three_level_spec` only
+        ever produces 2)."""
+        entities = [VisualEntity(id=eid, label=eid.title()) for eid in ("root", "a", "b", "a1", "b1")]
+        relationships = [
+            SchematicRelationship(source="root", type="contains", target="a"),
+            SchematicRelationship(source="root", type="contains", target="b"),  # branch 0: {a, b}
+            SchematicRelationship(source="a", type="contains", target="a1"),  # branch 1: {a1}
+            SchematicRelationship(source="b", type="contains", target="b1"),  # branch 2: {b1}
+        ]
+        spec = DiagramSpec(kind="concept_experience", representation="hierarchy", entities=entities, relationships=relationships)
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        body = html.split("</style>", 1)[1]
+        assert "cev-badge-diamond" in body
+        assert "cev-badge-hexagon" in body
+        # At least one badge with NO shape modifier (the plain circle default).
+        assert re.search(r'class="cev-icon-badge"[^>]*>', body) is not None
+
+    def test_sibling_cards_share_one_badge_shape(self):
+        """Root-cause fix for a second real, confirmed complaint: cycling
+        shape by raw per-card position made two literal siblings (children
+        of the exact same real parent) land on visibly different, unrelated
+        badge shapes for no reason tied to the data - itself a source of
+        the "feels arbitrary/messy" impression, working against the whole
+        point of grouping siblings into one visual branch. `left` and
+        `right` (both children of `root`) must share one shape; `left_child`
+        (a different branch) must NOT share it."""
+        html = render_concept_experience_html(self._three_level_spec(), TemplateTheme()).decode("utf-8")
+        body = html.split("</style>", 1)[1]
+
+        def _badge_class(entity_id: str) -> str:
+            marker = f'data-entity-id="{entity_id}"'
+            start = body.index(marker)
+            after = body[start:start + 400]  # the badge div is the card's own first child, right after this attribute
+            match = re.search(r'class="(cev-icon-badge[^"]*)"', after)
+            assert match, f"no icon badge found right after {marker}"
+            return match.group(1)
+
+        left_shape = _badge_class("left")
+        right_shape = _badge_class("right")
+        grandchild_shape = _badge_class("left_child")
+        assert left_shape == right_shape
+        assert left_shape != grandchild_shape
+
+    async def test_card_badges_get_a_real_background_not_stripped_by_flow_style(self):
+        """A real, confirmed regression found while building the fix above:
+        "hierarchy"/"decision_tree" also get `.cev-style-flow` added to the
+        root (see _FLOW_STYLE_REPRESENTATIONS), whose own `.cev-style-flow
+        .cev-icon-badge` rule strips every OTHER flow-style kind's badge
+        background to `none`, by design - which silently cancelled this
+        fix too (a clip-path/border-radius on a transparent element is
+        invisible) until the new rules were prefixed with `.cev-style-flow`
+        themselves to definitively out-specify it. Checked via a real
+        browser's computed style, not just the right CSS class existing in
+        the source - a selector-specificity mistake would still pass a
+        "the class is present" check while rendering completely invisible."""
+        from playwright.async_api import async_playwright
+
+        html = render_concept_experience_html(self._three_level_spec(), TemplateTheme()).decode("utf-8")
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(args=["--no-sandbox"])
+            page = await browser.new_page()
+            await page.set_content(f"<!doctype html><html><body>{html}</body></html>")
+            badges = await page.query_selector_all(".cev-icon-badge")
+            assert badges, "no .cev-icon-badge elements found at all"
+            backgrounds = {
+                await page.evaluate("(el) => getComputedStyle(el).backgroundColor", badge)
+                for badge in badges
+            }
+            await browser.close()
+        # Every badge actually got a real, non-transparent background colour -
+        # not left as "rgba(0, 0, 0, 0)"/"transparent" by the flow-style
+        # strip-down rule this fix must out-specify.
+        assert "rgba(0, 0, 0, 0)" not in backgrounds
+        assert "transparent" not in backgrounds
+
+    def test_tree_connectors_get_a_real_arrowhead(self):
+        """Root-cause fix for the same complaint: a tree's plain straight
+        stem was plainer than every other connector in this renderer -
+        reuses the exact proven arrowhead technique
+        `.cev-flow-link-cell::before` already has, rather than a new,
+        untested connector style."""
+        html = render_concept_experience_html(self._three_level_spec(), TemplateTheme()).decode("utf-8")
+        assert ".cev-tree-link-cell::before{" in html
+        assert "border-top:" in html.split(".cev-tree-link-cell::before{", 1)[1].split("}", 1)[0]
+
+    def _two_parents_one_level_spec(self) -> DiagramSpec:
+        """root -> p1, p2; p1 -> c1, c2 (a real 2-child group); p2 -> c3 (a
+        real 1-child group) - both groups at the SAME depth, the exact
+        shape that exposed two real, confirmed bugs this session: (1)
+        c1/c2/c3 used to render as one flat, undifferentiated row with no
+        visual sign of which belongs to p1 vs p2; (2) when that flat row
+        wrapped onto a second line, the lone wrapped card (whichever one
+        happened to overflow) looked like its own orphaned "solo level"
+        purely by wrapping accident, regardless of whether it was actually
+        p2's genuine only child or just an overflow fragment of p1's pair."""
+        entities = [VisualEntity(id=eid, label=eid.title()) for eid in
+                    ("root", "p1", "p2", "c1", "c2", "c3")]
+        relationships = [
+            SchematicRelationship(source="root", type="contains", target="p1"),
+            SchematicRelationship(source="root", type="contains", target="p2"),
+            SchematicRelationship(source="p1", type="contains", target="c1"),
+            SchematicRelationship(source="p1", type="contains", target="c2"),
+            SchematicRelationship(source="p2", type="contains", target="c3"),
+        ]
+        return DiagramSpec(kind="concept_experience", representation="hierarchy", entities=entities, relationships=relationships)
+
+    def test_children_are_grouped_into_one_branch_per_real_parent(self):
+        """Root-cause fix: two different parents' children at the same
+        depth must render as two visually distinct `.cev-tree-branch`
+        groups, each with its own links-row directly above its own cards -
+        never one shared row/rail spanning children of different parents
+        with no indication of lineage."""
+        html = render_concept_experience_html(self._two_parents_one_level_spec(), TemplateTheme()).decode("utf-8")
+        body = html.split("</style>", 1)[1]
+        # Exactly 2 branches at the level under root (p1's and p2's), plus
+        # root's own single branch at the level above that = 3 total.
+        assert body.count('class="cev-tree-branch"') == 3
+        # p1's branch holds c1 AND c2 together (same .cev-tree-branch-cards,
+        # no other card's markup in between them).
+        p1_branch_start = body.index('data-entity-id="p1"')
+        c1_pos = body.index('data-entity-id="c1"', p1_branch_start)
+        c2_pos = body.index('data-entity-id="c2"', p1_branch_start)
+        c3_pos = body.index('data-entity-id="c3"', p1_branch_start)
+        between_c1_c2 = body[min(c1_pos, c2_pos):max(c1_pos, c2_pos)]
+        assert between_c1_c2.count('data-entity-id="c3"') == 0  # c3 (p2's child) never sits between c1/c2
+        assert c3_pos > max(c1_pos, c2_pos)  # p2's own child comes after p1's whole group, not interleaved
+
+    def test_a_two_child_group_never_gets_the_lone_solo_widening(self):
+        """Regression test for the real, confirmed nested-flex bug this
+        grouping fix had to work around: c1/c2 (p1's real 2-child group)
+        must land in the exact same `.cev-tree-branch-cards` container as
+        each other (so CSS's `:only-child` correctly never matches either
+        of them), while c3 (p2's real 1-child group) sits ALONE in its own
+        - so it correctly DOES get the wide, legible solo-card treatment,
+        rather than that treatment being decided by wrap-accident."""
+        html = render_concept_experience_html(self._two_parents_one_level_spec(), TemplateTheme()).decode("utf-8")
+        body = html.split("</style>", 1)[1]
+        # Splitting on the branch-opening tag (branches are DOM siblings,
+        # never nested in each other) cleanly isolates "everything that
+        # belongs to this branch, before the next one starts" without
+        # needing to balance nested divs.
+        branch_chunks = body.split('<div class="cev-tree-branch">')[1:]
+        c1_chunk = next(c for c in branch_chunks if 'data-entity-id="c1"' in c)
+        c3_chunk = next(c for c in branch_chunks if 'data-entity-id="c3"' in c)
+        assert 'data-entity-id="c2"' in c1_chunk  # c1's own branch really does also hold its true sibling c2
+        assert 'data-entity-id="c1"' not in c3_chunk
+        assert 'data-entity-id="c2"' not in c3_chunk
+
     def test_a_generic_structural_edge_label_is_not_shown_as_a_branch_label(self):
         """"contains" is redundant once two entities are already drawn as
         parent/child (position alone says that) - unlike decision_tree's
@@ -3325,3 +3614,144 @@ class TestNewRepresentationsPixelSizeEstimation:
         match = re.search(r"height:(\d+)px", html)
         assert match is not None
         assert int(match.group(1)) == reserved_height
+
+
+class TestDiagramAccentVariety:
+    """Root-cause fix for a real, confirmed client complaint: every
+    concept_experience diagram in a course drew its arrows/stems/rails AND
+    its unroled cards' own fill/stroke from the SAME two fixed constants
+    (`theme.accent_color` and `_CEV_PALETTE["neutral"]`), so every
+    diagram's own look (independent of whatever per-entity `color_role`
+    colours its ROLED cards) was identical regardless of topic.
+    `_diagram_accent_theme` picks one of 10 validated combinations,
+    deterministically, from each diagram's own content, and returns
+    (theme-with-accent-swapped, that same combination as a _CevColorRole
+    for the caller to install as the current diagram's own neutral)."""
+
+    def _spec(self, title: str, entity_ids: list[str]) -> DiagramSpec:
+        return DiagramSpec(
+            kind="concept_experience", representation="hierarchy", title=title,
+            entities=[VisualEntity(id=eid, label=eid) for eid in entity_ids],
+        )
+
+    def _tree_spec(self, title: str) -> DiagramSpec:
+        """A genuine (if minimal) BRANCHING tree - unlike `_spec` above
+        (bare, relationship-less entities, which render via the compact
+        `_names_only_list_html` group and never touch `_resolve_color_role`
+        at all), this reaches `_render_tree`'s real, generic per-level
+        `.cev-card` path. Deliberately a real branch (one level with 2
+        entities), not a pure 1-per-level chain - a pure chain takes a
+        DIFFERENT fast path (_chain_row_html/zig-grid, see _render_tree's
+        own docstring), which this test isn't about."""
+        return DiagramSpec(
+            kind="concept_experience", representation="hierarchy", title=title,
+            entities=[
+                VisualEntity(id="root", label="Root"),
+                VisualEntity(id="left", label="Left"),
+                VisualEntity(id="right", label="Right"),
+            ],
+            relationships=[
+                SchematicRelationship(source="root", type="contains", target="left"),
+                SchematicRelationship(source="root", type="contains", target="right"),
+            ],
+        )
+
+    def test_is_deterministic_for_the_exact_same_diagram(self):
+        """The same diagram must always pick the same combination - never a
+        surprise diff on an unrelated rebuild."""
+        spec = self._spec("Policy Evaluation Flow", ["a", "b", "c"])
+        first, _ = _diagram_accent_theme(spec, TemplateTheme())
+        second, _ = _diagram_accent_theme(spec, TemplateTheme())
+        assert first.accent_color == second.accent_color
+
+    def test_entity_order_does_not_change_the_choice(self):
+        """Order-independent - the same SET of entities (and title) picks
+        the same combination regardless of what order they were built in."""
+        theme = TemplateTheme()
+        forward, _ = _diagram_accent_theme(self._spec("X", ["a", "b", "c"]), theme)
+        shuffled, _ = _diagram_accent_theme(self._spec("X", ["c", "a", "b"]), theme)
+        assert forward.accent_color == shuffled.accent_color
+
+    def test_different_diagrams_vary_across_the_validated_palette_set(self):
+        """Not literally every pair must differ (10 slots, more topics than
+        that in a real course), but a reasonably sized, varied set of real
+        diagram topics must land on more than just one or two combinations -
+        proving this isn't silently falling back to a single fixed choice."""
+        specs = [
+            self._spec(f"Concept Topic Number {i}", [f"e{i}_{j}" for j in range(3)])
+            for i in range(10)
+        ]
+        accents = {_diagram_accent_theme(spec, TemplateTheme())[0].accent_color for spec in specs}
+        assert len(accents) >= 5
+
+    def test_chosen_accent_color_reaches_the_rendered_output(self):
+        """Not just computed and discarded - render_concept_experience_html
+        must actually pass the swapped theme down to the renderer, so the
+        diagram's own arrows/stems really use it."""
+        spec = self._spec("A Specific Topic For This Test", ["n1", "n2"])
+        expected_theme, _ = _diagram_accent_theme(spec, TemplateTheme())
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        assert expected_theme.accent_color in html
+
+    def test_matching_neutral_role_reaches_unroled_cards_too(self):
+        """The whole point of the deeper fix - not just arrows/stems, but
+        an UNROLED entity's own card fill/stroke must also match this
+        diagram's chosen combination, via _diagram_neutral_role."""
+        spec = self._tree_spec("Another Specific Topic")
+        _, role = _diagram_accent_theme(spec, TemplateTheme())
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        assert f"--cev-fill:{role.fill}" in html
+        assert f"--cev-stroke:{role.stroke}" in html
+
+    def test_never_touches_border_muted_or_text_color_on_the_theme(self):
+        """Cards already colour themselves independently via their own
+        inline --cev-fill/--cev-stroke/--cev-text (see _resolve_color_role) -
+        varying border_color/muted_color/text_color on the THEME here would
+        do nothing for cards and risks breaking a neutral page element's
+        contrast."""
+        theme = TemplateTheme()
+        result, _ = _diagram_accent_theme(self._spec("Y", ["a"]), theme)
+        assert result.border_color == theme.border_color
+        assert result.muted_color == theme.muted_color
+        assert result.text_color == theme.text_color
+
+    def test_a_genuine_semantic_color_role_is_never_overridden_by_diagram_variety(self):
+        """A planner-supplied SEMANTIC role (e.g. "positive"/"negative") must
+        keep its own fixed, recognisable meaning regardless of which
+        diagram this is - only a genuinely unroled entity's "neutral" varies
+        per diagram, never a real role."""
+        spec = DiagramSpec(
+            kind="concept_experience", representation="hierarchy", title="Role Test",
+            entities=[
+                VisualEntity(id="good", label="Good", color_role="positive"),
+                VisualEntity(id="parent", label="Parent"),
+                VisualEntity(id="other_child", label="Other Child"),
+            ],
+            relationships=[
+                SchematicRelationship(source="parent", type="contains", target="good"),
+                SchematicRelationship(source="parent", type="contains", target="other_child"),
+            ],
+        )
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        assert "--cev-stroke:#15803d" in html  # positive's own fixed bright green, untouched
+
+    def test_the_per_diagram_neutral_never_leaks_into_a_later_unrelated_render(self):
+        """_diagram_neutral_role is reset after every render - a later,
+        unrelated diagram must never inherit a previous one's colour just
+        because it happened to render right after it."""
+        first_spec = self._tree_spec("First Diagram Entirely")
+        second_spec = self._tree_spec("A Totally Different Second Diagram")
+        render_concept_experience_html(first_spec, TemplateTheme())
+        _, second_role = _diagram_accent_theme(second_spec, TemplateTheme())
+        second_html = render_concept_experience_html(second_spec, TemplateTheme()).decode("utf-8")
+        assert f"--cev-stroke:{second_role.stroke}" in second_html
+
+    def test_a_direct_caller_outside_render_concept_experience_html_keeps_the_fixed_neutral(self):
+        """Every existing test that builds a card/entity directly (never
+        going through the public render function) must keep producing
+        byte-identical output to before this fix - the contextvar's own
+        default is the original fixed neutral slate."""
+        from app.render.concept_experience_renderer import _resolve_color_role
+
+        assert _resolve_color_role("").stroke == "#475569"
+        assert _resolve_color_role("not-a-real-role").stroke == "#475569"

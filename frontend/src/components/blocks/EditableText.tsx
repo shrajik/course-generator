@@ -37,7 +37,17 @@ export function EditableText({
     if (!node) return;
     if (document.activeElement === node) return;
     if (node.innerText !== value) node.innerText = value;
-  }, [value]);
+    // `editable` must be a dependency, not just `value`: the non-editable
+    // branch below never attaches `ref` at all, so `ref.current` is null
+    // until the component re-renders into the editable branch - the first
+    // time that happens, this effect must re-run even though `value`
+    // itself hasn't changed, or the freshly-mounted contentEditable node
+    // (which renders with no children of its own - this effect is the
+    // ONLY thing that ever populates it) stays empty. Root-cause fix for a
+    // real, confirmed bug: every block's content appeared blank the
+    // moment you entered edit mode, even though the exact same `value`
+    // displayed correctly a moment earlier in read-only mode.
+  }, [value, editable]);
 
   // Display mode renders the *resolved* content: a `<jargon>` term shows as
   // the term itself with its definition on hover. Edit mode below keeps the

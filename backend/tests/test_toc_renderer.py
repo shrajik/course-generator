@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from app.course.document.builder import build_document, finalize_toc_page
+from app.course.document.builder import _strip_leading_ordinal, build_document, finalize_toc_page
 from app.course.templates.registry import load_template
 from app.render.toc_renderer import TocChapter, TocSection, estimate_toc_pixel_size, render_toc_html
 from app.schemas.blocks import BlockType
@@ -133,6 +133,25 @@ class TestRenderTocHtml:
         assert int(match.group(1)) == reserved_height
 
 
+class TestStripLeadingOrdinal:
+    """Root-cause fix for a real, confirmed client bug: a chapter titled
+    literally "3. Identity fundamentals..." (saved before app.schemas.
+    course.TocItem's own edit-time validator existed, or saved by any other
+    path) duplicated the auto-rendered chapter number everywhere it was
+    shown - "1.   3. Identity fundamentals...". Every chapter number shown
+    anywhere is always auto-computed, never part of the title text."""
+
+    def test_strips_a_dot_style_leading_ordinal(self):
+        assert _strip_leading_ordinal("3. Identity fundamentals") == "Identity fundamentals"
+
+    def test_strips_a_paren_style_leading_ordinal(self):
+        assert _strip_leading_ordinal("12) Advanced Topics") == "Advanced Topics"
+
+    def test_leaves_a_title_with_no_leading_ordinal_untouched(self):
+        assert _strip_leading_ordinal("3D Printing Basics") == "3D Printing Basics"
+        assert _strip_leading_ordinal("Chapter 3: Identity") == "Chapter 3: Identity"
+
+
 class TestTocPageBuilder:
     def test_build_document_produces_a_toc_table_image_block(self, storage):
         template = load_template("technical_v1")
@@ -171,6 +190,55 @@ class TestTocPageBuilder:
         html = abs_path.read_text(encoding="utf-8")
         assert "Foundations" in html
         assert "Advanced Topics" in html
+
+    def test_a_chapters_stale_leading_ordinal_is_not_duplicated_anywhere(self, storage):
+        """A chapter already saved with a leading ordinal baked into its
+        title (and, from that same title, into its own first heading
+        block's text, at the generation time that wrote it) must not show
+        "1.   3. Identity fundamentals..." in either the TOC table or the
+        chapter's own heading once the document is rebuilt - the stale
+        ordinal is stripped from both without needing to touch the stored
+        chapter record."""
+        template = load_template("technical_v1")
+        stale_title = "3. Identity fundamentals: principals vs authorization"
+        blueprint = CourseBlueprint(
+            course_title="Stale Ordinal Course",
+            audience="engineers",
+            template_id="technical_v1",
+            course_summary="A course with a stale chapter-title ordinal.",
+            chapters=[
+                BlueprintChapter(id="chapter_1", title=stale_title, order=1),
+                BlueprintChapter(id="chapter_2", title="Advanced Topics", order=2),
+            ],
+        )
+        chapters = [
+            GeneratedChapter(
+                chapter_id="chapter_1",
+                chapter_number=1,
+                title=stale_title,
+                summary="The basics.",
+                blocks=[{"type": "heading", "content": {"text": stale_title, "level": 1}}],
+            ),
+            GeneratedChapter(chapter_id="chapter_2", chapter_number=2, title="Advanced Topics", summary="Going further."),
+        ]
+        document = build_document(
+            course_id="course_stale_ordinal_test",
+            blueprint=blueprint,
+            template=template,
+            chapters=chapters,
+            storage=storage,
+        )
+
+        # The chapter's own first heading block (built by blocks_from_chapters).
+        chapter_1_page = next(p for p in document.pages if any(b.meta.chapter_id == "chapter_1" for b in p.blocks))
+        heading = next(b for b in chapter_1_page.blocks if b.meta.chapter_id == "chapter_1")
+        assert heading.content["text"] == "Identity fundamentals: principals vs authorization"
+
+        # The TOC table.
+        toc_block = next(b for p in document.pages if p.kind == "toc" for b in p.blocks)
+        html = storage.asset_abs_path("course_stale_ordinal_test", toc_block.content["path"]).read_text(encoding="utf-8")
+        assert "Identity fundamentals: principals vs authorization" in html
+        assert "3. Identity fundamentals" not in html
 
     def test_a_single_chapter_course_gets_no_toc_page(self, storage):
         template = load_template("technical_v1")

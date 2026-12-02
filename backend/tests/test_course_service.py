@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.core.ids import utc_now_iso
 from app.schemas.course import GenerateRequest, RunInfo
+from app.schemas.review import ChapterReview
 from app.services import course_service
 
 
@@ -339,3 +340,104 @@ async def test_per_image_save_during_generation_never_persists_overlapping_block
                 f"page {page.page_number} had overlapping blocks "
                 f"(overflow={overflow:.1f}px) in a document saved mid-generation"
             )
+
+
+async def test_a_chapter_needing_two_revisions_now_succeeds_instead_of_giving_up_after_one(
+    service, technical_input,
+):
+    """Root-cause fix for a real, confirmed client complaint: a chapter
+    reported "Challenge content is missing" even after its one revision
+    attempt, because `max_review_revisions` defaulted to 1. The schema has
+    always allowed up to 3 bounded attempts - bumping the default to 2 (see
+    app.core.config.Settings.max_review_revisions) gives a chapter that
+    genuinely needs a second pass to actually complete it, rather than
+    reporting a permanent failure after only one.
+
+    conftest.py forces MAX_REVIEW_REVISIONS=0 for every test (speed), so
+    this sets `service.settings.max_review_revisions` directly - mutating
+    the already-constructed, process-wide cached Settings singleton
+    (`get_settings()` is `lru_cache`d) rather than the env var, which only
+    takes effect at construction time. Restored in `finally` so this
+    doesn't leak into later tests sharing that same singleton."""
+    record = await service.create_course(technical_input)
+    first_chapter_id = record.chapters[0].chapter_id
+
+    reviews = iter(
+        [
+            ChapterReview(missing_required_blocks=["challenge"]),  # initial review: fails
+            ChapterReview(missing_required_blocks=["challenge"]),  # after revision #1: still fails
+            ChapterReview(),  # after revision #2: passes
+        ]
+    )
+    original_review = service.reviewer.review_chapter
+    original_revise = service.writer.revise_chapter
+    original_max_revisions = service.settings.max_review_revisions
+    revise_calls: list[str] = []
+
+    async def scripted_review(*, chapter, **kwargs):
+        if chapter.id != first_chapter_id:
+            return await original_review(chapter=chapter, **kwargs)
+        return next(reviews), []
+
+    async def counting_revise(*, chapter, blocks, summary, **kwargs):
+        revise_calls.append(chapter.id)
+        if chapter.id != first_chapter_id:
+            return await original_revise(chapter=chapter, blocks=blocks, summary=summary, **kwargs)
+        return blocks, summary  # content itself is irrelevant to this test
+
+    service.reviewer.review_chapter = scripted_review  # type: ignore[method-assign]
+    service.writer.revise_chapter = counting_revise  # type: ignore[method-assign]
+    service.settings.max_review_revisions = 2
+    try:
+        result = await service.generate(record.course_id, GenerateRequest(mode="sync"))
+    finally:
+        service.settings.max_review_revisions = original_max_revisions
+
+    assert result.status == "ready"
+    assert revise_calls.count(first_chapter_id) == 2  # both bounded attempts were actually used
+
+    loaded = service.storage.load_chapter(record.course_id, first_chapter_id, 1)
+    assert loaded.review["missing_required_blocks"] == []  # ended on the passing review
+
+
+async def test_a_chapter_still_failing_after_every_bounded_revision_is_reported_honestly(
+    service, technical_input,
+):
+    """The other half of the same fix: more bounded attempts is not
+    unlimited retries. A chapter that genuinely never satisfies the review
+    stops at exactly `max_review_revisions` attempts and is reported as
+    still needing revision - never silently passed, and never retried
+    forever."""
+    record = await service.create_course(technical_input)
+    first_chapter_id = record.chapters[0].chapter_id
+    always_fails = ChapterReview(missing_required_blocks=["challenge"])
+
+    original_review = service.reviewer.review_chapter
+    original_revise = service.writer.revise_chapter
+    original_max_revisions = service.settings.max_review_revisions
+    revise_calls: list[str] = []
+
+    async def always_failing_review(*, chapter, **kwargs):
+        if chapter.id != first_chapter_id:
+            return await original_review(chapter=chapter, **kwargs)
+        return always_fails, []
+
+    async def counting_revise(*, chapter, blocks, summary, **kwargs):
+        revise_calls.append(chapter.id)
+        if chapter.id != first_chapter_id:
+            return await original_revise(chapter=chapter, blocks=blocks, summary=summary, **kwargs)
+        return blocks, summary
+
+    service.reviewer.review_chapter = always_failing_review  # type: ignore[method-assign]
+    service.writer.revise_chapter = counting_revise  # type: ignore[method-assign]
+    service.settings.max_review_revisions = 2
+    try:
+        result = await service.generate(record.course_id, GenerateRequest(mode="sync"))
+    finally:
+        service.settings.max_review_revisions = original_max_revisions
+
+    assert result.status == "ready"  # generation still completes - a blocker is reported, not a crash
+    assert revise_calls.count(first_chapter_id) == 2  # stopped at the bound, never kept retrying
+
+    loaded = service.storage.load_chapter(record.course_id, first_chapter_id, 1)
+    assert loaded.review["missing_required_blocks"] == ["challenge"]

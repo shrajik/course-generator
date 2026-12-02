@@ -1,0 +1,202 @@
+{
+  "course_title": "AWS IAM Access Control Essentials",
+  "audience": "Backend engineers new to AWS",
+  "template_id": "technical_v1",
+  "course_summary": "This short practical course teaches backend engineers the essential AWS Identity and Access Management (IAM) concepts and practices needed to design, implement, and iterate secure access controls for services and applications. It focuses on identities (users, roles), policy structure and evaluation, and applying least-privilege in realistic engineering workflows so learners can configure access for services (Lambda, EC2, ECS) with confidence and auditability.",
+  "learning_objectives": [
+    "Explain AWS IAM core concepts and how they map to principals, resources and actions",
+    "Compose and evaluate JSON IAM policy statements for specific service use-cases",
+    "Design and implement least-privilege access for a backend service using roles and policies",
+    "Use IAM tools to validate and iterate permissions safely (policy simulator, CloudTrail evidence)",
+    "Recognize and remediate common IAM misconfigurations that lead to excessive privilege"
+  ],
+  "prerequisites": [
+    "Familiarity with REST APIs and basic networking concepts",
+    "Comfort using the command line and editing JSON/YAML",
+    "Experience writing backend code in at least one language (Python, Node.js, Java, or Go)",
+    "Access to an AWS account with permission to create IAM resources (or a sandbox account)"
+  ],
+  "tone": "Practical, concise, practitioner-focused",
+  "dos": [],
+  "donts": [],
+  "chapters": [
+    {
+      "id": "chapter_1",
+      "title": "Identity Fundamentals",
+      "order": 1,
+      "objective": "Give engineers a clear mental model of identities in AWS (users, roles, groups), policy anatomy, and how the IAM permission-evaluation model determines access.",
+      "summary": "Covers IAM principals (users, roles, groups), policy types and structure, and the core permission-evaluation flow so engineers can read and reason about who can do what before they grant access.",
+      "sections": [
+        {
+          "title": "Introduction",
+          "summary": "Why identities and policies matter for backend systems: mapping services to principals, avoiding over-permissive defaults, and ensuring services can access only what they need.",
+          "key_points": [
+            "IAM controls who (principal) can perform which action on which resource under what conditions.",
+            "Misunderstanding identities and policies is a common source of security incidents and production outages.",
+            "SME verification: every technical description and example in this chapter must be reviewed by an IAM expert."
+          ]
+        },
+        {
+          "title": "Learning Objectives",
+          "summary": "Measurable outcomes for this chapter.",
+          "key_points": [
+            "Explain differences between user, role and group and when to use each.",
+            "Identify the components of an IAM JSON policy statement and their meanings.",
+            "Trace the high-level policy evaluation flow for a request."
+          ]
+        },
+        {
+          "title": "Concept",
+          "summary": "Precise definitions of principals, resources, actions, effects, and policy types used in AWS IAM.",
+          "key_points": [
+            "Principal: an identity that can make a request (IAM user, IAM role, federated user).",
+            "Policy: a JSON document that grants or denies permissions; types include identity-based (user/role/group), resource-based, permissions boundaries, and service control policies (SCPs).",
+            "Terminology introduced explicitly: principal, identity, resource, action, effect, statement, condition, managed vs inline policy.",
+            "Callout (SME verification): All definitional claims and the mapping of AWS terms should be validated by an IAM SME."
+          ]
+        },
+        {
+          "title": "How It Works",
+          "summary": "Step-by-step explanation of how IAM evaluates a request: gathering policies, explicit denies, allows, and the default deny.",
+          "key_points": [
+            "Inputs: request principal, attached identity policies, resource policies, session context (session tags), and SCPs/permission boundaries where applicable.",
+            "Processing: collect applicable statements, check for explicit Deny first, then evaluate Allow, then default Deny if no Allow applies.",
+            "Outputs: request allowed or denied; if denied, CloudTrail will show failed action and policy evaluation context can be used to debug.",
+            "Failure modes: missing required policy, unintentionally attached broad managed policy, permission boundaries that limit a desired Allow.",
+            "Callout (SME verification): The stepwise evaluation and any examples of policy precedence must be checked by an SME."
+          ]
+        },
+        {
+          "title": "Visual Explanation",
+          "summary": "A diagram-oriented view of the identity → policy → request flow to help place the details visually.",
+          "key_points": [
+            "Include a labeled flow diagram showing principal → identity policies + resource policies → policy evaluation → allow/deny outcome.",
+            "Short caption explaining each block in the diagram and where to look first when troubleshooting."
+          ]
+        },
+        {
+          "title": "Technical Example",
+          "summary": "A worked example describing a role used by an ECS task to read from S3: describe the role, the policy statement, and why it grants the required access.",
+          "key_points": [
+            "Explain example inputs (service principal, resource ARN), show a concise policy statement that limits actions to s3:GetObject on a specific bucket prefix, and explain why this is least-privilege for the example.",
+            "SME verification: the example policy and its interpretation must be reviewed by an IAM SME before publishing."
+          ]
+        },
+        {
+          "title": "Code Example",
+          "summary": "Representative IAM policy JSON snippet and a short AWS CLI command to attach a managed policy to a role.",
+          "key_points": [
+            "Provide JSON policy for s3:GetObject scoped to a bucket and prefix, with comments in adjacent explanation (do not invent AWS-specific managed policy names).",
+            "Show the CLI pattern for attaching a policy (aws iam attach-role-policy --role-name <name> --policy-arn <arn>) and note that exact ARNs vary across accounts and AWS partitions.",
+            "SME verification: verify CLI usage and example JSON with an IAM SME."
+          ]
+        },
+        {
+          "title": "Common Mistakes",
+          "summary": "Real mistakes engineers make when modeling identities and policies, each with symptom and fix.",
+          "key_points": [
+            "Mistake: Attaching broad AWS-managed policies to roles for convenience. Symptom: roles have more permissions than needed; Fix: create scoped custom policy or use resource-level restrictions.",
+            "Mistake: Confusing role assumption vs user credentials. Symptom: persistent credentials used where a short-term role would be safer; Fix: use AssumeRole and short-lived credentials.",
+            "Callout (SME verification): the listed symptoms and corrective steps should be validated by an SME."
+          ]
+        },
+        {
+          "title": "Best Practices",
+          "summary": "Concrete practices for identity design and policy hygiene.",
+          "key_points": [
+            "Prefer roles for AWS services and for cross-account access; avoid long-lived access keys when possible.",
+            "Use least-privilege: start narrow and expand with measured evidence (policy simulator, CloudTrail).",
+            "Use permission boundaries for developer or automation accounts to limit blast radius.",
+            "SME verification: validate these recommendations for current AWS behavior with an IAM SME."
+          ]
+        },
+        {
+          "title": "Exercise",
+          "summary": "Hands-on task: create an IAM role for a Lambda function that needs to write logs to CloudWatch and read objects from a single S3 prefix; provide checks for expected outcome.",
+          "key_points": [
+            "Instructions: create role, attach minimal policy, deploy a test Lambda that attempts the actions, verify using CloudWatch and the Lambda test invocation.",
+            "Hints: test with the least-privilege policy and expand only if the Lambda invocation fails due to missing permission.",
+            "Expected outcome: Lambda can write logs and read only from the specified S3 prefix; show what to inspect in CloudTrail if it fails.",
+            "SME verification: the step sequence and verification steps must be reviewed by an IAM SME."
+          ]
+        },
+        {
+          "title": "Quiz",
+          "summary": "3–5 conceptual questions to test understanding of principals and policy evaluation.",
+          "key_points": [
+            "Questions should test reasoning (e.g., what happens if a resource policy has an explicit Deny vs identity policy Allow).",
+            "Include answers and brief explanations for each question.",
+            "SME verification: all questions and answers require SME review."
+          ]
+        },
+        {
+          "title": "Summary",
+          "summary": "Key takeaways from the chapter and how it sets up the next chapter on implementing least privilege.",
+          "key_points": [
+            "Recall: principal, policy, action, resource, condition and policy evaluation basics.",
+            "Next: apply these concepts to design least-privilege policies and iterate safely."
+          ]
+        }
+      ],
+      "required_blocks": [
+        "heading",
+        "paragraph",
+        "image",
+        "learning_objectives",
+        "callout",
+        "table",
+        "code",
+        "warning",
+        "tip",
+        "exercise",
+        "quiz",
+        "summary"
+      ],
+      "optional_blocks": [
+        "code_cell",
+        "challenge",
+        "reflection"
+      ],
+      "key_concepts": [
+        "Principal (IAM user, role, federated identity)",
+        "Policy statement: Effect, Action, Resource, Condition",
+        "Identity-based vs resource-based policies",
+        "Explicit Deny vs Allow and default Deny",
+        "AssumeRole and STS short-lived credentials",
+        "Managed vs inline policies and permission boundaries"
+      ],
+      "prerequisites": [
+        "Basic AWS account access",
+        "Comfort editing JSON",
+        "Command-line basics (for AWS CLI examples)"
+      ],
+      "research_questions": [
+        "How does AWS evaluate IAM policies step-by-step; what is the exact precedence order for explicit Deny, identity policies, resource policies, SCPs and permission boundaries?",
+        "What service principals and trust policies are required to allow an ECS task or Lambda function to assume a role?",
+        "How do managed policies differ from inline policies in lifecycle and attachment behavior?"
+      ],
+      "estimated_words": 1800,
+      "difficulty": "Beginner"
+    }
+  ],
+  "critique": {
+    "missing_concepts": [
+      "Cross-account access patterns and trust policies (AssumeRole across accounts) are important but not present in the supplied TOC.",
+      "Attribute-based access controls and session tags (tag-based conditions) are not explicitly covered.",
+      "Monitoring and auditing details (CloudTrail interpretation, IAM Access Analyzer, Config rules) are referenced but could be expanded into a dedicated chapter."
+    ],
+    "duplicate_topics": [],
+    "ordering_issues": [
+      "Policy evaluation detail is included in Chapter 1; consider covering a compact worked example of policy evaluation earlier within Chapter 1 to reinforce the order of operations before introducing least-privilege workflows."
+    ],
+    "learning_progression_notes": "The two supplied chapters form a reasonable compact progression from concepts → practice. To support engineering workflows, add concrete sections on cross-account roles, federation/SAML/OIDC, and automating policy checks in CI as subsequent chapters or extended content.",
+    "suggested_toc": [
+      "1. Identity Fundamentals (as provided)",
+      "2. Policy Evaluation and Troubleshooting (add) - focused deep dive into the exact evaluation algorithm, policy simulator usage, and reading CloudTrail evaluation context",
+      "3. Least Privilege in Practice (as provided)",
+      "4. Cross-Account Access and Federation (add) - trust policies, SAML/OIDC, and best practices",
+      "5. Automating IAM Safety (add) - CI checks, policy-as-code, and IAM Access Analyzer automation"
+    ]
+  },
+  "generated_at": "2026-12-01T17:13:06.293856+00:00"
+}

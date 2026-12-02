@@ -865,7 +865,7 @@ RELATIONSHIP DIRECTION MUST BE CORRECT
 - Show compared cases as distinct, side by side - not one pushing/causing the other - unless interaction IS the concept. E.g. same force on two masses: the lower-mass object shows the greater motion, never the higher-mass one, and never as a collision.
 
 STRICT NO-TEXT RULE
-- Zero text anywhere, including on screens/books/signage (show blank) - no words, numbers, equations or writing-like symbols. Shape, position, grouping and color must carry every distinction a label would (image models routinely garble baked-in text).
+- Zero text anywhere in the image, on any part of the scene - no words, numbers, equations or writing-like symbols of any kind. Shape, position, grouping and color must carry every distinction a label would. Image models routinely hallucinate garbled text even when told not to, and this risk is measurably worse when a prompt NAMES an object that would normally carry writing - even paired with "no text" on it - so every element below is described only by its shape/form, never by a category of object that typically displays writing.
 
 STYLE
 - Flat vector or clean semi-realistic illustration, bright professional colors, the concept's own components as the focal subject, soft-gradient background, high contrast, landscape 16:9, nothing cropped.
@@ -973,10 +973,14 @@ TEXTBOOK_ILLUSTRATION_GUIDANCE = (
 # ILLUSTRATION_GUIDANCE's illustrations already do. Only the genuinely
 # cross-topic rules (no text, one clear centred subject) remain fixed here.
 SECTION_INTRO_ILLUSTRATION_GUIDANCE = (
-    "STRICT NO-TEXT RULE: the image must contain zero text of any kind - no "
-    "words, letters, numbers, labels, captions, titles, watermarks or logos, "
-    "and no writing rendered on any object, screen, sign or surface within "
-    "the scene either.\n"
+    "STRICT NO-TEXT RULE: the image must contain zero text of any kind, "
+    "anywhere in the scene - no words, letters, numbers, labels, captions, "
+    "titles, watermarks, logos or writing of any kind rendered on any part "
+    "of the composition. Image models hallucinate garbled text more often "
+    "when a prompt names an object that would normally carry writing, even "
+    "while also saying it has none - so describe every element only by its "
+    "shape/form, never as the kind of object that typically displays "
+    "writing.\n"
     "STYLE: clean modern digital illustration, with colors and tone that "
     "genuinely fit this specific subject - never the same fixed palette "
     "reused across unrelated topics. One single clear subject, centred, "
@@ -1333,14 +1337,74 @@ class ImageService:
     _SECTION_INTRO_WIDTH = 400
     _SECTION_INTRO_HEIGHT = 300
 
+    @staticmethod
+    def _crop_to_content_bbox(image, *, padding_fraction: float = 0.08):
+        """Trims a uniform background margin left around a small subject -
+        a real, confirmed composition defect: FLUX routinely leaves a flat
+        cream/white margin baked INTO the picture around a small icon,
+        even on a request that already asked for one clear centred subject
+        (see SECTION_INTRO_ILLUSTRATION_GUIDANCE). `_resize_section_intro`'s
+        own aspect-crop-then-resize below can't fix this on its own - it
+        only repositions/scales the SAME composition, dead space included,
+        onto the fixed output canvas. Confirmed root cause (real course
+        crs_23d7ff3d3363, page 2's icon): the saved PNG's own pixels have
+        the icon in a horizontal band with real background margin above
+        and below baked in, not a layout/box-sizing problem.
+
+        Samples all FOUR corners (not just one) as the background
+        reference - a vignette/gradient corner would otherwise silently
+        widen what counts as "background" in one direction only. Pads the
+        trimmed box back out by `padding_fraction` of its own larger side
+        so the result still reads as "a subject with breathing room", never
+        a pixel-tight crop. Falls back to the untouched image whenever
+        nothing confidently looks like a background margin - the corners
+        disagree (a real illustration that already extends to the edges),
+        or the detected content already fills nearly the whole frame -
+        rather than ever risk cropping into a genuinely full-bleed image."""
+        from PIL import ImageChops
+
+        w, h = image.size
+        corners = [
+            image.getpixel((0, 0)),
+            image.getpixel((w - 1, 0)),
+            image.getpixel((0, h - 1)),
+            image.getpixel((w - 1, h - 1)),
+        ]
+        if len(set(corners)) > 1:
+            return image
+        from PIL import Image as _Image
+
+        background = _Image.new("RGB", image.size, corners[0])
+        diff = ImageChops.difference(image, background).convert("L")
+        # A small tolerance - compression artefacts/anti-aliasing near a
+        # flat background are never exactly uniform, so a bbox at
+        # difference > 0 would barely trim anything.
+        mask = diff.point(lambda p: 255 if p > 24 else 0)
+        bbox = mask.getbbox()
+        if bbox is None:
+            return image
+        left, top, right, bottom = bbox
+        content_w, content_h = right - left, bottom - top
+        if content_w <= 0 or content_h <= 0:
+            return image
+        if content_w >= w * 0.92 and content_h >= h * 0.92:
+            return image  # already fills the frame - nothing to trim
+        pad = round(max(content_w, content_h) * padding_fraction)
+        left = max(0, left - pad)
+        top = max(0, top - pad)
+        right = min(w, right + pad)
+        bottom = min(h, bottom + pad)
+        return image.crop((left, top, right, bottom))
+
     @classmethod
     def _resize_section_intro(cls, data: bytes) -> bytes:
-        """Center-crops to 4:3 then resizes to the fixed small target size,
-        so the persisted asset's own intrinsic width/height (read back by
-        `_dimensions` right after this) always exactly matches what
-        `image_box_height`'s aspect-ratio math expects - never a mismatch
-        that would leave the PDF export's reserved box a slightly wrong
-        size for the actual picture."""
+        """Trims any baked-in background margin (see
+        `_crop_to_content_bbox`), then center-crops to 4:3 and resizes to
+        the fixed small target size, so the persisted asset's own intrinsic
+        width/height (read back by `_dimensions` right after this) always
+        exactly matches what `image_box_height`'s aspect-ratio math
+        expects - never a mismatch that would leave the PDF export's
+        reserved box a slightly wrong size for the actual picture."""
         try:
             from io import BytesIO
 
@@ -1350,6 +1414,7 @@ class ImageService:
             target_ratio = target_w / target_h
             with Image.open(BytesIO(data)) as image:
                 image = image.convert("RGB")
+                image = cls._crop_to_content_bbox(image)
                 w, h = image.size
                 current_ratio = w / h
                 if current_ratio > target_ratio:
@@ -1700,14 +1765,22 @@ class ImageService:
         `section_intro` previously had NO verification at all, unlike the
         force-text-free fallback - a set of small section-intro icons that
         shipped with "sourrces", "Fraith magntised field", "toleente",
-        "Teretore", "Mechanician" baked in. Verified, with one bounded
-        retry using a more emphatic prompt - never unlimited - and the
-        honest `text_verified` result returned either way, the same
-        contract `_generate_with_text_check` already keeps for the labelled
-        path. A "clean" verdict from either bounded attempt is itself
-        double-checked via `_confirm_text_free` before being trusted - see
-        its own docstring for the real, confirmed false-negative case
-        (block_aab38b60c031/doc_a2f5625a7fd9) this closes."""
+        "Teretore", "Mechanician" baked in. Verified, with up to TWO bounded
+        retries (three attempts total) using an increasingly emphatic
+        prompt - never unlimited - and the honest `text_verified` result
+        returned either way, the same contract `_generate_with_text_check`
+        already keeps for the labelled path. Root-cause fix for a real,
+        confirmed client complaint ("why does a plain icon with no text
+        requirement ever get withheld at all?"): these are the CHEAPEST
+        generation attempts in the whole pipeline (FLUX.2-flex, no
+        per-token image-output cost the way a labelled gpt-image call has -
+        see app.core.pricing), so a third bounded attempt costs little and
+        measurably lowers how often two attempts both still have
+        hallucinated text. A "clean" verdict from any bounded attempt is
+        itself double-checked via `_confirm_text_free` before being
+        trusted - see its own docstring for the real, confirmed
+        false-negative case (block_aab38b60c031/doc_a2f5625a7fd9) this
+        closes."""
         size = size or self.settings.image_size
         data = await self._draw(prompt=f"{prompt}{_NO_TEXT_SUFFIX}", size=size, provider=provider)
         found = await self._confirm_text_free(data)
@@ -1715,14 +1788,33 @@ class ImageService:
             return data, True
 
         log.info(
-            "Text-free image for %s still unresolved (%s) - one final, more emphatic attempt",
+            "Text-free image for %s still unresolved (%s) - a more emphatic retry",
+            block_id, found if found is not None else "vision check inconclusive",
+        )
+        emphatic_prompt = (
+            f"{prompt}\n\nABSOLUTELY CRITICAL: this image must contain ZERO text of any kind - "
+            "no letters, no words, no numbers, no labels, no captions, nothing resembling "
+            "writing anywhere in the image, not even small or decorative text. A previous "
+            "attempt still rendered some text - this time, render no text at all, full stop."
+        )
+        data = await self._draw(prompt=emphatic_prompt, size=size, provider=provider)
+        found = await self._confirm_text_free(data)
+        if found == []:
+            return data, True
+
+        log.info(
+            "Text-free image for %s still unresolved after two attempts (%s) - one final, "
+            "simplified retry",
             block_id, found if found is not None else "vision check inconclusive",
         )
         final_prompt = (
             f"{prompt}\n\nABSOLUTELY CRITICAL: this image must contain ZERO text of any kind - "
             "no letters, no words, no numbers, no labels, no captions, nothing resembling "
-            "writing anywhere in the image, not even small or decorative text. A previous "
-            "attempt still rendered some text - this time, render no text at all, full stop."
+            "writing anywhere in the image, not even small or decorative text. TWO previous "
+            "attempts still rendered some text - simplify the composition drastically: a single "
+            "bold symbol or a very small number of plain shapes, no decorative flourishes, "
+            "clutter or fine detail that could be mistaken for lettering. Render no text at "
+            "all, full stop."
         )
         data = await self._draw(prompt=final_prompt, size=size, provider=provider)
         found = await self._confirm_text_free(data)

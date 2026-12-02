@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_LEADING_ORDINAL_RE = re.compile(r"^\s*\d{1,3}[.)]\s+")
 
 from app.schemas.learner import LearnerProfile
 from app.schemas.design import DesignModels
@@ -50,6 +53,21 @@ class TocItem(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     sections: list[str] = Field(default_factory=list)
     notes: str = ""
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _strip_leading_ordinal(cls, value: object) -> object:
+        # A chapter number is always auto-computed from this entry's
+        # position - never typed. If the user pasted a title straight out
+        # of a numbered outline ("3. Identity fundamentals..."), stripping
+        # that leading ordinal here prevents it from duplicating the real,
+        # auto-rendered chapter number everywhere this title is later shown
+        # (see app.course.document.builder._strip_leading_ordinal, which
+        # does the same thing at display time for titles saved before this
+        # validator existed).
+        if isinstance(value, str):
+            return _LEADING_ORDINAL_RE.sub("", value, count=1)
+        return value
 
     @field_validator("sections", mode="before")
     @classmethod
