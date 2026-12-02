@@ -9,6 +9,7 @@ __pycache__/
 venv/
 backend/data/courses/
 backend/data/index/
+data/courses/
 *.egg-info/
 .DS_Store
 .env.local
