@@ -10,7 +10,9 @@ name: Deploy to Contabo
 #   DEPLOY_KNOWN_HOSTS  the server's host key line(s): run `ssh-keyscan -t ed25519 <ip>` once on your
 #                       own machine and paste the output (pins the server so the runner cannot be
 #                       tricked into deploying to an impostor)
-#   PROD_ENV            the full contents of the production env file (see .env.production.example)
+#   PROD_ENV            OPTIONAL. The full contents of the production env file. Leave it out and the server's
+#                       own .env (shared/.env) is reused, so GitHub never holds your API keys. Use `deploy.py env`
+#                       from your PC to change settings.
 on:
   push:
     branches: [Feedback-work]
@@ -31,21 +33,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure SSH and the env file
+      - name: Configure SSH
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-          PROD_ENV: ${{ secrets.PROD_ENV }}
         run: |
           install -m 700 -d ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          (umask 077; printf '%s\n' "$PROD_ENV" > "$RUNNER_TEMP/prod.env")
 
       - name: Deploy
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_SSH_KEY: ~/.ssh/deploy_key
-        run: python3 deploy/deploy.py deploy --env-file "$RUNNER_TEMP/prod.env"
+          PROD_ENV: ${{ secrets.PROD_ENV }}
+        run: |
+          if [ -n "$PROD_ENV" ]; then
+            (umask 077; printf '%s\n' "$PROD_ENV" > "$RUNNER_TEMP/prod.env")
+            python3 deploy/deploy.py deploy --env-file "$RUNNER_TEMP/prod.env"
+          else
+            python3 deploy/deploy.py deploy --keep-env
+          fi

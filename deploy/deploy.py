@@ -47,7 +47,7 @@ SKIP_DIRS = {
     ".git", ".github", ".claude", ".kilo", ".vscode", "node_modules", ".next", "__pycache__",
     ".venv", "venv", ".pytest_cache", "_to_delete", "_diagram_compare_out",
 }
-SKIP_PREFIXES = ("backend/data/",)  # runtime data lives in a Docker volume on the server
+SKIP_PREFIXES = ("backend/data/", "docs/client-feedback/")  # runtime data lives in a Docker volume on the server
 SKIP_NAMES = {"tsconfig.tsbuildinfo", ".DS_Store"}
 KEEP_ENV_EXAMPLES = {".env.example", ".env.production.example"}
 
@@ -66,13 +66,17 @@ def step(msg: str) -> None:
 
 # --------------------------------------------------------------------------- local checks
 def parse_env(path: Path) -> dict[str, str]:
+    return parse_env_text(path.read_text(encoding="utf-8-sig"), path.name)
+
+
+def parse_env_text(text: str, name: str = ".env") -> dict[str, str]:
     values: dict[str, str] = {}
-    for n, raw in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+    for n, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         if "=" not in line:
-            raise DeployError(f"{path.name}:{n}: expected KEY=VALUE")
+            raise DeployError(f"{name}:{n}: expected KEY=VALUE")
         key, _, val = line.partition("=")
         val = val.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
@@ -224,14 +228,19 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     env_path = Path(args.env_file)
     if not env_path.is_absolute():
         env_path = REPO / env_path
-    if not env_path.is_file():
-        raise DeployError(f"env file not found: {env_path}\n"
-                          f"  copy .env.production.example to {env_path.name} and fill it in")
-    step("Checking the env file")
-    env = parse_env(env_path)
-    for w in check_env(env):
-        log(f"  warning: {w}")
-    log(f"  ok: {len(env)} values; app https://{env['APP_DOMAIN']}  api https://{env['API_DOMAIN']}")
+    env: dict[str, str] = {}
+    if args.keep_env:
+        step("Keeping the server's own .env (--keep-env): the local env file is not read or uploaded")
+    else:
+        if not env_path.is_file():
+            raise DeployError(f"env file not found: {env_path}\n"
+                              f"  copy .env.production.example to {env_path.name} and fill it in, "
+                              "or use --keep-env to reuse the .env already on the server")
+        step("Checking the env file")
+        env = parse_env(env_path)
+        for w in check_env(env):
+            log(f"  warning: {w}")
+        log(f"  ok: {len(env)} values; app https://{env['APP_DOMAIN']}  api https://{env['API_DOMAIN']}")
 
     step("Collecting files")
     files = release_files()
@@ -253,6 +262,16 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     if not remote.text("docker compose version"):
         raise DeployError("docker compose is not available for this user on the server")
     remote.run("docker network inspect web >/dev/null 2>&1 || docker network create web >/dev/null")
+    if args.keep_env:
+        # The server's .env is the source of truth: validate it the same way, and read the domains from it.
+        server_env = remote.text(f"cat {shlex.quote(base)}/shared/.env 2>/dev/null")
+        if not server_env:
+            raise DeployError(f"--keep-env: there is no {base}/shared/.env on the server yet. "
+                              "Run one normal `deploy` with a local env file first.")
+        env = parse_env_text(server_env)
+        for w in check_env(env):
+            log(f"  warning: {w}")
+        log(f"  ok: server .env has {len(env)} values; app https://{env['APP_DOMAIN']}  api https://{env['API_DOMAIN']}")
     if args.with_caddy:
         busy = remote.text("ss -ltnH '( sport = :80 or sport = :443 )'")
         if busy:
@@ -262,8 +281,9 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     step(f"Uploading release {release}")
     remote.run(f"mkdir -p {shlex.quote(base)}/shared {shlex.quote(base)}/releases")
     upload_release(remote, files, release_dir)
-    remote.run(f"umask 077 && cat > {shlex.quote(base)}/shared/.env",
-               input=env_path.read_bytes().rstrip(b"\r\n") + b"\n")
+    if not args.keep_env:
+        remote.run(f"umask 077 && cat > {shlex.quote(base)}/shared/.env",
+                   input=env_path.read_bytes().rstrip(b"\r\n") + b"\n")
     remote.run(f"ln -sfn ../../shared/.env {shlex.quote(release_dir)}/.env")
 
     step("Building and starting (the first build takes several minutes)")
@@ -401,6 +421,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--key", default=os.environ.get("DEPLOY_SSH_KEY"))
     p.add_argument("--env-file", default=os.environ.get("DEPLOY_ENV_FILE", ".env.production"))
     p.add_argument("--remote-dir", default="/opt/course-generator")
+    p.add_argument("--keep-env", action="store_true",
+                   help="deploy: reuse the .env already on the server; do not read or upload a local env file")
     p.add_argument("--with-caddy", action="store_true",
                    help="also start the bundled Caddy on ports 80/443 (only if the server has no proxy)")
     p.add_argument("--dry-run", action="store_true", help="check the env file and file list; connect to nothing")

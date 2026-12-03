@@ -57,7 +57,7 @@ Repo > Settings > Secrets and variables > Actions > New repository secret:
 | `DEPLOY_USER` | `deploy` |
 | `DEPLOY_SSH_KEY` | the full contents of `deploy_key` (the private key) |
 | `DEPLOY_KNOWN_HOSTS` | the `ssh-keyscan` output from step 2 |
-| `PROD_ENV` | your filled-in copy of `.env.production.example` (all lines) |
+| `PROD_ENV` | **optional.** Leave it out to reuse the `.env` already on the server, so GitHub never holds your API keys |
 
 Generate the secrets in `PROD_ENV` with `openssl rand -hex 24` (database) and `openssl rand -hex 48`
 (each JWT value). Copy the AI provider lines from your local `.env`. Do not paste any of these into chat.
@@ -89,7 +89,7 @@ prints variable names, never values. It refuses `APP_DOMAIN` / `API_DOMAIN` chan
 rebuilt: use `deploy`) and `POSTGRES_*` changes (the database keeps its original password). Changing the
 JWT secrets signs everyone out.
 
-Or push to `Feedback-work` (or run the workflow by hand from the Actions tab) once the five GitHub secrets
+Or push to `Feedback-work` (or run the workflow by hand from the Actions tab) once the GitHub secrets (four, plus the optional `PROD_ENV`)
 exist. The first build takes several minutes (Chromium and the Next.js build).
 
 **Putting it behind the host's Caddy (needs root, once).** On this server the existing Caddy
@@ -128,7 +128,10 @@ if issuance fails, wait or try again later. Use your own domain for real users.)
   of a running database may not be consistent.
 - **Disk:** the deploy prunes dangling images; also watch overall disk usage.
 - **Single backend worker:** do not raise `--workers` or add replicas. Job progress is held in memory.
-- **A secret in `PROD_ENV` changes only on the next deploy.** Rotate by editing the secret and rerunning.
+- **Settings:** the server's `.env` is the source of truth when `PROD_ENV` is not set. Change it from your PC with
+  `python deploy/deploy.py env`. From the workflow, `deploy --keep-env` reuses it unchanged.
+- **Auto-deploy goes live on every push to `Feedback-work`.** To stop that, change `on.push.branches` in the workflow to a
+  branch you merge into only when ready, or remove the `push` trigger and keep the manual button.
 - **Releases:** each deploy goes to `/opt/course-generator/releases/<timestamp>/` (the newest 3 are kept);
   the env file lives in `/opt/course-generator/shared/.env` (mode 600). Docker volumes are never touched.
 
