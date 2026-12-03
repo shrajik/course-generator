@@ -49,6 +49,98 @@ def _strip_fake_citation_tags(value: Any) -> Any:
     return value
 
 
+# Heading-case enforcement (real, confirmed production inconsistency): a DB
+# scan of real generated headings found a genuine mix of Title Case and
+# sentence case, including directly-contradictory sibling headings ("Quiz:
+# Quick Polarity Checks" vs "Quiz: Scope, use and verification") - the writer
+# model has no single, reliably-followed convention. A prompt instruction
+# alone is not a guarantee (see `_strip_fake_citation_tags` above for the
+# same principle applied to a different defect) - this is the enforcement
+# backstop, applied at the same single chokepoint every heading's text
+# passes through before becoming persisted content.
+#
+# The approach: lowercase every word except the first word of the heading
+# (and the first word after a ": " clause label, e.g. "Quiz: Quick polarity
+# checks") - UNLESS the model's own original text already signals the word
+# is a proper noun/acronym/technical term: ALL-CAPS ("SQL", "DNA"), internal
+# mixed case ("NoSQL", "iPhone"), a small curated list of demonyms/months/
+# days ("French", "January") that English grammar always capitalizes, the
+# single-letter pronoun "I", or a capitalized word immediately following a
+# preserved demonym/month/day (so "French Revolution" stays "French
+# Revolution", not "French revolution").
+#
+# Known, accepted limitation (same one Word's and Google Docs' own built-in
+# "Sentence case" tools have): a standalone proper name with none of those
+# signals (e.g. a person's or place's name used on its own, "Newton") will
+# still be lowercased - there is no proper-noun dictionary or NLP model
+# here, and guessing which bare capitalized word is a real name vs. just
+# Title-Case heading styling is not reliably decidable from the text alone.
+_HEADING_WORD_RE = re.compile(r"[A-Za-z]+")
+
+_HEADING_CASE_ALLOWLIST = frozenset(
+    {
+        # Demonyms / nationalities / languages / major religions - always
+        # capitalized in English regardless of sentence position.
+        "french", "german", "english", "american", "chinese", "japanese",
+        "russian", "indian", "british", "european", "african", "asian",
+        "australian", "spanish", "italian", "dutch", "greek", "roman",
+        "arab", "arabic", "hebrew", "jewish", "christian", "islamic",
+        "muslim", "buddhist", "hindu", "catholic", "protestant", "latin",
+        "mexican", "canadian", "korean", "vietnamese", "thai", "persian",
+        "egyptian", "brazilian", "portuguese", "swedish", "norwegian",
+        "polish", "turkish", "israeli", "irish", "scottish", "welsh",
+        # Months and days - always capitalized.
+        "january", "february", "march", "april", "may", "june", "july",
+        "august", "september", "october", "november", "december",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+        "sunday",
+    }
+)
+
+
+def _heading_word_preserve_reason(word: str) -> str | None:
+    if len(word) >= 2 and word.isupper():
+        return "acronym"
+    if any(ch.isupper() for ch in word[1:]):
+        return "mixed_case"
+    lower = word.lower()
+    if lower == "i":
+        return "pronoun"
+    if lower in _HEADING_CASE_ALLOWLIST:
+        return "allowlist"
+    return None
+
+
+def to_sentence_case_heading(text: str) -> str:
+    """Rewrite a heading's text to Sentence case - see the module comment
+    above `_HEADING_WORD_RE` for the full rule and its accepted limitation."""
+    if not text:
+        return text
+    out: list[str] = []
+    pos = 0
+    first_word = True
+    prev_reason: str | None = None
+    for match in _HEADING_WORD_RE.finditer(text):
+        out.append(text[pos : match.start()])
+        word = match.group()
+        clause_start = first_word or bool(re.search(r":\s*$", text[pos : match.start()]))
+        reason = _heading_word_preserve_reason(word)
+        if reason is None and prev_reason == "allowlist" and word[:1].isupper():
+            reason = "chained"
+        if reason is not None:
+            piece = word[0].upper() + word[1:] if clause_start and word[0].islower() else word
+        elif clause_start:
+            piece = word[0].upper() + word[1:].lower()
+        else:
+            piece = word.lower()
+        out.append(piece)
+        prev_reason = reason
+        first_word = False
+        pos = match.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _first(*values: str) -> str:
     for value in values:
         if value:
@@ -68,7 +160,10 @@ def _draft_to_content(draft: DraftBlock) -> dict[str, Any]:
     t = draft.type
 
     if t is BlockType.HEADING:
-        return {"text": _first(draft.text, draft.title), "level": draft.level or 2}
+        return {
+            "text": to_sentence_case_heading(_first(draft.text, draft.title)),
+            "level": draft.level or 2,
+        }
 
     if t is BlockType.PARAGRAPH:
         return {"text": _first(draft.text, draft.intro)}
@@ -367,6 +462,207 @@ def apply_young_audience_apparatus_override(blocks: list[Block], *audience_texts
             block.content = {**content, "illustration_style": "playful_infographic"}
 
 
+# --- learning-approach structural placement (MOM Phase 5 follow-up) -------
+#
+# `_LEARNING_APPROACH_GUIDANCE` in app.agents.prompts asks the writer to
+# place a scenario/worked-example/exercise at a specific point in the
+# chapter (e.g. "right after the Introduction, before Concept") via a
+# prompt instruction alone - real before/after testing (this session) showed
+# that works MOST of the time but not reliably (a `hands_on` + `scenario_
+# based` combo only partially applied in one real comparison run). A prompt
+# instruction is never a guarantee - exactly the same reasoning
+# `place_template_visuals` (app.course.templates.blueprint.checks) already
+# acts on for blueprint-placed images ("Deterministic, so placement never
+# depends on a revision pass the AI may or may not get right").
+#
+# This mirrors that function's own approach instead of inventing a new one:
+# every block already carries `meta.section_key` (set by the writer per
+# WRITER_SYSTEM's "Set `section_key` on every block to the template section
+# it belongs to" instruction, and already relied on elsewhere in this
+# codebase - ReviewerAgent._apply_structural_checks, place_template_visuals,
+# app.render.section_icons), so a contiguous same-`section_key` span can be
+# found and relocated by plain index arithmetic, with no LLM call and no
+# reliance on the writer having followed the placement instruction.
+#
+# What this CAN guarantee deterministically: POSITION - moving an
+# already-written block of the right TYPE to the right place, every time,
+# with zero added cost or latency. What it CANNOT guarantee: that the block
+# exists at all (a chapter missing the needed `case_study`/`exercise`
+# content outright has nothing here to move - that gap is, and remains,
+# ReviewerAgent._hands_on_issues / _scenario_approach_issues' job, a real
+# retry-forcing hard gate already wired into the review loop long before
+# this function existed), and never the WORDING/phrasing a `conversational`
+# approach asks for (a Q&A format is a prose rewrite, not a block to
+# reposition - deliberately NOT given a function here; forcing a shape onto
+# something that has none would be worse than leaving it prompt-only, see
+# this module's own established "never force a shape the data doesn't have"
+# standard).
+_INTRO_SECTION_KEYS = frozenset({"introduction", "intro"})
+_CONCEPT_SECTION_KEYS = frozenset({"concept", "core_concept"})
+_HOW_IT_WORKS_SECTION_KEYS = frozenset(
+    {"how_it_works", "technical_example", "code_example", "implementation", "visual_explanation", "framework"}
+)
+_LATE_EXERCISE_SECTION_KEYS = frozenset({"exercise", "quiz", "summary", "challenge"})
+_SCENARIO_BLOCK_TYPES = (BlockType.CASE_STUDY, BlockType.STORY)
+_WORKED_EXAMPLE_BLOCK_TYPES = (BlockType.CODE, BlockType.CODE_CELL)
+
+
+def _section_key_of(block: Block) -> str:
+    return (block.meta.section_key or "").strip().lower()
+
+
+def _first_index_with_section(blocks: list[Block], keys: frozenset[str]) -> int | None:
+    for index, block in enumerate(blocks):
+        if _section_key_of(block) in keys:
+            return index
+    return None
+
+
+def _section_run(blocks: list[Block], index: int) -> tuple[int, int]:
+    """[start, end) - the contiguous span of blocks sharing blocks[index]'s
+    own `section_key`, so a block never moves alone and leaves behind a
+    heading or companion field the writer grouped with it under the same
+    key."""
+    key = _section_key_of(blocks[index])
+    start = index
+    while start > 0 and _section_key_of(blocks[start - 1]) == key:
+        start -= 1
+    end = index + 1
+    while end < len(blocks) and _section_key_of(blocks[end]) == key:
+        end += 1
+    return start, end
+
+
+def _move_run(blocks: list[Block], start: int, end: int, target: int) -> None:
+    run = blocks[start:end]
+    del blocks[start:end]
+    if target > start:
+        target -= end - start
+    blocks[target:target] = run
+
+
+def _is_worked_hands_on_block(block: Block) -> bool:
+    if block.type not in (BlockType.EXERCISE, BlockType.CHALLENGE):
+        return False
+    content = block.content
+    return bool(str(content.get("expected_outcome", "")).strip()) and bool(
+        content.get("steps") or content.get("hints")
+    )
+
+
+def _move_scenario_before_concept(blocks: list[Block]) -> bool:
+    """`scenario_based`: open the chapter's substantive content with the
+    scenario - right after the Introduction, before Concept. Moves the
+    single matched block only, never a whole same-`section_key` run - two
+    separately-authored blocks that happen to share a key (e.g. a mid-
+    chapter exercise and a closing `challenge` both tagged "exercise") must
+    never get dragged along together just because one of them moved."""
+    concept_idx = _first_index_with_section(blocks, _CONCEPT_SECTION_KEYS)
+    if concept_idx is None:
+        return False
+    for index, block in enumerate(blocks):
+        if block.type not in _SCENARIO_BLOCK_TYPES:
+            continue
+        if index < concept_idx:
+            return False  # already before Concept - correctly placed
+        _move_run(blocks, index, index + 1, concept_idx)
+        return True
+    return False  # no scenario/case_study block exists yet - nothing to move
+
+
+def _move_situation_after_concept(blocks: list[Block]) -> bool:
+    """`situation_based`: introduce the situation right after Concept, well
+    before the chapter's own later Exercise section."""
+    concept_idx = _first_index_with_section(blocks, _CONCEPT_SECTION_KEYS)
+    if concept_idx is None:
+        return False
+    concept_end = _section_run(blocks, concept_idx)[1]
+    for index, block in enumerate(blocks):
+        if block.type not in _SCENARIO_BLOCK_TYPES:
+            continue
+        if index < concept_end:
+            continue  # part of Concept itself, not a separate situation
+        if index == concept_end:
+            return False  # already directly after Concept - correctly placed
+        _move_run(blocks, index, index + 1, concept_end)
+        return True
+    return False
+
+
+def _move_hands_on_mid_chapter(blocks: list[Block]) -> bool:
+    """`hands_on`: place at least one real exercise roughly in the middle of
+    the chapter - right after How it works/the technical example - rather
+    than only in the template's own late Exercise section next to the quiz.
+    A second exercise may still close the chapter as usual: only the single
+    first qualifying block is ever moved, never the whole same-`section_key`
+    run it might share with a later, separate exercise."""
+    how_idx = _first_index_with_section(blocks, _HOW_IT_WORKS_SECTION_KEYS)
+    if how_idx is None:
+        return False
+    how_end = _section_run(blocks, how_idx)[1]
+    candidates = [index for index, block in enumerate(blocks) if _is_worked_hands_on_block(block)]
+    if not candidates:
+        return False
+    if any(
+        index >= how_end and _section_key_of(blocks[index]) not in _LATE_EXERCISE_SECTION_KEYS
+        for index in candidates
+    ):
+        return False  # a qualifying exercise already sits mid-chapter
+    first = candidates[0]
+    if first == how_end:
+        return False
+    _move_run(blocks, first, first + 1, how_end)
+    return True
+
+
+def _move_example_driven_near_concept(blocks: list[Block]) -> bool:
+    """`example_driven`: pull the first worked example forward into/right
+    after Concept, instead of leaving it only in the later Technical Example
+    section. Only acts when a `code`/`code_cell` block genuinely exists -
+    never invents or forces one onto a chapter that has none (a prose
+    walkthrough has no comparably reliable block-type signal to key off,
+    so those stay prompt-only, same as `conversational`)."""
+    concept_idx = _first_index_with_section(blocks, _CONCEPT_SECTION_KEYS)
+    if concept_idx is None:
+        return False
+    concept_end = _section_run(blocks, concept_idx)[1]
+    for index, block in enumerate(blocks):
+        if block.type not in _WORKED_EXAMPLE_BLOCK_TYPES:
+            continue
+        if index < concept_end:
+            return False  # already inside/immediately after Concept
+        _move_run(blocks, index, index + 1, concept_end)
+        return True
+    return False  # no code/code_cell block in this chapter - nothing to move
+
+
+def apply_learning_approach_placement(blocks: list[Block], learning_approaches: tuple[str, ...] | list[str] = ()) -> int:
+    """Deterministically repositions blocks that already match a selected
+    learning approach's STRUCTURAL PLACEMENT instruction, independent of
+    whether the writer actually followed it (see this section's own
+    docstring above). Mutates `blocks` in place; returns how many runs
+    moved.
+
+    `scenario_based` and `situation_based` ask for opposite sides of
+    Concept (before vs. after) - selecting both at once is a genuine,
+    undecidable conflict over a single piece of content, not something this
+    function guesses at; it only acts when exactly one of the two is
+    selected, leaving the combination exactly as prompt-reliant as before
+    this function existed (a real, stated limitation, not silently
+    resolved)."""
+    moved = 0
+    approaches = set(learning_approaches)
+    if "scenario_based" in approaches and "situation_based" not in approaches:
+        moved += int(_move_scenario_before_concept(blocks))
+    if "situation_based" in approaches and "scenario_based" not in approaches:
+        moved += int(_move_situation_after_concept(blocks))
+    if "hands_on" in approaches:
+        moved += int(_move_hands_on_mid_chapter(blocks))
+    if "example_driven" in approaches:
+        moved += int(_move_example_driven_near_concept(blocks))
+    return moved
+
+
 def normalize_draft_blocks(
     drafts: list[DraftBlock],
     *,
@@ -374,6 +670,7 @@ def normalize_draft_blocks(
     chapter_id: str,
     chapter_number: int,
     course_audience: str = "",
+    learning_approaches: tuple[str, ...] | list[str] = (),
 ) -> list[Block]:
     blocks: list[Block] = []
     for draft in drafts:
@@ -393,10 +690,14 @@ def normalize_draft_blocks(
         if block is not None:
             blocks.append(block)
     apply_young_audience_apparatus_override(blocks, course_audience, getattr(template, "audience", "") or "")
-    return finish_chapter_blocks(blocks, template)
+    return finish_chapter_blocks(blocks, template, learning_approaches)
 
 
-def finish_chapter_blocks(blocks: list[Block], template: CourseTemplate) -> list[Block]:
+def finish_chapter_blocks(
+    blocks: list[Block],
+    template: CourseTemplate,
+    learning_approaches: tuple[str, ...] | list[str] = (),
+) -> list[Block]:
     """Last structural pass over a chapter's blocks, after writing or revising.
 
     Without a template blueprint this is exactly the section_intro tagging it
@@ -406,6 +707,7 @@ def finish_chapter_blocks(blocks: list[Block], template: CourseTemplate) -> list
     """
     if template.blueprint is None:
         tag_section_intro_illustrations(blocks)
+        apply_learning_approach_placement(blocks, learning_approaches)
         return blocks
     from app.course.templates.blueprint.checks import place_template_visuals
 
@@ -421,4 +723,5 @@ def finish_chapter_blocks(blocks: list[Block], template: CourseTemplate) -> list
     else:
         tag_section_intro_illustrations(blocks)
     place_template_visuals(blocks, template)
+    apply_learning_approach_placement(blocks, learning_approaches)
     return blocks

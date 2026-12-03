@@ -111,6 +111,38 @@ _MIN_CONTENT_BEFORE_EARLY_BREAK = 150.0
 # same constant is what keeps them from drifting apart like this again.
 NEAR_FIT_TOLERANCE = 20.0
 
+# `_is_visual_pair` (flow_blocks, below) abandons the CURRENT page's
+# remaining space the instant a back-to-back visual pair doesn't fit it -
+# correct when what's abandoned is small (the tiny-icon case it exists
+# for), but a real, confirmed regression when it isn't: a real course had a
+# `table` block miss fitting alongside the `code` block right after it by
+# just 3.3px out of ~400px available, and the existing all-or-nothing check
+# threw the WHOLE ~400px away rather than place the table (which fits
+# easily alone) and let only the trailing block move on. Re-running every
+# real course in backend/data/courses/ through this module confirmed the
+# fix below (gating the break on this budget) closes cases like that one
+# with zero regressions - 282 -> 232 pdf_spacing_qa findings, 0 courses
+# newly over the gate's own 15%-blank threshold that weren't already over
+# it. Matches that threshold's own number (not imported - this module is
+# beneath the services layer; see NEAR_FIT_TOLERANCE's own precedent just
+# above for the same kind of deliberate, documented duplication) so both
+# modules agree on what "too much to throw away" means.
+#
+# Deliberately NOT applied to `_pending_visual_run`'s own, separate
+# early-break decision just below (text bridging to its explanatory
+# visual) even though that one SHOWS the identical shape of waste on some
+# real courses - confirmed via backend/tests/test_layout.py, that
+# function's bridging guarantee is a deliberate, already-tested trade-off
+# in the other direction (stranding a visual without its lead-in text is
+# treated as WORSE than the blank space spent to avoid it, by design - see
+# e.g. test_a_visual_is_never_stranded_alone_on_a_page_with_no_lead_in_text,
+# which accepts a page left ~58% blank specifically to keep that pairing).
+# Applying this same budget there breaks that deliberate guarantee instead
+# of the unintentional one; _is_visual_pair's two-visuals-with-no-text-
+# relationship case has no such designed trade-off backing it, so it's the
+# only one of the two this budget is safe to touch.
+_MAX_EARLY_BREAK_WASTE = 0.15 * CONTENT_HEIGHT
+
 # How many upcoming non-visual blocks this module will bridge over to find a
 # pending visual worth protecting. The writer rarely stacks more than one or
 # two paragraphs before a diagram/image; bounding the scan keeps the check
@@ -1214,9 +1246,16 @@ def flow_blocks(
                 space_here = bottom - (y + gap)
                 would_strand_pair = pair_height > space_here + NEAR_FIT_TOLERANCE
                 pair_fits_a_fresh_page = pair_height <= box.content_height
-                if would_strand_pair and not try_shrink_trailing_visual(visual_pair, pair_height, space_here) and pair_fits_a_fresh_page:
-                    start_new_page()
-                    gap = 0.0
+                if would_strand_pair:
+                    # Always attempted (has a real side effect - narrows
+                    # block.layout.width in place on success - so it must
+                    # run here regardless of the waste budget below, not
+                    # get short-circuited out of running by `and`).
+                    shrunk = try_shrink_trailing_visual(visual_pair, pair_height, space_here)
+                    worth_abandoning = space_here <= _MAX_EARLY_BREAK_WASTE
+                    if not shrunk and pair_fits_a_fresh_page and worth_abandoning:
+                        start_new_page()
+                        gap = 0.0
 
         # Never let a visual (image/table/code) get separated from the text
         # immediately before it - the writer places that text right next to

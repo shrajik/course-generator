@@ -294,20 +294,34 @@ _LEARNING_APPROACH_GUIDANCE: dict[str, str] = {
         "resulting output (a `code`/`code_cell` block for a technical worked "
         "example, a `callout` or `paragraph` walkthrough otherwise). Include at "
         "least one common mistake and its correction where that is realistic "
-        "for the topic."
+        "for the topic. STRUCTURAL PLACEMENT: pull the first worked example "
+        "forward into (or immediately after) the Concept section itself, "
+        "before the chapter moves on - a reader should see a concrete worked "
+        "case while the definition is still fresh, not only several sections "
+        "later in a separate Technical Example section."
     ),
     "scenario_based": (
         "Scenario-based: use `story`/`case_study` blocks to set up a realistic, "
         "specific context with an explicit objective, real constraints, a "
         "decision actually made, and the plausible consequences of that "
         "decision - not a generic, interchangeable anecdote. State what was "
-        "decided and why, not just what happened."
+        "decided and why, not just what happened. STRUCTURAL PLACEMENT: open "
+        "the chapter's substantive content with this scenario - the `story`/"
+        "`case_study` block comes right after the Introduction, BEFORE the "
+        "Concept section explains the underlying ideas - and frame the "
+        "chapter as returning to and resolving that same scenario, not as a "
+        "single scenario block dropped in later alongside the normal flow."
     ),
     "situation_based": (
         "Situation-based: use a `case_study` or `exercise` block to present ONE "
         "specific situation that requires judgment, then evaluate at least two "
         "plausible responses to it - explain concretely why each response is "
-        "suitable or unsuitable in this situation, not in the abstract."
+        "suitable or unsuitable in this situation, not in the abstract. "
+        "STRUCTURAL PLACEMENT: introduce this situation EARLY - right after "
+        "the key terms are defined in the Concept section, well before the "
+        "chapter's own later Exercise section - so the judgment call is the "
+        "spine the rest of the chapter hangs off, not a bolted-on activity "
+        "at the end."
     ),
     "hands_on": (
         "Hands-on: use `exercise`/`challenge` blocks with everything the "
@@ -315,7 +329,14 @@ _LEARNING_APPROACH_GUIDANCE: dict[str, str] = {
         "instructions, any required inputs/prerequisites, exactly what "
         "deliverable is expected, and explicit criteria for judging whether "
         "it was done correctly. For a technical topic, prefer a `code_cell` "
-        "the learner can actually run over a purely descriptive exercise."
+        "the learner can actually run over a purely descriptive exercise. "
+        "STRUCTURAL PLACEMENT: place at least one real hands-on `exercise`/"
+        "`code_cell` activity roughly in the MIDDLE of the chapter - right "
+        "after How it works/the technical example, not only in the "
+        "template's own late Exercise section next to the quiz - so "
+        "practice is woven through the chapter rather than bolted on at "
+        "the very end. A second, harder exercise or `challenge` may still "
+        "close the chapter as usual."
     ),
     "conversational": (
         "Conversational: present the explanation as a realistic dialogue or a "
@@ -324,7 +345,13 @@ _LEARNING_APPROACH_GUIDANCE: dict[str, str] = {
         "lecture-style block of prose. This is a STATIC, written dialogue "
         "format (this application does not provide live interactive tutoring) "
         "- never claim or imply the reader can actually ask a follow-up "
-        "question."
+        "question. STRUCTURAL PLACEMENT: this is a FORMAT change to the "
+        "Introduction and Concept sections themselves, not a tone change "
+        "layered onto the usual descriptive paragraphs - write them as a "
+        "visible back-and-forth (a short paragraph posing the learner's "
+        "question, immediately followed by a short paragraph answering it, "
+        "repeated progressively), so the Q&A shape is obvious to a reader "
+        "skimming the page, not just present in the wording."
     ),
 }
 
@@ -347,7 +374,12 @@ def learning_approaches_brief(approaches: list[str]) -> str:
             "- When combining the approaches above, weave them into the SAME "
             "content coherently (e.g. a scenario that then poses a hands-on "
             "exercise) rather than generating one repetitive, separate section "
-            "per approach."
+            "per approach. Their STRUCTURAL PLACEMENT instructions are "
+            "cumulative, not competing: apply every one of them (e.g. a "
+            "scenario-based opening right after the Introduction AND a "
+            "hands-on exercise mid-chapter can both hold in the same "
+            "chapter) rather than picking only one approach's placement and "
+            "dropping the rest."
         )
     return "\n".join(lines)
 
@@ -396,9 +428,16 @@ def approach_review_brief(course_input: CourseInput) -> str:
         lines.append(approaches)
     lines.append(
         "- If a requested content level or learning approach above is not genuinely "
-        "reflected in this chapter's actual content, report it as an issue with "
-        "category 'approach_adherence' - severity 'major' if it is essentially "
-        "absent, 'minor' if it is present but weak. Never report this as 'blocker'."
+        "reflected in this chapter's actual content AND STRUCTURE, report it as an "
+        "issue with category 'approach_adherence' - severity 'major' if it is "
+        "essentially absent, 'minor' if it is present but weak. A learning approach "
+        "above with its own STRUCTURAL PLACEMENT instruction (e.g. scenario-based "
+        "opening right after the Introduction, a hands-on exercise placed "
+        "mid-chapter) is not satisfied merely because a matching block type exists "
+        "somewhere in the chapter - check that it actually sits where that "
+        "instruction asked for it; flag it as 'minor' if the right content exists "
+        "but only in the template's own default late position. Never report this "
+        "as 'blocker'."
     )
     return "\n".join(lines)
 
@@ -605,11 +644,25 @@ You are an expert course author writing ONE chapter of a course.
 How to produce blocks:
 - Return an ordered list of blocks. The first block must be a `heading` (level 1)
   containing the chapter title.
+- Every heading (the chapter title and every in-chapter section heading) uses
+  Sentence case, not Title Case: capitalize only the first word (and the first
+  word after a ": " label, e.g. "Quiz: Quick polarity checks") - leave every
+  other word lowercase unless it is a real proper noun, acronym, or technical
+  term that is always capitalized on its own merits (e.g. "DNA replication",
+  "SQL and NoSQL", "French Revolution" - not "Fundamental Concepts And Scale").
 - Use only the allowed block types. Set `section_key` on every block to the
   template section it belongs to.
 - Include every REQUIRED template section. Include optional sections only when
   they genuinely help this specific chapter - do not force every block type into
   every chapter.
+- The order sections are listed in under TEMPLATE SECTIONS TO FOLLOW below is a
+  DEFAULT shape, not a sequence to follow mechanically: when a learning approach
+  stated later in this prompt gives a STRUCTURAL PLACEMENT instruction (e.g. a
+  scenario before the Concept section, a hands-on exercise mid-chapter, a worked
+  example inside the Concept section), follow that placement instead of the
+  default order. This changes WHERE a required section's content appears, never
+  WHETHER it appears - every REQUIRED section must still be present somewhere in
+  the chapter.
 - Fill only the fields that a block type needs; leave the rest empty.
 - Paragraphs: 60-140 words each. Several short paragraphs beat one long one.
 - Mathematical and scientific notation in body text (paragraphs, lists,
@@ -1835,6 +1888,32 @@ Rules:
 - `update_block.content` is merged into the existing content, so send only the
   keys that change. Keep the block's type unless the instruction requires a
   different one (then use replace_block).
+  A content type with MORE THAN ONE text-bearing field is a trap: an
+  instruction about the block's wording/tone/style as a whole (not one
+  named field) must be checked against EVERY text field that fits it, not
+  just whichever field most obviously holds the content - a real, confirmed
+  bug this closes: "update the objectives to use SMART verbs" rewrote
+  `items` only and silently left `intro` (the lead sentence rendered above
+  the bullets) exactly as it was, because the field only the bullets
+  obviously live in got all the attention. Check every one of these shapes'
+  fields before patching, every time the instruction is block-wide rather
+  than aimed at one named part:
+  `learning_objectives`/`reflection` (ListContent): `intro` (the lead
+  sentence above the list) and every string in `items`;
+  `summary` (SummaryContent): every string in `key_takeaways` AND in
+  `next_steps` - these are two separate lists, not one;
+  `case_study` (CaseStudyContent): `context`, `challenge`, every string in
+  `actions`, `outcome`, every string in `lessons`;
+  `exercise`/`challenge` (ExerciseContent): `instructions`, every string in
+  `steps`, every string in `hints`, `expected_outcome`;
+  `story` (StoryContent): `text` and `takeaway`;
+  `callout` (CalloutContent): `title` (when non-empty) and `text`;
+  `quiz` (QuizContent): every question's `question`/`options`/`explanation`.
+  Only include a field in the patch if the instruction's intent genuinely
+  reaches it - e.g. an instruction scoped explicitly to "the bullet points"
+  or "the steps" stays scoped to `items`/`steps` alone - but never let a
+  block-wide instruction default to just the one field that happened to be
+  easiest to spot.
 - For a new image use replace_image (existing image block) or insert_block with an
   `image` block carrying `purpose`, `prompt` and `caption`. Never output image data.
   FIRST check: is this a programming/DSA/databases/networks/OS/system-design/

@@ -202,6 +202,10 @@ export interface AiEditResponse {
   applied_operations: string[];
   rejected_operations: Array<{ type: string; block_id: string | null; reason: string }>;
   images_failed: string[];
+  // Per-block_id list of content keys that actually changed value for an
+  // `update_block` operation - a block absent here had no content-key
+  // change. See backend AiEditResponse.changed_fields's own docstring.
+  changed_fields: Record<string, string[]>;
   pages: number;
 }
 

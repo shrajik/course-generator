@@ -297,6 +297,11 @@ class ReviewerAgent:
             deterministic.append(
                 StructuralFinding(check="learning_approach_scenario", description=text, dimension="pedagogy")
             )
+        for text in _example_driven_issues(blocks, learning_approaches, template.kind):
+            missing.append(text)
+            deterministic.append(
+                StructuralFinding(check="learning_approach_example_driven", description=text, dimension="pedagogy")
+            )
         for text in _section_completeness_issues(blocks):
             missing.append(text)
             deterministic.append(
@@ -1126,6 +1131,41 @@ def _scenario_approach_issues(blocks: list[Block], learning_approaches: list[str
             "of this finding.)"
         )
     return [text]
+
+
+# `example_driven` parity fix (follow-up to this phase): `hands_on` and
+# `scenario_based`/`situation_based` above already get a real presence-
+# forcing retry gate; `example_driven` had none at all - a real, confirmed
+# asymmetry, not a deliberate design choice. Scoped to `template.kind ==
+# "technical"` ONLY: WRITER_SYSTEM's own guidance for this approach allows a
+# `callout`/`paragraph` walkthrough instead of a `code`/`code_cell` block
+# "otherwise" (i.e. for a non-technical topic) - there is no schema field
+# that reliably distinguishes "this paragraph is a genuine worked-example
+# walkthrough" from "this paragraph is ordinary prose", so checking for one
+# on a non-technical chapter would be guessing, not verifying (the exact
+# same caution `_scenario_approach_issues` already applies to
+# `situation_based`'s unverifiable two-response requirement, one function
+# up). A technical chapter's worked example, by contrast, has one real,
+# writer-controlled, schema-enforced signal: a `code`/`code_cell` block
+# with actual code text - that minimum bar is what this checks, nothing
+# more (never a judgement on whether the example is good, only whether one
+# exists at all, exactly like `_hands_on_issues`/`_scenario_approach_issues`
+# above).
+def _example_driven_issues(blocks: list[Block], learning_approaches: list[str], template_kind: str) -> list[str]:
+    if "example_driven" not in learning_approaches:
+        return []
+    if template_kind != "technical":
+        return []
+
+    for block in blocks:
+        if block.type in (BlockType.CODE, BlockType.CODE_CELL) and str(block.content.get("code", "")).strip():
+            return []
+
+    return [
+        "learning approach 'example_driven': this technical chapter needs at least one "
+        "`code`/`code_cell` block with real code - a genuinely worked example, not just a "
+        "labelled heading."
+    ]
 
 
 # MOM Phase 7 - section completeness: the OBJECTIVE half of completeness

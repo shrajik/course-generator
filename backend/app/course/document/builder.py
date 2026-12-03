@@ -354,7 +354,7 @@ def _source_blocks(sources: list[SourceRecord]) -> list[Block]:
     blocks: list[Block] = [
         Block(
             type=BlockType.HEADING,
-            content={"text": "Sources & Further Reading", "level": 1},
+            content={"text": "Sources & further reading", "level": 1},
             meta=meta.model_copy(),
         )
     ]

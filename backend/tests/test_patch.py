@@ -124,6 +124,70 @@ def test_update_block_merges_content_and_bumps_version(document, template):
     assert document.version == version + 1
 
 
+def test_update_block_records_which_content_keys_actually_changed(document, template):
+    target = document.pages[0].blocks[1]
+    patch = DocumentPatch.model_validate(
+        {
+            "operations": [
+                {"type": "update_block", "block_id": target.id, "content": {"text": "Simpler."}}
+            ]
+        }
+    )
+    result = apply_patch(document, patch, template)
+    assert result.changed_fields == {target.id: ["text"]}
+
+
+def test_update_block_omits_a_block_whose_patch_changed_nothing(document, template):
+    target = document.pages[0].blocks[1]
+    patch = DocumentPatch.model_validate(
+        {
+            "operations": [
+                {"type": "update_block", "block_id": target.id, "content": {"text": target.content["text"]}}
+            ]
+        }
+    )
+    result = apply_patch(document, patch, template)
+    assert result.changed_fields == {}
+
+
+def test_update_block_on_objectives_only_reports_items_when_intro_is_untouched(template):
+    """Real, confirmed bug: `update_block.content` only carrying `items` left
+    `intro` (the lead line above the bullets) silently unchanged while the
+    chat reply still said "updated" - `changed_fields` now makes that gap
+    visible instead of hiding it behind a blanket success signal."""
+    objectives = Block(
+        type=BlockType.LEARNING_OBJECTIVES,
+        content={
+            "title": "Objectives",
+            "intro": "By the end of this chapter you will be able to:",
+            "items": ["Understand caching.", "Describe eviction."],
+        },
+    )
+    doc = CourseDocument(
+        document_id="doc_test_2",
+        course_id="crs_test_2",
+        course_title="Test Course",
+        template_id="technical_v1",
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=[objectives])],
+    )
+    patch = DocumentPatch.model_validate(
+        {
+            "operations": [
+                {
+                    "type": "update_block",
+                    "block_id": objectives.id,
+                    "content": {"items": ["Explain caching.", "Compare eviction policies."]},
+                }
+            ]
+        }
+    )
+    result = apply_patch(doc, patch, template)
+    assert result.changed_fields == {objectives.id: ["items"]}
+    assert doc.find_block(objectives.id)[1].content["intro"] == (
+        "By the end of this chapter you will be able to:"
+    )
+
+
 def test_insert_block_after_anchor(document, template):
     anchor = document.pages[0].blocks[1]
     patch = DocumentPatch.model_validate(

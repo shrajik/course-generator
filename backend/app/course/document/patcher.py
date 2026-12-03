@@ -22,6 +22,18 @@ class PatchResult:
     applied: list[str] = field(default_factory=list)
     rejected: list[dict[str, Any]] = field(default_factory=list)
     images_to_generate: list[str] = field(default_factory=list)
+    # Per-block_id list of content keys whose VALUE actually changed for an
+    # `update_block` operation - distinct from `applied`, which only records
+    # that the operation ran. A real, confirmed bug this closes: a block
+    # with more than one text-bearing field (e.g. ListContent's `items` and
+    # `intro`) can have its patch touch only one of them while the model's
+    # `reasoning`/the chat reply still says the whole block was "updated" -
+    # this gives the caller the real, specific diff instead of a blanket
+    # success signal. Only populated for blocks whose content actually
+    # changed; a block absent from this dict had no content-key change
+    # (e.g. the operation only touched style/layout, or the patched value
+    # equalled the existing one).
+    changed_fields: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def changed(self) -> bool:
@@ -88,7 +100,14 @@ def apply_patch(
                 page, index = located
                 block = document.pages[page].blocks[index]
                 if operation.content is not None:
-                    block.content = merge_content(block.type, block.content, operation.content)
+                    old_content = block.content
+                    new_content = merge_content(block.type, block.content, operation.content)
+                    changed_keys = sorted(
+                        key for key, value in new_content.items() if old_content.get(key) != value
+                    )
+                    if changed_keys:
+                        result.changed_fields[block.id] = changed_keys
+                    block.content = new_content
                 if operation.style is not None:
                     block.style = BlockStyle.model_validate(
                         {**block.style.model_dump(exclude_none=True), **operation.style}

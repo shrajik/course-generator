@@ -7,12 +7,14 @@ from __future__ import annotations
 
 from app.course.blocks.normalizer import (
     _reads_as_young_learner_audience,
+    apply_learning_approach_placement,
     apply_young_audience_apparatus_override,
     draft_to_content,
     tag_section_intro_illustrations,
+    to_sentence_case_heading,
 )
 from app.schemas.blocks import BlockType
-from app.schemas.document import Block
+from app.schemas.document import Block, BlockMeta
 from app.schemas.draft import DraftBlock
 
 
@@ -251,3 +253,265 @@ def test_a_real_source_citation_tag_survives_the_same_filter():
     )
     content = draft_to_content(draft)
     assert "[S1.3]" in content["text"]
+
+
+# Real, confirmed production inconsistency: a DB scan of generated courses
+# found a genuine mix of Title Case and sentence case across headings,
+# including directly-contradictory siblings ("Quiz: Quick Polarity Checks"
+# vs "Quiz: Scope, use and verification"). `to_sentence_case_heading` is the
+# deterministic enforcement backstop; the three mangling-risk examples below
+# (DNA/SQL+NoSQL/French Revolution) are the ones a correct implementation
+# must never corrupt.
+class TestToSentenceCaseHeading:
+    def test_title_case_heading_becomes_sentence_case(self):
+        assert to_sentence_case_heading("Fundamental Concepts and Scale") == (
+            "Fundamental concepts and scale"
+        )
+
+    def test_a_colon_introduced_clause_gets_its_own_capital(self):
+        assert to_sentence_case_heading("Quiz: Quick Polarity Checks") == "Quiz: Quick polarity checks"
+        assert to_sentence_case_heading("Quiz: Scope, use and verification") == (
+            "Quiz: Scope, use and verification"
+        )
+
+    def test_an_acronym_is_never_lowercased(self):
+        assert to_sentence_case_heading("DNA Replication") == "DNA replication"
+
+    def test_an_acronym_does_not_force_the_next_word_to_stay_capitalized(self):
+        """An acronym is a mechanical (ALL-CAPS) signal, not a proper-noun-
+        phrase signal - unlike the allowlist-chaining case below, the word
+        right after an acronym should still lowercase normally."""
+        assert to_sentence_case_heading("SQL and NoSQL") == "SQL and NoSQL"
+
+    def test_mixed_internal_case_word_is_preserved(self):
+        assert to_sentence_case_heading("Building With NoSQL Databases") == (
+            "Building with NoSQL databases"
+        )
+
+    def test_a_demonym_and_its_proper_noun_phrase_survive_together(self):
+        assert to_sentence_case_heading("The French Revolution Explained") == (
+            "The French Revolution explained"
+        )
+        assert to_sentence_case_heading("Topics in the French Revolution") == (
+            "Topics in the French Revolution"
+        )
+
+    def test_a_word_with_no_other_signal_is_left_alone_when_already_lowercase(self):
+        assert to_sentence_case_heading("Visualising scale and growth over time") == (
+            "Visualising scale and growth over time"
+        )
+
+    def test_empty_and_none_like_input_is_returned_unchanged(self):
+        assert to_sentence_case_heading("") == ""
+
+    def test_heading_block_content_is_sentence_cased_end_to_end(self):
+        draft = DraftBlock(type=BlockType.HEADING, text="Introduction To Budgeting", level=2)
+        content = draft_to_content(draft)
+        assert content["text"] == "Introduction to budgeting"
+
+
+# --- apply_learning_approach_placement: deterministic structural reorder ----
+# Real before/after generation testing (this session) showed the prompt-only
+# STRUCTURAL PLACEMENT instruction (app.agents.prompts) works most, but not
+# all, of the time. This mirrors place_template_visuals' own "deterministic,
+# so placement never depends on a revision pass the AI may or may not get
+# right" guarantee for the already-written block of the right TYPE - it can
+# only reposition content that exists; a chapter missing it outright still
+# relies on ReviewerAgent._hands_on_issues / _scenario_approach_issues (the
+# existing presence-forcing retry gate) to produce it in the first place.
+
+
+def _b(block_type: BlockType, section_key: str, **content) -> Block:
+    return Block(type=block_type, content=content, meta=BlockMeta(section_key=section_key))
+
+
+def _keys(blocks: list[Block]) -> list[str | None]:
+    return [block.meta.section_key for block in blocks]
+
+
+class TestApplyLearningApproachPlacement:
+    def test_no_approaches_selected_is_a_no_op(self):
+        blocks = [_b(BlockType.PARAGRAPH, "concept", text="concept text")]
+        before = _keys(blocks)
+        assert apply_learning_approach_placement(blocks, []) == 0
+        assert _keys(blocks) == before
+
+    def test_scenario_based_moves_a_late_case_study_before_concept(self):
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.PARAGRAPH, "introduction", text="intro text"),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+            _b(BlockType.PARAGRAPH, "how_it_works", text="how it works"),
+            _b(BlockType.CASE_STUDY, "case_study", context="c", challenge="ch", outcome="o"),
+            _b(BlockType.EXERCISE, "exercise", instructions="do it"),
+        ]
+        assert apply_learning_approach_placement(blocks, ["scenario_based"]) == 1
+        assert _keys(blocks) == [
+            "introduction",
+            "introduction",
+            "case_study",
+            "concept",
+            "how_it_works",
+            "exercise",
+        ]
+
+    def test_scenario_based_is_idempotent_once_correctly_placed(self):
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.CASE_STUDY, "case_study", context="c", challenge="ch", outcome="o"),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+        ]
+        assert apply_learning_approach_placement(blocks, ["scenario_based"]) == 0
+
+    def test_scenario_based_is_a_no_op_when_no_case_study_or_story_block_exists(self):
+        blocks = [
+            _b(BlockType.PARAGRAPH, "introduction", text="intro"),
+            _b(BlockType.PARAGRAPH, "concept", text="concept"),
+        ]
+        assert apply_learning_approach_placement(blocks, ["scenario_based"]) == 0
+
+    def test_situation_based_moves_a_case_study_from_after_exercise_to_right_after_concept(self):
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+            _b(BlockType.PARAGRAPH, "how_it_works", text="how it works"),
+            _b(BlockType.EXERCISE, "exercise", instructions="do it"),
+            _b(BlockType.CASE_STUDY, "case_study", context="c", challenge="ch", outcome="o"),
+        ]
+        assert apply_learning_approach_placement(blocks, ["situation_based"]) == 1
+        assert _keys(blocks) == ["introduction", "concept", "case_study", "how_it_works", "exercise"]
+
+    def test_scenario_and_situation_together_is_left_as_a_documented_conflict(self):
+        """Opposite sides of Concept for the same block - a real, stated
+        limitation, never silently resolved by guessing."""
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+            _b(BlockType.CASE_STUDY, "case_study", context="c", challenge="ch", outcome="o"),
+        ]
+        before = _keys(blocks)
+        assert apply_learning_approach_placement(blocks, ["scenario_based", "situation_based"]) == 0
+        assert _keys(blocks) == before
+
+    def test_hands_on_moves_the_only_exercise_from_the_late_section_to_mid_chapter(self):
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+            _b(BlockType.PARAGRAPH, "how_it_works", text="how it works"),
+            _b(BlockType.PARAGRAPH, "common_mistakes", text="mistakes"),
+            _b(
+                BlockType.EXERCISE,
+                "exercise",
+                instructions="do it",
+                expected_outcome="works",
+                steps=["a", "b"],
+            ),
+        ]
+        assert apply_learning_approach_placement(blocks, ["hands_on"]) == 1
+        assert _keys(blocks) == ["introduction", "concept", "how_it_works", "exercise", "common_mistakes"]
+
+    def test_hands_on_leaves_a_second_closing_exercise_in_place(self):
+        """The approach's own guidance explicitly allows a harder exercise to
+        still close the chapter - only the single first qualifying block is
+        ever moved, never a whole same-`section_key` run it shares with a
+        separate, later exercise."""
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+            _b(BlockType.PARAGRAPH, "how_it_works", text="how it works"),
+            _b(BlockType.PARAGRAPH, "common_mistakes", text="mistakes"),
+            _b(
+                BlockType.EXERCISE,
+                "exercise",
+                instructions="first",
+                expected_outcome="works",
+                steps=["a"],
+            ),
+            _b(
+                BlockType.CHALLENGE,
+                "exercise",
+                instructions="harder one",
+                expected_outcome="works too",
+                steps=["x"],
+            ),
+        ]
+        assert apply_learning_approach_placement(blocks, ["hands_on"]) == 1
+        keys_after = _keys(blocks)
+        types_after = [block.type for block in blocks]
+        # the first exercise moved to right after how_it_works; the second
+        # (challenge) stays exactly where it was, still closing the chapter.
+        assert keys_after == [
+            "introduction",
+            "concept",
+            "how_it_works",
+            "exercise",
+            "common_mistakes",
+            "exercise",
+        ]
+        assert types_after[3] is BlockType.EXERCISE
+        assert types_after[-1] is BlockType.CHALLENGE
+
+    def test_hands_on_without_a_worked_exercise_is_a_no_op(self):
+        """A bare `exercise` block with no real expected_outcome/steps/hints
+        is not a 'worked' exercise yet - nothing here to reposition; the
+        existing presence gate (ReviewerAgent._hands_on_issues) is what
+        catches this, not this function."""
+        blocks = [
+            _b(BlockType.PARAGRAPH, "how_it_works", text="how"),
+            _b(BlockType.EXERCISE, "exercise", instructions="do it"),
+        ]
+        assert apply_learning_approach_placement(blocks, ["hands_on"]) == 0
+
+    def test_example_driven_pulls_a_late_code_cell_into_concept(self):
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+            _b(BlockType.PARAGRAPH, "how_it_works", text="how it works"),
+            _b(BlockType.CODE_CELL, "technical_example", code="print(1)", language="python"),
+        ]
+        assert apply_learning_approach_placement(blocks, ["example_driven"]) == 1
+        assert _keys(blocks) == ["introduction", "concept", "technical_example", "how_it_works"]
+
+    def test_example_driven_is_a_no_op_when_no_code_block_exists(self):
+        """Never forces a code-shaped example onto a topic that has none -
+        the same 'never force a shape the data doesn't have' standard this
+        module already applies elsewhere."""
+        blocks = [
+            _b(BlockType.PARAGRAPH, "concept", text="concept"),
+            _b(BlockType.PARAGRAPH, "how_it_works", text="how"),
+        ]
+        assert apply_learning_approach_placement(blocks, ["example_driven"]) == 0
+
+    def test_multiple_independent_approaches_all_apply_in_one_pass(self):
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+            _b(BlockType.PARAGRAPH, "how_it_works", text="how it works"),
+            _b(BlockType.PARAGRAPH, "common_mistakes", text="mistakes"),
+            _b(BlockType.CASE_STUDY, "case_study", context="c", challenge="ch", outcome="o"),
+            _b(
+                BlockType.EXERCISE,
+                "exercise",
+                instructions="do it",
+                expected_outcome="works",
+                steps=["a"],
+            ),
+        ]
+        moved = apply_learning_approach_placement(blocks, ["scenario_based", "hands_on"])
+        assert moved == 2
+        assert _keys(blocks) == [
+            "introduction",
+            "case_study",
+            "concept",
+            "how_it_works",
+            "exercise",
+            "common_mistakes",
+        ]
+
+    def test_no_concept_or_how_it_works_section_present_is_a_safe_no_op(self):
+        """A custom/uploaded template without these section keys at all must
+        never crash - just nothing to anchor against."""
+        blocks = [_b(BlockType.CASE_STUDY, "custom_section", context="c", challenge="ch", outcome="o")]
+        assert apply_learning_approach_placement(
+            blocks, ["scenario_based", "situation_based", "hands_on", "example_driven"]
+        ) == 0

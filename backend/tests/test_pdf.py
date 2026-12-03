@@ -145,7 +145,7 @@ def test_linkify_handles_multiple_urls_and_plain_text():
 def _sources_document(text: str) -> CourseDocument:
     meta = BlockMeta(origin="system", section_key=SOURCES_SECTION_KEY)
     blocks = [
-        Block(type=BlockType.HEADING, content={"text": "Sources & Further Reading", "level": 1}, meta=meta),
+        Block(type=BlockType.HEADING, content={"text": "Sources & further reading", "level": 1}, meta=meta),
         Block(type=BlockType.PARAGRAPH, content={"text": text}, meta=meta),
     ]
     return CourseDocument(

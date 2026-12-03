@@ -273,6 +273,7 @@ class DocumentService:
             applied_operations=result.applied,
             rejected_operations=result.rejected,
             images_failed=images_failed,
+            changed_fields=result.changed_fields,
             pages=len(document.pages),
         )
 

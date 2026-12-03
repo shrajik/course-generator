@@ -216,6 +216,10 @@ def test_ai_edit_returns_a_patch_and_applies_it(client):
         b for page in updated["pages"] for b in page["blocks"] if b["id"] == paragraph["id"]
     )
     assert edited["content"]["text"] != paragraph["content"]["text"]
+    # Real evidence the `changed_fields` transparency fix (which content keys
+    # actually changed, not just that "update_block" ran) reaches the real
+    # API response, not only the unit-level patcher tests.
+    assert body["changed_fields"].get(paragraph["id"]) == ["text"]
 
 
 SUPPORTED = {

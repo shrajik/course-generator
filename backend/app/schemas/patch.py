@@ -169,4 +169,11 @@ class AiEditResponse(BaseModel):
     # working image restored instead of being left blank, and the chat
     # reply should say so plainly rather than repeating "applied".
     images_failed: list[str] = Field(default_factory=list)
+    # Per-block_id list of content keys that actually changed value for an
+    # `update_block` operation (see PatchResult.changed_fields's own
+    # docstring for the real bug this closes) - lets the caller say exactly
+    # which fields changed instead of a blanket "updated", e.g. a Learning
+    # Objectives block edit that only touched `items` and left `intro`
+    # alone. A block absent here had no content-key change.
+    changed_fields: dict[str, list[str]] = Field(default_factory=dict)
     pages: int = 0

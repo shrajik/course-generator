@@ -14,6 +14,14 @@
     line-height: {{ theme.base_line_height }};
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
+    /* Inherited by every descendant (headings, paragraphs, list items,
+       table cells, captions, ...) so one unbreakable long token - a
+       compound technical term, a chemical/gene name, a URL - never spills
+       past its absolutely-positioned block's right edge the way a plain
+       `white-space: normal` only breaks at existing spaces. `pre`/`cell-tx`
+       already had their own copy of this for code; this is the same
+       protection for ordinary prose, which had none. */
+    overflow-wrap: anywhere;
   }
   .page {
     position: relative;

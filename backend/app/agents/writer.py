@@ -98,6 +98,7 @@ class WriterAgent:
             chapter_id=chapter.id,
             chapter_number=chapter.order,
             course_audience=course_input.target_audience,
+            learning_approaches=course_input.learning_approaches,
         )
         if not blocks:
             raise ValueError(f"Writer produced no usable blocks for {chapter.id}")
@@ -216,7 +217,7 @@ class WriterAgent:
         # indices this particular revision happened to touch - re-deriving
         # it from the FULL updated list (idempotent, cheap) keeps it correct
         # regardless of what got surgically replaced.
-        updated = finish_chapter_blocks(updated, template)
+        updated = finish_chapter_blocks(updated, template, course_input.learning_approaches)
         log.info("Revised %s block(s) in %s surgically", applied, chapter.id)
         return updated, revision.chapter_summary
 

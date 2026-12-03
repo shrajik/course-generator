@@ -86,6 +86,44 @@ def test_multiple_approaches_are_asked_to_combine_coherently_not_repeat():
     assert "scenario-based" in combined.lower() or "scenario_based" in combined.lower()
 
 
+def test_each_structural_approach_states_where_in_the_chapter_it_belongs():
+    """Root-cause fix: a brief that only describes WHAT to write (never
+    WHERE) left every approach's own content buried inside an identical,
+    template-default section skeleton - a real, confirmed failure mode
+    (gpt-5-mini generations for explanatory/hands_on/scenario_based on the
+    same chapter came back with an identical heading sequence and the
+    approach's own content merely as extra sentences inside it). Each
+    approach with a genuine structural shape now says so explicitly, so the
+    writer has permission to reorder rather than only append."""
+    for approach in (
+        "example_driven",
+        "scenario_based",
+        "situation_based",
+        "hands_on",
+        "conversational",
+    ):
+        brief = learning_approaches_brief([approach])
+        assert "STRUCTURAL PLACEMENT" in brief, approach
+
+
+def test_writer_system_lets_structural_placement_override_the_default_section_order():
+    """The other half of the same root-cause fix: WRITER_SYSTEM's own
+    'Include every REQUIRED template section' instruction, combined with
+    TEMPLATE SECTIONS TO FOLLOW's fixed order, previously had no explicit
+    permission to deviate from that order - this line is what actually
+    authorises a structural-placement instruction to move content earlier
+    or later than its section's default position."""
+    from app.agents.prompts import WRITER_SYSTEM
+
+    assert "DEFAULT shape" in WRITER_SYSTEM
+    assert "STRUCTURAL PLACEMENT" in WRITER_SYSTEM
+
+
+def test_combining_approaches_asks_for_cumulative_not_competing_placement():
+    brief = learning_approaches_brief(["hands_on", "scenario_based"])
+    assert "cumulative" in brief.lower()
+
+
 def test_an_unrecognised_value_is_silently_ignored_not_a_hard_error():
     """Defence in depth: CourseInput's own Literal type already rejects an
     invalid value at the API boundary - this function must still degrade
@@ -344,6 +382,84 @@ def test_level_3_behavior_is_unchanged_by_this_addition():
     issues = _content_level_3_issues([_prose()], 3)
     assert any("exercise` or `challenge`" in i for i in issues)
     assert any("case_study` block" in i for i in issues)
+
+
+def _code_block(code: str = "", language: str = "python"):
+    from app.schemas.blocks import BlockType
+    from app.schemas.document import Block
+
+    return Block(type=BlockType.CODE, content={"code": code, "language": language})
+
+
+def test_no_learning_approach_has_no_example_driven_requirement():
+    from app.agents.reviewer import _example_driven_issues
+
+    assert _example_driven_issues([_prose()], [], "technical") == []
+
+
+def test_example_driven_without_a_code_block_is_flagged_on_a_technical_template():
+    from app.agents.reviewer import _example_driven_issues
+
+    issues = _example_driven_issues([_prose()], ["example_driven"], "technical")
+    assert len(issues) == 1
+    assert "example_driven" in issues[0] and "code" in issues[0]
+
+
+def test_example_driven_with_a_real_code_block_is_not_flagged():
+    from app.agents.reviewer import _example_driven_issues
+
+    blocks = [_code_block(code="print('hello')")]
+    assert _example_driven_issues(blocks, ["example_driven"], "technical") == []
+
+
+def test_example_driven_with_an_empty_code_block_is_still_flagged():
+    """A code block with no real code is not a worked example - the same
+    minimum-bar standard _hands_on_issues already applies to a bare
+    `exercise` block with no expected_outcome/steps."""
+    from app.agents.reviewer import _example_driven_issues
+
+    blocks = [_code_block(code="")]
+    assert len(_example_driven_issues(blocks, ["example_driven"], "technical")) == 1
+
+
+def test_example_driven_is_never_enforced_on_a_non_technical_template():
+    """WRITER_SYSTEM explicitly allows a callout/paragraph walkthrough
+    instead of code for a non-technical topic - there is no reliable
+    schema field distinguishing a genuine prose walkthrough from ordinary
+    prose, so this must never force a code-shaped requirement there (same
+    caution `_scenario_approach_issues` already applies to
+    situation_based's unverifiable two-response requirement)."""
+    from app.agents.reviewer import _example_driven_issues
+
+    assert _example_driven_issues([_prose()], ["example_driven"], "non_technical") == []
+
+
+def test_apply_structural_checks_flags_example_driven_with_its_own_check_tag():
+    from app.agents.reviewer import ReviewerAgent
+    from app.schemas.review import ChapterReview
+
+    review = ChapterReview(approved=True)
+    course_input = _input(learning_approaches=["example_driven"])
+    deterministic = ReviewerAgent._apply_structural_checks(
+        review, load_template("technical_v1"), [_prose()], None, course_input
+    )
+    checks = {f.check for f in deterministic}
+    assert "learning_approach_example_driven" in checks
+    assert any("example_driven" in m for m in review.missing_required_blocks)
+    assert review.needs_revision() is True
+
+
+def test_apply_structural_checks_does_not_flag_example_driven_on_non_technical_template():
+    from app.agents.reviewer import ReviewerAgent
+    from app.schemas.review import ChapterReview
+
+    review = ChapterReview(approved=True)
+    course_input = _input(learning_approaches=["example_driven"], template="non_technical")
+    deterministic = ReviewerAgent._apply_structural_checks(
+        review, load_template("non_technical_v1"), [_prose()], None, course_input
+    )
+    checks = {f.check for f in deterministic}
+    assert "learning_approach_example_driven" not in checks
 
 
 def test_apply_structural_checks_assigns_distinct_check_tags_not_inferred_from_text():

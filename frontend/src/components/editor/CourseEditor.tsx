@@ -297,10 +297,19 @@ export function CourseEditor({ documentId }: { documentId: string }) {
           ...response.rejected_operations,
         ].length;
         const imagesFailed = response.images_failed.length;
+        // Which content fields actually changed value, named explicitly so
+        // a block-wide instruction that only reached SOME of a multi-field
+        // block's text (e.g. Learning Objectives' `items` but not its
+        // `intro` lead line) is visible here instead of a blanket "applied"
+        // that reads the same whether every relevant field changed or not.
+        const changedFieldNames = Array.from(
+          new Set(Object.values(response.changed_fields).flat()),
+        ).sort();
 
         setAiMessage(
           [
             `${appliedCount} change${appliedCount === 1 ? "" : "s"} applied.`,
+            changedFieldNames.length ? `Changed: ${changedFieldNames.join(", ")}.` : "",
             rejected ? `${rejected} rejected.` : "",
             // A real, confirmed gap this closes: the patch itself can apply
             // cleanly (so the line above says "applied") while the image
