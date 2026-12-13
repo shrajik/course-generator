@@ -22,7 +22,15 @@ C:\\Users\\Dell\\.claude\\plans\\linear-wobbling-puppy.md for the full design):
    spec's own `learning_objectives`, `core_message` and `validation_criteria`
    against the structured spec itself, never rendered pixels - no vision
    model, matching `diagram_qa`'s existing no-vision-model constraint.
-   Supplements layer 1, never replaces it.
+   Supplements layer 1, never replaces it. When the caller has a
+   `source_excerpt` (the course's own chapter prose - diagram-correctness
+   audit follow-up), this layer also grounds `contradicts_source_text`/
+   `unsupported_claims` against it, and a deterministic numeric/identifier
+   check (reusing `app.services.numeric_consistency_qa`, same as the
+   sibling `diagram` pipeline's `diagram_content_qa`) runs first and
+   short-circuits on a confirmed mismatch - before this, `structure_correct`
+   was the only factual-correctness judgment this module had, and it never
+   saw what the course itself actually says.
 
 Reuses `DiagramQAIssue`/`DiagramQAResult` from `diagram_qa` rather than
 duplicating them - both are already generic (reason/detail strings), not
@@ -37,7 +45,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import Settings, get_settings
 from app.schemas.diagram import DiagramSpec, VisualEntity
+from app.services.diagram_content_qa import CONTRADICTS_SOURCE_TEXT, SOURCE_GROUNDING_UNSUPPORTED
 from app.services.diagram_qa import DiagramQAIssue, DiagramQAResult, GARBLED_TEXT, _looks_garbled
+from app.services.numeric_consistency_qa import (
+    IDENTIFIER_VALUE_NEEDS_REVIEW,
+    find_identifier_value_issues,
+    find_numeric_contradictions,
+)
 from app.services.openai_service import AIClient, get_ai_client
 
 # --- structural (layer 1) failure reasons -----------------------------------
@@ -100,6 +114,20 @@ _PROPERTY_VALUE_LENGTH_CAP = 60
 # about one thing, not to be a full field catalog - a reader who needs the
 # complete list belongs in the surrounding course text instead.
 _MAX_PROPERTIES_PER_ENTITY = 4
+# A cap on HOW MANY entities a "comparison" table may have as its COLUMNS -
+# distinct from `_MAX_PROPERTIES_PER_ENTITY` above, which caps the table's
+# ROWS. A real, confirmed production case (10 compared entities - Logits,
+# Temperature scaling, Softmax, Greedy, Sampling, Top-k, Top-p, Beam search,
+# Determinism/Diversity, Speed/Compute - almost entirely sparse "-"
+# placeholder cells) rendered as a severely squeezed, text-wrapping/clipped
+# mess: `_comparison_table_html`'s `table-layout:fixed` splits a fixed
+# overall width evenly across every column, so each one of 10 columns got
+# well under a tenth of the table's width - nowhere near enough for even a
+# two-word header like "Temperature scaling" to lay out on one line. A
+# comparison table is for a FEW things on the SAME criteria, not a wide
+# sparse catalogue; past this cap a learner is better served by a plain
+# multi-row list (representation="object") than an unreadably narrow table.
+_MAX_COMPARISON_ENTITIES = 5
 # `VisualStep.description`/`VisualState.description` are deliberately allowed
 # to run a full sentence longer than a label (the renderer's own
 # `estimate_pixel_size` auto-scales a visual down to fit exactly this case -
@@ -347,7 +375,16 @@ def _instance_issues(spec: DiagramSpec, representation: str) -> list[DiagramQAIs
             f"Add at least 2 instance-role entities (found {len(instances)}) so a learner can "
             "compare real examples.",
         ))
-    else:
+    if representation == "comparison" and len(instances) > _MAX_COMPARISON_ENTITIES:
+        issues.append(DiagramQAIssue(
+            TOO_DENSE,
+            f"This comparison has {len(instances)} entities as columns - more than "
+            f"{_MAX_COMPARISON_ENTITIES} makes every column too narrow to read (headers and "
+            "cell text wrap or clip). Either compare only the most essential "
+            f"{_MAX_COMPARISON_ENTITIES} or fewer, or switch representation to \"object\" so "
+            "they read as a plain list instead of a cramped table.",
+        ))
+    if len(instances) >= 2:
         # Root-cause fix (names-only rendering, see concept_experience_
         # renderer._names_only_list_html and the plan at
         # linear-wobbling-puppy.md): a names-only instance list (every
@@ -548,6 +585,21 @@ class ConceptCritique(BaseModel):
     criteria_verdicts: list[CriterionVerdict] = Field(default_factory=list)
     structure_correct: bool = True
     structure_detail: str = ""
+    # Diagram-correctness audit (informational, not just visual, per the
+    # "abhi jo flowcharts bne rhe h ... wrong bhi bn rhe h" request): mirrors
+    # diagram_content_qa.ContentCritique's own `contradicts_source_text`/
+    # `unsupported_claims` fields exactly - before this, `structure_correct`
+    # above was the ONLY factual-correctness judgment concept_experience ever
+    # got, and it is a zero-shot opinion with no access to what THIS course's
+    # own text actually says (see `_critique_user_prompt`'s own prompt - it
+    # never received a brief or source excerpt at all), unlike the sibling
+    # `diagram` (SVG) pipeline which has had this grounding since the
+    # Canonical Visual Spec milestone. Stay at the safe default (no claim)
+    # whenever no `source_excerpt` was given to check against - see
+    # `_critique_user_prompt`'s own conditional.
+    contradicts_source_text: bool = False
+    contradicts_source_text_detail: str = ""
+    unsupported_claims: list[str] = Field(default_factory=list)
     # Mirrors diagram_content_qa.ContentCritique.text_legible - see
     # TEXT_NOT_LEGIBLE's own module-level comment for why this needs its own
     # LLM judgment rather than relying on the deterministic Layer-1 check.
@@ -608,14 +660,44 @@ Be specific and concrete in every `detail` - name exactly what's missing or
 wrong, in one sentence, never a generic "could be better."
 """
 
+# Appended to CRITIQUE_SYSTEM only when a source excerpt is actually
+# available (see `_critique_user_prompt`'s own conditional) - mirrors
+# diagram_content_qa's `_GROUNDING_QUESTION` exactly, same wording/intent,
+# applied to a concept_experience spec's entities/steps/states instead of a
+# diagram's nodes/edges. Without this, `structure_correct` above is the
+# visual's only factual-correctness check, and it has no access to what this
+# course's own text actually says about the concept - it can only judge
+# self-consistency against the spec's own invented objectives.
+_GROUNDING_QUESTION = """
 
-def _critique_user_prompt(spec: DiagramSpec) -> str:
+Also judge source-grounding: the course's own written text (given below as
+SOURCE TEXT) describes this concept. Does this visual's entities/steps/
+states/properties state anything that DIRECTLY CONTRADICTS something the
+source text says (not merely absent from it - a reasonable illustrative
+detail a textbook author would add is NOT a contradiction)? Set
+`contradicts_source_text` true only for a genuine, specific conflict, and
+name it exactly in `contradicts_source_text_detail`. Separately, list in
+`unsupported_claims` any specific fact a property/label clearly states that
+the source text simply does not address either way (neither confirms nor
+denies) - leave this empty if every claim is either confirmed by the source
+text or is ordinary, reasonable illustrative elaboration. IMPORTANT: this is
+judging CONSISTENCY with the course's own text, never independent
+scientific truth - if the source text itself were wrong, that is a
+different problem this judgment does not cover."""
+
+
+def _critique_user_prompt(spec: DiagramSpec, *, source_excerpt: str = "") -> str:
     objectives = "\n".join(f"- {o}" for o in spec.learning_objectives) or "(none)"
     criteria = "\n".join(f"- {c}" for c in spec.validation_criteria) or "(none)"
     entities = "\n".join(
         f"- {e.id} (role={e.role}): properties={e.properties}, actions={e.actions}" for e in spec.entities
     ) or "(none)"
     steps = "\n".join(f"- {s.order}. {s.label}: {s.description}" for s in spec.steps) or "(none)"
+    source_block = (
+        f"\n\nSOURCE TEXT (the course's own ground truth to check consistency against - "
+        f"not an external authority, just what this course itself already says):\n{source_excerpt}"
+        if source_excerpt.strip() else ""
+    )
     return f"""\
 CONCEPT: {spec.concept}
 REPRESENTATION: {spec.representation}
@@ -634,23 +716,69 @@ ENTITIES:
 
 STEPS:
 {steps}
-
+{source_block}
 Grade this specification.
 """
 
 
-async def _semantic_issues(spec: DiagramSpec, *, ai: AIClient, settings: Settings) -> list[DiagramQAIssue]:
+def _numeric_contradiction_issues(spec: DiagramSpec, source_excerpt: str) -> tuple[list[DiagramQAIssue], list[DiagramQAIssue]]:
+    """The same deterministic, zero-API-call check `diagram_content_qa.
+    _numeric_contradiction_issues` already runs for the sibling `diagram`
+    pipeline, applied to a concept_experience spec's entities/steps/states
+    instead of nodes/edges - a no-op whenever there's no `source_excerpt` to
+    check against. Returns `(confirmed, review)` for the same reason that
+    function's own docstring gives: a CONFIRMED mismatch short-circuits the
+    LLM critique entirely (stronger evidence than that call's own judgment),
+    an AMBIGUOUS short-identifier case rides along and merges with whatever
+    the LLM critique separately decides."""
+    if not source_excerpt.strip():
+        return [], []
+    claim_text = "\n".join(
+        part for part in (
+            spec.title,
+            spec.core_message,
+            *(
+                f"{e.label} " + " ".join(f"{k}: {v}" for k, v in e.properties.items())
+                for e in spec.entities
+            ),
+            *(f"{s.label} {s.description}" for s in spec.steps),
+            *(f"{st.label} {st.description}" for st in spec.concept_states),
+        ) if part and part.strip()
+    )
+    confirmed = [
+        DiagramQAIssue(issue.reason, issue.detail, deterministic=True)
+        for issue in find_numeric_contradictions(claim_text, source_excerpt)
+    ]
+    review: list[DiagramQAIssue] = []
+    for issue in find_identifier_value_issues(claim_text, source_excerpt):
+        if issue.reason == IDENTIFIER_VALUE_NEEDS_REVIEW:
+            review.append(DiagramQAIssue(issue.reason, issue.detail, deterministic=False))
+        else:
+            confirmed.append(DiagramQAIssue(issue.reason, issue.detail, deterministic=True))
+    return confirmed, review
+
+
+async def _semantic_issues(
+    spec: DiagramSpec, *, ai: AIClient, settings: Settings, source_excerpt: str = "",
+) -> list[DiagramQAIssue]:
     """The ONLY producer of `DiagramQAIssue` in this module (and the only
     LLM-judged one across diagram_qa.py + concept_qa.py combined) that is
     NOT a deterministic check - see `DiagramQAIssue.deterministic`'s own
     docstring. Every issue built here explicitly sets `deterministic=False`,
     never the class default, since an AI model's opinion about this spec's
     conceptual correctness must never be mistaken downstream for a Python
-    structural check's proven fact."""
+    structural check's proven fact. The one exception is the numeric-
+    contradiction check right below, which IS deterministic and short-
+    circuits this function's own LLM call entirely when confirmed - same
+    contract `diagram_content_qa.evaluate_content` already uses."""
+    numeric_confirmed, numeric_review = _numeric_contradiction_issues(spec, source_excerpt)
+    if numeric_confirmed:
+        return numeric_confirmed
+
     critique = await ai.structured(
         schema=ConceptCritique,
-        system=CRITIQUE_SYSTEM,
-        user=_critique_user_prompt(spec),
+        system=CRITIQUE_SYSTEM + (_GROUNDING_QUESTION if source_excerpt.strip() else ""),
+        user=_critique_user_prompt(spec, source_excerpt=source_excerpt),
         model=settings.concept_visual_model,
         purpose=f"concept_qa:{spec.concept}",
         phase="image",
@@ -682,6 +810,19 @@ async def _semantic_issues(spec: DiagramSpec, *, ai: AIClient, settings: Setting
             critique.structure_detail or "The entity/relationship structure doesn't correctly represent the concept.",
             deterministic=False,
         ))
+    if critique.contradicts_source_text:
+        issues.append(DiagramQAIssue(
+            CONTRADICTS_SOURCE_TEXT,
+            critique.contradicts_source_text_detail
+            or "This visual depicts something that contradicts the course's own text.",
+            deterministic=False,
+        ))
+    if critique.unsupported_claims:
+        issues.append(DiagramQAIssue(
+            SOURCE_GROUNDING_UNSUPPORTED,
+            "The course's own text doesn't address: " + "; ".join(critique.unsupported_claims[:5]),
+            deterministic=False,
+        ))
     if not critique.text_legible:
         issues.append(DiagramQAIssue(
             TEXT_NOT_LEGIBLE,
@@ -703,6 +844,10 @@ async def _semantic_issues(spec: DiagramSpec, *, ai: AIClient, settings: Setting
             or "This visual includes structure that doesn't serve its core message or objectives.",
             deterministic=False,
         ))
+    # Merged in, never short-circuited - see `_numeric_contradiction_issues`'s
+    # own docstring on why an ambiguous short-identifier finding must still
+    # let this LLM critique run, rather than replacing it.
+    issues.extend(numeric_review)
     return issues
 
 
@@ -713,12 +858,21 @@ async def _semantic_issues(spec: DiagramSpec, *, ai: AIClient, settings: Setting
 
 async def evaluate_concept_experience(
     spec: DiagramSpec, *, ai: AIClient | None = None, settings: Settings | None = None,
+    source_excerpt: str = "",
 ) -> DiagramQAResult:
     """A no-op pass for every kind except `concept_experience`. Layer 1
     always runs; Layer 2 only runs (spending one LLM call) if Layer 1 found
     nothing wrong - a structurally broken spec is never worth grading
     semantically, and this keeps the common "obviously incomplete" retry
-    case free."""
+    case free.
+
+    `source_excerpt` (diagram-correctness audit follow-up): the course's own
+    chapter prose for this block, when the caller has it - see
+    `ImageService.chapter_section_context`'s own docstring for where this
+    comes from. Threaded all the way into `_semantic_issues`' source-
+    grounding judgment and numeric-contradiction check; blank (the default)
+    is always a safe no-op, same degrade-gracefully contract `diagram_
+    content_qa.evaluate_content` already keeps for the sibling pipeline."""
     if spec.normalised_kind() != "concept_experience":
         return DiagramQAResult()
 
@@ -726,5 +880,7 @@ async def evaluate_concept_experience(
     if not structural.passed:
         return structural
 
-    semantic = await _semantic_issues(spec, ai=ai or get_ai_client(), settings=settings or get_settings())
+    semantic = await _semantic_issues(
+        spec, ai=ai or get_ai_client(), settings=settings or get_settings(), source_excerpt=source_excerpt,
+    )
     return DiagramQAResult(issues=[*structural.issues, *semantic])

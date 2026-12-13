@@ -228,7 +228,14 @@ async def test_research_takes_one_call_per_chapter(service, technical_input):
     assert get_settings().single_call_research is True
     record = await service.create_course(technical_input)
     await service.generate(record.course_id, GenerateRequest(mode="sync"))
-    research_calls = [c for c in service.ai.calls if c["kind"] == "research"]
+    # Scoped to the chapter-research phase's own calls specifically (blank
+    # `purpose` - see AIClient.research's own docstring): a second caller of
+    # this method, app.services.plagiarism_qa's web-search check, tags its
+    # calls with a non-blank `purpose` precisely so it is never confused with
+    # this phase's own call count.
+    research_calls = [
+        c for c in service.ai.calls if c["kind"] == "research" and not c.get("purpose")
+    ]
     structuring = [
         c for c in service.ai.calls if str(c.get("purpose", "")).startswith("research_structure")
     ]

@@ -16,10 +16,10 @@ from app.schemas.document import Block, BlockLayout, BlockMeta, CourseDocument, 
 _TECHNICAL_THEME = load_template("technical_v1").theme
 
 
-def _flow_chart_spec(n: int = 7) -> DiagramSpec:
+def _flow_chart_spec(n: int = 7, *, title: str = "A procedure") -> DiagramSpec:
     nodes = [DiagramNode(id=f"n{i}", label=f"Step {i}") for i in range(n)]
     edges = [DiagramEdge(source=f"n{i}", target=f"n{i + 1}") for i in range(n - 1)]
-    return DiagramSpec(kind="flow_chart", title="A procedure", nodes=nodes, edges=edges)
+    return DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
 
 
 def _small_block(y: float, height: float, *, chapter_id: str = "ch1") -> Block:
@@ -44,13 +44,15 @@ def _diagram_block(*, spec: DiagramSpec, natural_w: int, natural_h: int, with_sp
     )
 
 
-def _document(*, first_page_fill: float = 100.0, n_nodes: int = 4, with_spec: bool = True) -> CourseDocument:
+def _document(
+    *, first_page_fill: float = 100.0, n_nodes: int = 4, with_spec: bool = True, title: str = "A procedure",
+) -> CourseDocument:
     # The diagram is placed starting right under its own fresh page's
     # heading - comfortably within a full page (CONTENT_HEIGHT), which is
     # the thing that moved it off page 1 in the first place (flow_blocks's
     # own keep-with-lead-in-text rule - not re-exercised here, this module
     # picks up AFTER that decision already happened).
-    spec = _flow_chart_spec(n_nodes)
+    spec = _flow_chart_spec(n_nodes, title=title)
     _, natural_w, natural_h = render_diagram_svg(spec, _TECHNICAL_THEME)
     thin_page = Page(
         id="p1", page_number=1, kind="content",
@@ -80,7 +82,17 @@ async def test_a_large_trailing_gap_is_closed_by_compacting_the_next_pages_diagr
     # Key table underneath it either) needs more steps than the old ring
     # design did before gap-only compaction has real room to help -
     # confirmed empirically against the current geometry, not guessed.
-    document = _document(first_page_fill=100.0, n_nodes=6)
+    # title="A procedure 0": a plain sequential flow_chart now also rotates
+    # through several alt visual styles (see _flow_chart_style's own
+    # module comment on diagram_renderer) - this title+node-count
+    # combination is pinned because it was verified to still hash to
+    # "standard", the one style this test's own height assumptions above
+    # are about; a style flip isn't a bug, but this test's specific numbers
+    # are, so it needs the layout they were actually measured against.
+    # Re-pinned when the "chain" style was added to the rotation (adding a
+    # style shifts every title's hash-modulo landing spot, same as the
+    # "banner"/"scurve"/"ring" additions before it).
+    document = _document(first_page_fill=100.0, n_nodes=6, title="A procedure 0")
 
     report = await compact_diagrams_for_spacing(document, template, storage=storage)
 

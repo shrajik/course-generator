@@ -456,6 +456,7 @@ def render_document_html(
                     "image_src": _image_src(block, asset_prefix),
                     "inline_html": inline_html,
                     "image_box": round(image_box_height(block), 2),
+                    "figure_number": block.meta.figure_number,
                     "code": _code_context(block) if block.type is BlockType.CODE else None,
                     "cell": _cell_context(block) if block.type is BlockType.CODE_CELL else None,
                     "accent": block.style.accent_color or theme.get("accent_color"),

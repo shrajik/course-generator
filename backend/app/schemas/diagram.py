@@ -11,9 +11,33 @@ from __future__ import annotations
 
 import ast
 
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 _AI = ConfigDict(extra="ignore")
+
+
+def _coerce_null_strings_to_default(cls: type[BaseModel], data: Any) -> Any:
+    """A structured-output model occasionally emits an explicit JSON `null`
+    for a field that doesn't apply to this particular spec/node/edge (e.g.
+    `graph_type`/`x_label`/`y_label` on a flow_chart, which has no graph at
+    all) rather than omitting it - valid JSON, but every field in this
+    module is declared as a plain `str` (never `str | None`, so an absent
+    field already defaults to "" on its own), so Pydantic rejected the
+    whole diagram over one cosmetic `null`. A real, confirmed case: an
+    otherwise-fine flow_chart repair attempt was discarded and the block
+    left permanently blank purely because of this. Coerces any such `None`
+    back to that field's own string default before validation runs -
+    never touches a field that's genuinely meant to accept `None` (every
+    `... | None` field in this module, e.g. `x_pct`/`gantt_start` overrides,
+    is untouched, since its annotation isn't bare `str`)."""
+    if not isinstance(data, dict):
+        return data
+    for name, field in cls.model_fields.items():
+        if field.annotation is str and name in data and data[name] is None:
+            data[name] = field.default if isinstance(field.default, str) else ""
+    return data
 
 
 def _parses(expression: str) -> bool:
@@ -79,10 +103,25 @@ DIAGRAM_KINDS = (
     "causal_loop",
     "input_process_output",
     "ranked_bars",
+    "acronym_breakdown",
+    "bowtie_diagram",
     # circuit_schematic: real wire/node electrical topology - a STRUCTURE
     # (which terminals are actually tied to which node), not a sequence. See
     # its own comment below RELATIONSHIP_KINDS.
     "circuit_schematic",
+    # raci_matrix/decision_matrix/quadrant_bubble_chart/kanban_board/
+    # sipoc_diagram/value_chain/gauge_chart/tree_map/sankey_flow: see each
+    # one's own comment in RELATIONSHIP_KINDS/SEQUENTIAL_KINDS below for why
+    # it joins the family it joins.
+    "raci_matrix",
+    "decision_matrix",
+    "quadrant_bubble_chart",
+    "kanban_board",
+    "sipoc_diagram",
+    "value_chain",
+    "gauge_chart",
+    "tree_map",
+    "sankey_flow",
     # architecture_diagram: real system/cloud/network architecture with
     # components GROUPED INSIDE bigger boxes (services inside a VPC inside
     # an account) - a genuinely different family from every other kind
@@ -108,6 +147,52 @@ DIAGRAM_KINDS = (
     # "graph" already documents - it's a third family, not a sequence or an
     # arbitrary labelled-relationship network.
     "periodic_table",
+    # strategy_diamond: Hambrick & Fredrickson's "strategy diamond" - one
+    # central premise (e.g. "Economic Logic") with its supporting elements
+    # (Arenas, Differentiators, Vehicles, Staging & Pacing, ...) arranged
+    # evenly around it, each joined to the centre by a line - a STRUCTURE
+    # (what supports the central premise), not a sequence. Joins
+    # RELATIONSHIP_KINDS below.
+    "strategy_diamond",
+    # stage_gate_process/phased_process/converging_arrows/sequence_diagram:
+    # four compact alternatives to a long plain flow_chart, added so a
+    # genuinely multi-step technical procedure (several checkpoints, several
+    # phases, several parallel approaches converging on one result, or a
+    # multi-actor request/response exchange) never has to be crammed into
+    # one oversized single-file box-and-arrow chain just because flow_chart
+    # was the only kind that could express it - a real, confirmed complaint
+    # ("itne bde flow chart ache ni lgte" - a flowchart this big doesn't
+    # look good). See each one's own comment in SEQUENTIAL_KINDS/
+    # RELATIONSHIP_KINDS below for which family it joins.
+    "stage_gate_process",
+    "phased_process",
+    "converging_arrows",
+    "sequence_diagram",
+    # flow_network/radial_flow: the real, structural fix for a genuine gap -
+    # `data_flow_diagram` whose real connections branch, merge or loop back
+    # (see `DiagramService._dfd_branching_issue`) had exactly ONE escape
+    # hatch before these existed: retry into `swimlane`, which needs 2+
+    # distinct lanes/actors - content with no natural actor/role grouping
+    # at all (a pure algorithm, a decision cascade, a state machine with no
+    # "who does this" dimension) could still fail THAT too, leaving
+    # withholding as the only outcome even though the content's own
+    # connections were perfectly real and drawable. Researched against
+    # real-world precedent rather than invented from scratch: a layered/
+    # leveled DAG (the universal way CI/CD and data-pipeline tools draw
+    # branching, merging, looping workflows - Jenkins, Airflow, Mermaid's
+    # own default `graph` layout) for flow_network, and a radial/circular
+    # flow (Microsoft's own "Radial Cluster"/"Radial List" SmartArt
+    # relationship layouts, the standard shape for an ecosystem/
+    # interconnection diagram with no implied top-to-bottom narrative) for
+    # radial_flow. Both are UNCONSTRAINED by topology or lane count - see
+    # `is_usable()`'s generic fallback below, which only requires real
+    # edges - so one of them is always a genuine, correctly-drawn option
+    # for ANY branching/merging/looping content, guaranteeing this family
+    # of content is never withheld purely for lack of a shape that fits.
+    # STRUCTURES (what connects to what), not sequences - join
+    # RELATIONSHIP_KINDS below, same family as network_mesh/decision_tree.
+    "flow_network",
+    "radial_flow",
 )
 
 # Root-cause fix (kind-selection drift, confirmed twice this session: a
@@ -182,6 +267,34 @@ SEQUENTIAL_KINDS = (
     # input_process_output: input happens, then processing, then output -
     # a genuine three-stage time sequence, not a static structure.
     "feedback_loop_process", "input_process_output",
+    # kanban_board: columns are ordered workflow STAGES (To Do -> In
+    # Progress -> Done) a card moves through left to right, over time - same
+    # "stages happen in this order" reasoning swimlane already documents,
+    # just one shared board instead of per-actor lanes.
+    # sipoc_diagram: Suppliers -> Inputs -> Process -> Outputs -> Customers
+    # is a fixed, ordered process-mapping sequence - same reasoning
+    # input_process_output already documents, just five stages instead of
+    # three.
+    # value_chain: Porter's primary activities run in a fixed left-to-right
+    # order (inbound logistics -> operations -> outbound logistics ->
+    # marketing & sales -> service) ending in a margin - same ordered-chain
+    # reasoning chevron_process already documents.
+    # sankey_flow: a quantity actually MOVES from a left-column node to a
+    # right-column node - a real flow over time/stages, same reasoning
+    # data_flow_diagram already documents, not a static structure.
+    "kanban_board", "sipoc_diagram", "value_chain", "sankey_flow",
+    # stage_gate_process: stages run left-to-right in a fixed order, with an
+    # explicit gate/checkpoint between consecutive stages - same ordered-
+    # chain reasoning chevron_process/bridge_process already document.
+    # phased_process: phases run top-to-bottom in a fixed order, and the
+    # steps within one phase run left-to-right in a fixed order - the same
+    # "stages happen in this order" reasoning swimlane/kanban_board already
+    # document, just grouped into phases instead of per-actor lanes or
+    # workflow columns.
+    # sequence_diagram: messages happen strictly in time order, top to
+    # bottom (the classic UML sequence-diagram convention) - as sequential
+    # as a diagram gets.
+    "stage_gate_process", "phased_process", "sequence_diagram",
 )
 RELATIONSHIP_KINDS = (
     "concept_map", "conceptual", "hierarchy", "schematic", "er_diagram", "matrix", "radial_mindmap", "venn",
@@ -215,6 +328,17 @@ RELATIONSHIP_KINDS = (
     # "pyramid" documents below, close enough to this family to join it
     # rather than stand alone a third time.
     "spectrum", "iceberg", "causal_loop", "ranked_bars",
+    # acronym_breakdown: the letters of a named acronym (PEST, SWOT, SMART)
+    # have a fixed CONVENTIONAL order (the acronym's own spelling), not a
+    # time sequence of steps that happen one after another - same "ordered
+    # but not a sequence of steps" reasoning as ranked_bars/pyramid just
+    # above, not a process diagram.
+    "acronym_breakdown",
+    # bowtie_diagram: causal links (causes->event->consequences, barriers
+    # sitting on those links) are a STRUCTURE of relationships, same
+    # reasoning causal_loop/network_mesh already document above - not a
+    # time sequence of steps happening one after another.
+    "bowtie_diagram",
     # circuit_schematic: which terminals are actually wired to which shared
     # node is a STRUCTURE (a parallel pair ties two components to the SAME
     # two nodes; a series pair does not) - there's no time order between
@@ -226,6 +350,38 @@ RELATIONSHIP_KINDS = (
     # er_diagram/network_mesh already document above - not a sequence of
     # steps that happen one after another in time.
     "architecture_diagram",
+    # raci_matrix: a role x task responsibility GRID with no inherent
+    # before/after order between tasks - same reasoning `matrix`/
+    # `comparison` already document, just RACI-coded cells instead of free
+    # text.
+    # decision_matrix: a weighted criteria x option scoring GRID - same
+    # "structure, not sequence" reasoning as raci_matrix just above.
+    # quadrant_bubble_chart: items plotted at real (x, y) positions in a
+    # labelled 2D field - same reasoning `matrix`'s own 4-quadrant case
+    # already documents, just continuous positions instead of 4 fixed
+    # cells.
+    # gauge_chart: one or more independent metric readings on their own
+    # dial - same "a set of independent metrics, not a sequence" reasoning
+    # `progress_rings` already documents.
+    # tree_map: nested rectangles sized by proportion - a containment
+    # STRUCTURE with no inherent order between sibling rectangles, same
+    # reasoning `nested_circles`/`architecture_diagram` already document,
+    # just area-encoded instead of ring/box-encoded.
+    "raci_matrix", "decision_matrix", "quadrant_bubble_chart", "gauge_chart", "tree_map",
+    # strategy_diamond: see its own comment in DIAGRAM_KINDS above - a
+    # central premise and its supporting elements, not a time sequence.
+    "strategy_diamond",
+    # converging_arrows: several independent sources/approaches/causes
+    # funnel into ONE shared result - the sources themselves have no
+    # before/after order relative to each other (they're parallel
+    # alternatives, not steps of one procedure), same "a STRUCTURE of
+    # causal links" reasoning bowtie_diagram/causal_loop already document.
+    "converging_arrows",
+    # flow_network/radial_flow: see their own comment in DIAGRAM_KINDS above
+    # - a STRUCTURE of real connections (which node feeds which, including a
+    # genuine branch, merge or loop-back), same "a relationship IS its
+    # connections" reasoning network_mesh/er_diagram already document.
+    "flow_network", "radial_flow",
 )
 # "pyramid" deliberately joins neither tuple, the same reasoning "graph"
 # already documents above: its layers have a top-to-bottom ORDER (narrowest
@@ -289,6 +445,16 @@ def max_nodes_for(kind: str) -> int:
         # A long wave with many milestones reads as clutter, not a clean
         # roadmap - 8 is the largest count this kind stays legible at.
         return 8
+    if kind == "timeline":
+        # _layout_timeline sizes each card to its own longest WORD so a
+        # label is never force-broken mid-word (see the card-width sizing
+        # loop's own comment) - the tradeoff is that the row's total width
+        # grows with both node count and label length, unlike a
+        # fixed-width-per-node kind. Confirmed via `validate_rendered_svg`:
+        # 6 real-world milestone words (e.g. "Planning"/"Launch"/
+        # "Support") stay clean, 7 already drops below the 11px
+        # readability floor once scaled to the page - 6 is the safe cap.
+        return 6
     if kind == "flower_petal":
         return 7
     if kind == "hourglass_diagram":
@@ -300,6 +466,28 @@ def max_nodes_for(kind: str) -> int:
         # (see _layout_spectrum) - more than a handful of positions
         # crowds the one line they all share.
         return 8
+    if kind == "acronym_breakdown":
+        # A single row of fixed-size hexagons (see
+        # _layout_acronym_breakdown) - real acronyms this kind targets
+        # (PEST=4, SWOT=4, SMART=5, PESTEL=6, ADDIE=5) rarely exceed 8
+        # letters; past that, a single-row chain reads as clutter rather
+        # than a quick acronym breakdown.
+        return 8
+    if kind == "radial_flow":
+        # A numbered circle per node, evenly spaced on a growing ring (see
+        # `_layout_radial_flow`) - more nodes only make the ring (and its
+        # canvas) wider, never the per-circle font bigger; confirmed via
+        # `validate_rendered_svg` that 9 circles is the first count whose
+        # label text drops below the 11px readability floor once the
+        # canvas is scaled to fit the page, while 8 stays clean.
+        return 8
+    if kind == "bowtie_diagram":
+        # One shared event + a cause fan + a consequence fan + up to two
+        # barrier stacks (see _layout_bowtie_diagram) - all drawn from the
+        # SAME flat `nodes` list split by `shape_role`/`lane`, so the cap
+        # covers every role combined: 1 event, ~4 causes, ~4 consequences,
+        # ~2+2 barriers is a realistic, still-readable real-world bowtie.
+        return 14
     if kind == "causal_loop":
         # A ring of factors with curved, polarity-labelled arrows between
         # them (see _layout_causal_loop) - the same crowding reasoning
@@ -330,6 +518,71 @@ def max_nodes_for(kind: str) -> int:
         # (<=6-node) panels without opening the door to one sprawling,
         # illegible single circuit.
         return 30
+    if kind == "gauge_chart":
+        # A row of side-by-side semicircular dials (see _layout_gauge_chart)
+        # - same "a single row that grows wider per node" reasoning
+        # progress_rings already documents above, same cap.
+        return 6
+    if kind == "tree_map":
+        # The whole point of a treemap is showing MANY proportional
+        # categories at once, so this earns a higher ceiling than the
+        # generic 9, closer to the SEQUENTIAL_KINDS allowance - a smaller
+        # minority-share tile simply not having room for its OWN label is
+        # the normal, expected treemap convention every real treemap tool
+        # uses (it still shows its own coloured area, plus its name/detail
+        # in the Key table below - see _draw_treemap_tile's own 200px
+        # label-safe-width gate), not a defect this cap needs to avoid.
+        return 16
+    if kind == "stage_gate_process":
+        # A single row that grows wider per node, gates included (see
+        # _layout_stage_gate_process) - same "grows wider per node" reasoning
+        # gears_process/puzzle_pieces already document, same style of cap.
+        return 7
+    if kind == "phased_process":
+        # Phases stack vertically (steps within one phase grow wider), so
+        # this earns a higher ceiling than a single-row kind - closer to the
+        # generic SEQUENTIAL_KINDS allowance, same reasoning tree_map's own
+        # higher-than-generic cap documents for a different shape.
+        return 12
+    if kind == "converging_arrows":
+        # A fixed-width apex fan (see _layout_converging_arrows) - the same
+        # shape bowtie_diagram's own cause-side fan already uses, same cap
+        # reasoning (one result + a realistic number of sources).
+        return 7
+    if kind == "sequence_diagram":
+        # Nodes here are ACTORS/lifelines, not messages - a single row of
+        # actor headers that grows wider per actor, same "grows wider per
+        # node" reasoning gears_process/puzzle_pieces document, tightened
+        # further since more actors also means more criss-crossing message
+        # arrows between them. Messages (edges) are NOT capped here -
+        # max_edges_for's own default (10_000) already applies, since a
+        # realistic exchange between a handful of actors can easily need
+        # more messages than actors.
+        return 5
+    if kind in ("flow_chart", "process", "data_flow_diagram"):
+        # A real, confirmed complaint ("itne bde flow chart ache ni lgte" -
+        # a flowchart this big doesn't look good): the generic SEQUENTIAL_
+        # KINDS ceiling of 14 let a single-file box-and-arrow chain grow to
+        # 10-13 nodes and still ship as ONE diagram, well past where it
+        # reads as clear rather than a wall of boxes - and well past the
+        # point where stage_gate_process/phased_process/converging_arrows/
+        # sequence_diagram (see DIAGRAM_KINDS' own comment on why those
+        # four exist) would have been the better shape. 9 is tight enough
+        # that the model's own consolidation retry (DiagramService) fires,
+        # naming those four kinds as the preferred fix, well before a chain
+        # gets unwieldy - and _linear_chain_split still splits a genuine
+        # pure chain losslessly if the model ships one anyway.
+        # data_flow_diagram shares this same cap, not the generic 14 (a real,
+        # confirmed instance of the identical complaint: a 12-node DFD chain
+        # of large ~260px process circles reads as even MORE of "a wall of
+        # boxes" than a flow_chart would at the same node count, since each
+        # DFD node is physically bigger - see _layout_dfd/_DFD_PROCESS_R).
+        # DFD has no stage_gate_process-style alternate shape to switch to
+        # (its own entity/store/process typing is a distinct notation, not a
+        # generic sequential chain), so only the split path applies to it -
+        # see _LINEAR_SPLITTABLE_KINDS, which _layout_dfd's own "deliberately
+        # linear, never branching" contract makes provably safe to extend to.
+        return 9
     if kind in SEQUENTIAL_KINDS:
         return 14
     return 9
@@ -357,7 +610,7 @@ def max_edges_for(kind: str, node_count: int) -> int:
     this function's own module-level comment for why only these three
     kinds get one. `node_count` is the number of LABELLED nodes (same
     convention `max_nodes_for`'s own caller already uses), not `len(nodes)`."""
-    if kind in ("concept_map", "er_diagram", "network_mesh"):
+    if kind in ("concept_map", "er_diagram", "network_mesh", "flow_network", "radial_flow"):
         return max(6, round(node_count * 1.5))
     return 10_000  # effectively unbounded - this kind's own shape already bounds it
 
@@ -442,6 +695,18 @@ class DiagramNode(BaseModel):
     # architecture_diagram: "container" = a grouping box (an AWS account, a
     #   VPC, an application tier) that visually holds its own children -
     #   see `parent_id`. "" (default) = a real leaf component.
+    # stage_gate_process: "gate" = a checkpoint/validation diamond between
+    #   two stages (e.g. "Review passes?", "Schema valid?") - drawn smaller
+    #   and in a distinct accent colour from an ordinary stage, the same
+    #   "this one node is a decision, not a step" distinction flow_chart's
+    #   own diamond already draws. "" (default) = an ordinary stage box.
+    # converging_arrows: "result" = the single shared outcome every other
+    #   node funnels into - at most one per diagram; "" (default) = a
+    #   source/approach/cause feeding that result. No node tagged "result"
+    #   falls back to treating the LAST node in `nodes` as the result (the
+    #   same "never a hard failure" fallback architecture_diagram's own
+    #   `parent_id` cycle-handling already follows), so a model that forgets
+    #   the tag still gets a sensible diagram rather than none at all.
     shape_role: str = ""
     # er_diagram only, and only meaningful when shape_role == "attribute":
     # the id of the entity/relationship node this attribute belongs to -
@@ -467,6 +732,12 @@ class DiagramNode(BaseModel):
     # just one circuit per "lane" instead of one actor's column. A blank
     # lane on every node (the common single-circuit case - nothing being
     # compared) draws one plain, unpanelled circuit with no header.
+    # phased_process: which PHASE (e.g. "Design", "Build", "Launch") this
+    # step belongs to - phases stack top to bottom in the order first seen
+    # across `nodes`, and a phase's own steps run left to right in that same
+    # `nodes` order, the SAME "first-seen order across nodes" convention
+    # swimlane/circuit_schematic already use for their own groupings, just
+    # stacked vertically instead of side by side.
     lane: str = ""
     # Edit Visuals (flowchart editor) - flow_chart/process only. "" (default)
     # keeps diagram_renderer.role_of()'s existing in/out-degree + label-text
@@ -524,6 +795,17 @@ class DiagramNode(BaseModel):
     # a ranked_bars node sorted last) rather than silently drawing a
     # confident-looking 0. Ignored by
     # every other kind.
+    # quadrant_bubble_chart only: this item's real position along the
+    # DiagramSpec.matrix_x_label/matrix_y_label axes, 0 (the low end) to 100
+    # (the high end) - same "a number has no honest place in `label`"
+    # reasoning `value_pct` below already uses for its own kinds. None (not
+    # 0.0) when a position genuinely wasn't given, so the renderer can tell
+    # "plot this at 0" from "skip this item" the same way `value_pct`
+    # already does. `value_pct` doubles as this item's bubble SIZE for this
+    # kind (0-100, optional - a blank size falls back to one uniform
+    # radius). Ignored by every other kind.
+    x_pct: float | None = None
+    y_pct: float | None = None
     value_pct: float | None = None
     # comparison only: a short criterion-name -> value mapping - the
     # structured columns this node's own column fills in the comparison
@@ -539,6 +821,11 @@ class DiagramNode(BaseModel):
     # comparison rendered as a grid of text-paragraph cards instead of a
     # real table). Ignored by every other kind.
     properties: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_nulls(cls, data: Any) -> Any:
+        return _coerce_null_strings_to_default(cls, data)
 
 
 class DiagramEdge(BaseModel):
@@ -568,6 +855,25 @@ class DiagramEdge(BaseModel):
     # unrecognised tag. See app.render.diagram_renderer._parse_circuit_
     # component for the exact parsing rule.
     label: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_nulls(cls, data: Any) -> Any:
+        return _coerce_null_strings_to_default(cls, data)
+
+
+class DecisionCriterion(BaseModel):
+    """One scored column of a `decision_matrix` - see
+    `DiagramSpec.decision_criteria`. `weight` is relative, not a strict
+    percentage (e.g. 40/30/30 and 4/3/3 score identically) - the renderer
+    normalises every criterion's weight by their sum before computing each
+    option's weighted total, so a model never has to pre-normalise its own
+    weights to add up to 100."""
+
+    model_config = _AI
+
+    name: str = ""
+    weight: float = 1.0
 
 
 # --- graph/chart (kind == "graph") -------------------------------------------
@@ -958,6 +1264,22 @@ class DiagramSpec(BaseModel):
     # `_edge_label`, `_anchored_label`) - see render_diagram_svg's own
     # comment for exactly which kinds that covers today.
     label_scale: float = 1.0
+    # Course-level style-diversity fix (see app.services.diagram_style_
+    # diversity's own module docstring): "" (the default) means "pick the
+    # usual deterministic, content-hash-based style" - unchanged behaviour
+    # for a spec built directly (a test, the editor) without going through
+    # that pass. Only ever set by DiagramService.generate_for_block, right
+    # after a flow_chart/process/smart_art spec is generated, when this
+    # course has already used this diagram's own naturally-picked style on
+    # an EARLIER same-kind diagram - never touched for a diagram whose style
+    # is forced for correctness (a genuine decision/branch flow_chart, or a
+    # smart_art with under 4 nodes), and ignored by the renderer itself
+    # (`_flow_chart_style`/`_smart_art_style`) unless it names one of that
+    # kind's own real, currently-eligible styles - a stale or foreign value
+    # here (e.g. after an edit changed node count below a style's own
+    # minimum) silently falls back to the usual hash-based pick rather than
+    # ever being treated as authoritative.
+    style_override: str = ""
     nodes: list[DiagramNode] = Field(default_factory=list)
     edges: list[DiagramEdge] = Field(default_factory=list)
     # Only used when kind == "schematic": either a flat `shapes` list (one
@@ -1030,6 +1352,16 @@ class DiagramSpec(BaseModel):
     # override it deterministically.
     generation_strategy: str = ""
     entities: list[VisualEntity] = Field(default_factory=list)
+    # Only meaningful for representation == "data_structure". One of
+    # "stack"/"queue"/"deque"/"list" (free text, not a strict enum - a blank
+    # default is a safe "unspecified/ambiguous", not an error). Diagram-
+    # correctness audit: `_render_data_structure` used to label every
+    # structure's two ends "FRONT"/"TOP" unconditionally - factually wrong
+    # for a stack, which has no "front" at all (LIFO, one active end only).
+    # This field lets the renderer show the terminology that actually
+    # matches what's being depicted instead of guessing from entity order
+    # alone, which can't distinguish a stack from a queue.
+    structure_kind: str = ""
     # Only meaningful for representation == "process"/"sequence"/"pipeline".
     steps: list[VisualStep] = Field(default_factory=list)
     # Only meaningful for representation == "state_machine". Named
@@ -1086,10 +1418,27 @@ class DiagramSpec(BaseModel):
     # (e.g. "Introvert" / "Extrovert", "Acidic" / "Basic") - `matrix_x_label`
     # doubles as the spectrum's own short title drawn above the bar when
     # set. `matrix_y_*` fields are unused by spectrum.
+    # Also reused by "quadrant_bubble_chart" (only meaningful for that
+    # kind): `matrix_x_label`/`matrix_y_label` title each axis (e.g.
+    # "Effort" / "Impact"), `matrix_x_low`/`matrix_x_high`/`matrix_y_low`/
+    # `matrix_y_high` label each axis's two ends (e.g. "Low" / "High") -
+    # every item's own real position along those axes is its own
+    # `DiagramNode.x_pct`/`y_pct`, not these.
     matrix_x_low: str = ""
     matrix_x_high: str = ""
     matrix_y_low: str = ""
     matrix_y_high: str = ""
+
+    # --- decision_matrix (only meaningful for kind == "decision_matrix") ---
+    # The scored columns - each option (a labelled `DiagramNode`) fills in
+    # its own score 0-10 for every criterion named here via
+    # `DiagramNode.properties[criterion.name]` (the SAME `properties`
+    # dict-column reuse convention `comparison`'s own docstring already
+    # documents), so no new per-node field was needed. A missing/
+    # unparseable score defaults to 5 (the neutral midpoint) rather than 0 -
+    # never let one blank cell silently tank an otherwise-strong option's
+    # weighted total.
+    decision_criteria: list[DecisionCriterion] = Field(default_factory=list)
 
     # --- balance_comparison (only meaningful for kind == "balance_comparison") --
     # Headers for the two columns (e.g. "Cost" / "Value", "Cons" / "Pros") -
@@ -1166,16 +1515,71 @@ class DiagramSpec(BaseModel):
         # that many text labels); a relationship/structural kind keeps the
         # original, tighter cap.
         max_nodes = max_nodes_for(kind)
+        if kind in ("flow_chart", "process") and len(labelled) > max_nodes:
+            # The tightened 9-node cap above exists for a single-file,
+            # same-shaped box chain (see max_nodes_for's own "itne bde flow
+            # chart ache ni lgte" comment) - it was never meant to reject a
+            # genuinely BRANCHING procedure (a real decision diamond with
+            # more than one real outgoing path), which already reads as
+            # structurally varied rather than a monotonous wall of boxes,
+            # and which app.render.diagram_renderer's own decision-diamond
+            # layout renders correctly well past 9 nodes (confirmed: a
+            # hand-built 14-node spec - an 8-step deployment chain plus a
+            # branched canary-rollout decision subflow, the exact real
+            # case this fixes - rendered cleanly with 0 QA issues).
+            # _linear_chain_split (DiagramService) can't rescue a branching
+            # chain either (its own docstring explicitly refuses to touch
+            # one), so without this exception, ANY branching flow_chart/
+            # process over 9 nodes was unconditionally withheld no matter
+            # how cleanly it would have actually rendered - this specific
+            # block stayed permanently blank across every retry attempt.
+            # Allow the looser, original SEQUENTIAL_KINDS ceiling instead,
+            # but ONLY when a real branch justifies it - a long PLAIN chain
+            # that merely exceeds 9 nodes still correctly fails below and
+            # gets the consolidation retry / lossless split it always has.
+            node_ids = [n.id for n in labelled]
+            has_real_branch = len(set(node_ids)) == len(node_ids) and any(
+                sum(1 for e in self.edges if e.source == nid) > 1 for nid in node_ids
+            )
+            if has_real_branch:
+                max_nodes = max(max_nodes, 14)  # the generic SEQUENTIAL_KINDS ceiling (see max_nodes_for)
         if not (2 <= len(labelled) <= max_nodes):
             return False
         if kind == "concept_map":
             has_labelled_edge = any(e.label.strip() for e in self.edges)
             return bool(self.edges) and (has_labelled_edge or len(labelled) >= 3)
-        if kind in ("er_diagram", "data_flow_diagram", "circuit_schematic"):
-            # A relationship/data-flow/circuit diagram is exactly its
-            # connections - a bare list of entities, processes or junctions
-            # with nothing wiring them together isn't one, the same
-            # reasoning concept_map already uses above.
+        if kind == "data_flow_diagram":
+            # app.render.diagram_renderer._layout_dfd draws one arrow
+            # between every CONSECUTIVE pair of labelled nodes, purely by
+            # their position in `nodes` - it never looks at which nodes an
+            # edge actually names. A real, confirmed bug this surfaced: a
+            # model-authored spec with a genuine branch (one node with
+            # several children, e.g. "decoding strategies" -> each of
+            # "greedy"/"temperature"/"top-k"/...) still rendered as one
+            # straight vertical chain, silently inventing a false arrow
+            # between two sibling children that were never actually
+            # connected. Requiring the edge set to be EXACTLY the
+            # consecutive-pair chain (same reasoning DiagramService.
+            # _linear_chain_split already applies before splitting one) is
+            # the only way to guarantee what gets drawn is what the model
+            # actually said was connected - anything else (a real branch, a
+            # missing link, an edge between non-adjacent nodes) now fails
+            # usability instead of silently mis-rendering, giving the model
+            # a retry chance to restructure into one genuine linear
+            # narrative or pick a relationship-capable kind instead.
+            if not self.edges:
+                return False
+            ids = [n.id for n in labelled]
+            if len(set(ids)) != len(ids) or not all(ids):
+                return False
+            required_pairs = [(ids[i], ids[i + 1]) for i in range(len(ids) - 1)]
+            edge_pairs = [(e.source, e.target) for e in self.edges]
+            return len(edge_pairs) == len(required_pairs) and set(edge_pairs) == set(required_pairs)
+        if kind in ("er_diagram", "circuit_schematic"):
+            # A relationship/circuit diagram is exactly its connections - a
+            # bare list of entities/junctions with nothing wiring them
+            # together isn't one, the same reasoning concept_map already
+            # uses above.
             return bool(self.edges)
         if kind == "swimlane":
             # The whole point is showing work crossing roles/actors - at
@@ -1202,10 +1606,87 @@ class DiagramSpec(BaseModel):
             has_container = any(n.shape_role.strip().lower() == "container" for n in self.nodes)
             has_nested_child = any(n.parent_id.strip() for n in self.nodes)
             return has_container and has_nested_child
-        if kind in ("feedback_loop_process", "causal_loop"):
-            # Both kinds are defined by their edges (the loop-back step for
-            # feedback_loop_process, the causal links for causal_loop) -
-            # the same "a relationship IS its connections" reasoning
-            # concept_map/er_diagram/data_flow_diagram already use above.
+        if kind == "bowtie_diagram":
+            # The whole point is a cause -> event -> consequence shape -
+            # at least one of each, same "don't fake a shape the data
+            # doesn't have" reasoning iceberg/architecture_diagram already
+            # apply above. Barriers are optional (a real bowtie can be
+            # drawn before anyone has identified its controls yet).
+            # Real, confirmed bug: this originally accepted a cause plus a
+            # bare "event" tag alone (no consequence, explicit or implicit)
+            # as usable - a cause feeding an event that goes nowhere isn't
+            # the bowtie shape at all, just half of one. Needs an actual
+            # consequence, explicit or (per _bowtie_role's own default)
+            # implicit in any node that isn't tagged cause/barrier/event.
+            roles = [n.shape_role.strip().lower() for n in labelled]
+            return "cause" in roles and (
+                "consequence" in roles
+                or len(labelled) - roles.count("cause") - roles.count("barrier") - roles.count("event") > 0
+            )
+        if kind in ("feedback_loop_process", "causal_loop", "sankey_flow"):
+            # Both pre-existing kinds are defined by their edges (the
+            # loop-back step for feedback_loop_process, the causal links
+            # for causal_loop) - the same "a relationship IS its
+            # connections" reasoning concept_map/er_diagram/
+            # data_flow_diagram already use above. sankey_flow joins them
+            # for the same reason: the flow bands themselves ARE the
+            # content - a bare list of nodes with nothing flowing between
+            # them isn't a sankey diagram at all.
+            return bool(self.edges)
+        if kind == "raci_matrix":
+            # The whole point is role x task responsibility - at least one
+            # node needs real `properties` columns (the role assignments),
+            # same "don't fake a shape the data doesn't have" reasoning
+            # concept_map/swimlane already apply above.
+            return any(n.properties for n in labelled)
+        if kind == "decision_matrix":
+            # Needs real weighted criteria to score against - a plain list
+            # of options with nothing to score them on isn't a decision
+            # matrix, just `smart_art`.
+            return len(self.decision_criteria) >= 2
+        if kind == "quadrant_bubble_chart":
+            # Needs real plotted positions - at least 2 items actually
+            # placed on the field, same reasoning iceberg/architecture_
+            # diagram already apply above.
+            return sum(1 for n in labelled if n.x_pct is not None and n.y_pct is not None) >= 2
+        if kind == "kanban_board":
+            # The whole point is work crossing workflow STAGES - at least 2
+            # distinct columns, same reasoning swimlane already uses above.
+            lanes = {n.lane.strip() for n in self.nodes if n.lane.strip()}
+            return len(lanes) >= 2
+        if kind == "gauge_chart":
+            # A gauge with no actual reading is just an unlabelled dial -
+            # needs at least one real value_pct.
+            return any(n.value_pct is not None for n in labelled)
+        if kind == "tree_map":
+            # Needs at least one real proportion to size tiles by - a bare
+            # list with no value_pct at all isn't a treemap, just
+            # `smart_art`.
+            return any(n.value_pct is not None for n in labelled)
+        if kind == "phased_process":
+            # The whole point is grouping steps into multiple PHASES - at
+            # least 2 distinct phases, same "don't fake a shape the data
+            # doesn't have" reasoning swimlane/kanban_board already apply
+            # above (a single phase is just `process`/`flow_chart`).
+            lanes = {n.lane.strip() for n in labelled if n.lane.strip()}
+            return len(lanes) >= 2
+        if kind in ("flow_network", "radial_flow"):
+            # The whole point of both is showing real connections (a
+            # genuine branch/merge/loop-back) - a bare list of nodes with
+            # nothing wiring them together isn't either, same "a
+            # relationship IS its connections" reasoning concept_map/
+            # er_diagram/network_mesh already use above.
+            return bool(self.edges)
+        if kind == "sequence_diagram":
+            # Nodes are ACTORS/lifelines; edges are time-ordered messages
+            # between them, in list order - needs at least 2 actors (already
+            # covered by the generic 2..max_nodes check above) and at least
+            # 1 real message, same "a relationship IS its connections"
+            # reasoning concept_map/er_diagram already apply above.
             return bool(self.edges)
         return True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_nulls(cls, data: Any) -> Any:
+        return _coerce_null_strings_to_default(cls, data)

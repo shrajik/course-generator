@@ -597,15 +597,26 @@ html,body{{margin:0;padding:0;background:transparent;}}
             BytesIO(image_bytes), _emu(block.layout.x), _emu(block.layout.y), _emu(width_px), _emu(height_px)
         )
         caption = content.get("caption")
-        if caption:
+        figure_number = block.meta.figure_number
+        if caption or figure_number:
             caption_top = block.layout.y + height_px + 4
             cap_box = slide.shapes.add_textbox(_emu(block.layout.x), _emu(caption_top), _emu(width_px), _emu(20))
             cap_para = cap_box.text_frame.paragraphs[0]
-            cap_para.text = caption
             cap_para.alignment = PP_ALIGN.CENTER
-            run = cap_para.runs[0] if cap_para.runs else cap_para.add_run()
-            run.font.italic = True
-            run.font.size = Pt(11)
+            # Bold "Figure N" lead-in as its own run, matching the PDF
+            # export's .figure-label treatment, followed by the caption text
+            # (if any) as a separate, non-bold run in the same paragraph.
+            if figure_number:
+                label_run = cap_para.add_run()
+                label_run.text = f"Figure {figure_number}" + (": " if caption else "")
+                label_run.font.italic = True
+                label_run.font.bold = True
+                label_run.font.size = Pt(11)
+            if caption:
+                text_run = cap_para.add_run()
+                text_run.text = caption
+                text_run.font.italic = True
+                text_run.font.size = Pt(11)
 
     # --- slide/page assembly -------------------------------------------------
 

@@ -38,6 +38,7 @@ from app.schemas.research import ChapterResearch
 from app.schemas.review import ChapterReview, ContinuityReport, ReviewIssue, SectionCheck
 from app.schemas.style import StyleGuide
 from app.schemas.template import CourseTemplate
+from app.services import plagiarism_qa
 from app.services.code_execution import CodeExecutionService, get_code_execution_service
 from app.services.memory_service import MemoryService, get_memory_service
 from app.services.openai_service import AIClient, get_ai_client
@@ -176,6 +177,22 @@ class ReviewerAgent:
             blocks, code_execution=self.code_execution, settings=self.settings
         )
         structural_findings = structural_findings + code_cell_findings
+        # Plagiarism / copyright QA (app.services.plagiarism_qa - FRD
+        # FR-QA-01/FR-QA-02/FR-QA-03). Layer 1 (deterministic source-overlap)
+        # runs unconditionally, like code-cell execution above: it depends
+        # only on `blocks`/`research`, never on `review`. Layer 2 (the AI
+        # web-search judgment) is gated behind a successful reviewer call,
+        # same as every other AI-judgment issue added to `review.issues`
+        # elsewhere in this method, and never re-checks a block layer 1
+        # already confirmed bad - see plagiarism_qa's own docstring.
+        plagiarism_flagged, plagiarism_findings = plagiarism_qa.check_source_overlap(blocks, research)
+        structural_findings = structural_findings + plagiarism_findings
+        if reviewer_call_failed is None:
+            review.issues.extend(
+                await plagiarism_qa.check_web_overlap(
+                    blocks, ai=self.ai, settings=self.settings, already_flagged=plagiarism_flagged
+                )
+            )
         if reviewer_call_failed is not None:
             structural_findings.append(reviewer_call_failed)
         for finding in code_cell_findings:

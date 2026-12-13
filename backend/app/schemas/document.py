@@ -64,6 +64,11 @@ class BlockMeta(BaseModel):
     origin: str = "generated"  # generated | edited | inserted | system
     continued: bool = False  # part of a block split across pages
     updated_at: str | None = None
+    # Recomputed fresh by figure_numbering.assign_figure_numbers() on every
+    # DocumentService.load() - never persisted as the source of truth, so an
+    # edit/reorder can never leave a stale number behind. None for any block
+    # that isn't a numbered figure.
+    figure_number: str | None = None
 
 
 class Block(BaseModel):

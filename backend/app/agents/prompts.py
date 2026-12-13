@@ -139,6 +139,10 @@ def source_grounding_guidance(course_input: CourseInput) -> str:
         "- State a fact that comes from a passage only as the passage supports it, and put its "
         "reference in square brackets right after the statement. Never cite a reference that "
         "was not given, and never attach a reference to a claim the passage does not make.\n"
+        "- Write every fact you take from a passage in your own words - never reproduce its "
+        "sentences almost word for word, even with the reference attached. A short, explicitly "
+        "quoted phrase (in quotation marks) is fine when the exact wording itself matters; "
+        "silently lifting a passage's prose is not - this chapter is checked for it.\n"
         "- If the passages do not cover something the chapter needs, say so plainly rather "
         "than inventing details."
     )
@@ -747,7 +751,31 @@ How to produce blocks:
   same plain textbook ring diagram a repeating physics/biology process
   gets. A one-shot (non-repeating) technical procedure still correctly
   gets concept_experience's "process"/"sequence" shape per the paragraph
-  above. Physics, biology, chemistry, math and other non-technical
+  above.
+  When content actually describes SEVERAL (3-5) DISTINCT patterns/variants/
+  approaches side by side - "four different LangChain data-flow patterns",
+  "three caching strategies", "two deployment models" - each with its own
+  short sequence of steps, NEVER chain all of them together end-to-end into
+  one combined diagram just because they share some steps or a common
+  starting point. A real, confirmed case did exactly this: four separate
+  patterns (a plain LLM call, a retrieval-augmented call, an agent choosing
+  a tool, an assisted/parallel call) were concatenated into one single
+  flowchart of 12+ boxes with small inline annotation labels threaded
+  between them - technically one valid chain, but unreadable as one
+  picture and defeating the entire point of showing four distinct patterns
+  (a reader can no longer see where one pattern ends and the next begins).
+  Instead, give each distinct pattern its OWN separate, short image block -
+  every one of concept_experience's "process"/"sequence" cards for a
+  one-shot pattern, or `diagram_kind: cycle` only for the one that
+  genuinely repeats, per the rule above - so each pattern reads as its own
+  compact, immediately scannable picture. Do not force all of them into
+  identical-looking blocks either: a mechanism this image guide documents
+  (process/sequence cards, a short flow_chart, a smart_art list) is free to
+  vary across the set the same way any other pacing choice does, as long as
+  each individual pattern's own shape still fits that pattern (never pick a
+  kind just for variety's sake if it misrepresents what that one pattern
+  actually is - correctness always outranks visual variety).
+  Physics, biology, chemistry, math and other non-technical
   domains never use concept_experience - always use `diagram` for those -
   with exactly one narrow exception: a structure whose whole point is a
   genuine MATHEMATICAL NOTATION hierarchy/relationship/substitution that
@@ -1146,6 +1174,21 @@ How to produce blocks:
     many others, not one central hub (a microservice topology, a social/
     organisational network) - not `radial_mindmap`, which is one hub with
     independent spokes that don't connect to each other.
+  * `diagram_kind: flow_network` for a process/data flow that genuinely
+    BRANCHES, MERGES, or LOOPS BACK - not a single-file chain
+    (`data_flow_diagram`/`flow_chart`/`process`), and not naturally
+    grouped into roles/actors (`swimlane`) - e.g. a request that fans out
+    to several services and a reply that fans back in, a pipeline stage
+    feeding two downstream consumers, a retry that loops back to an
+    earlier stage. Drawn as levelled columns by real dependency depth,
+    with any genuine loop-back shown as its own distinct return arrow -
+    never force this shape into a straight top-to-bottom chain just to
+    fit `data_flow_diagram`.
+  * `diagram_kind: radial_flow` for an ecosystem of interconnected things
+    with NO natural top-to-bottom order and no one central hub (unlike
+    `radial_mindmap`) - things arranged around a ring with directed
+    arrows showing which one feeds which, for an interconnection map that
+    reads as a web, not a procedure.
   * `diagram_kind: decision_tree` for a CASCADE of decisions/questions,
     each branch leading to a further decision or a final outcome (a
     troubleshooting guide, "which option is right for you", eligibility
@@ -1231,6 +1274,95 @@ How to produce blocks:
     factors by magnitude - importance, frequency, a score, a survey result
     (top causes of X, most common reasons for Y) - rather than describing a
     sequence or structure between them.
+  * `diagram_kind: acronym_breakdown` when the content introduces a NAMED
+    acronym where each letter stands for its own word/concept (PEST, SWOT,
+    SMART goals, ADDIE, RACI) - one hexagon per letter, in the acronym's
+    own spelling order. Not `smart_art`/`honeycomb` for this - those have no
+    "this letter stands for this word" pairing baked in.
+  * `diagram_kind: bowtie_diagram` for a real risk-analysis shape: ONE
+    central hazard/risk event, caused by multiple triggers on one side,
+    leading to multiple bad outcomes on the other, with protective
+    controls/barriers in between (an incident review, a safety/compliance
+    risk analysis, "what could go wrong and what stops it"). Not
+    `causal_loop` (a feedback system where effects loop back and drive
+    further causes) or `fishbone` (many cause CATEGORIES funnelling into
+    ONE effect, no consequences/barriers on the other side) - this is
+    specifically the two-sided "causes in, consequences out, barriers
+    guarding both necks" shape.
+  * `diagram_kind: raci_matrix` when the content assigns Responsible/
+    Accountable/Consulted/Informed roles across a set of tasks or
+    decisions (a project's RACI chart, who owns what on a team) - a real
+    role x task grid, not just a list of who does what.
+  * `diagram_kind: decision_matrix` when the content WEIGHS several
+    options against several scored criteria to recommend a winner
+    (choosing between vendors/tools/approaches by scoring cost, quality,
+    speed, etc.) - not `comparison`, which has no weighting or computed
+    winner.
+  * `diagram_kind: quadrant_bubble_chart` when items are placed by their
+    position on TWO continuous axes at once (an effort-vs-impact map, a
+    risk-likelihood matrix, a BCG-style growth-share map) - not `matrix`,
+    which only ever draws 4 fixed cells, never a continuous position.
+  * `diagram_kind: kanban_board` when the content shows work items moving
+    across workflow stages (a task board: To Do / In Progress / Done).
+  * `diagram_kind: sipoc_diagram` when the content maps a process using
+    the classic Suppliers/Inputs/Process/Outputs/Customers structure.
+  * `diagram_kind: value_chain` for a Porter-style value chain: primary
+    activities producing a margin, supported by cross-cutting functions
+    like HR, technology or procurement.
+  * `diagram_kind: gauge_chart` when the content reports one or a few
+    independent metric readings against a target/risk/maturity scale (a
+    KPI dashboard, a risk score, a performance speedometer) - not
+    `progress_rings` (a plain ring, no risk-zone dial) once the brief
+    specifically calls for a dial/gauge look.
+  * `diagram_kind: tree_map` when the content shows many categories'
+    relative size or share of one whole, by AREA (market share by
+    segment, budget allocation, storage usage by file type) - not
+    `pie_wedge`/`donut_segments` (angle-encoded) when area is the more
+    natural reading.
+  * `diagram_kind: sankey_flow` when a quantity flows from one set of
+    sources to another set of destinations and the relative SIZE of each
+    flow matters (traffic sources to outcomes, budget flowing across
+    departments, energy flow).
+  * `diagram_kind: strategy_diamond` for Hambrick & Fredrickson's
+    "strategy diamond" specifically: one central strategic premise (e.g.
+    "Economic Logic") supported by its surrounding elements (Arenas,
+    Differentiators, Vehicles, Staging & Pacing) arranged evenly around
+    it - not `concept_map`/`radial_mindmap` once the brief names this
+    specific framework.
+  * `diagram_kind: stage_gate_process` for a linear procedure that has real
+    CHECKPOINTS between some of its stages (a review, an approval, a
+    validation step that genuinely gates whether the next stage runs) -
+    tag just that node `shape_role: "gate"` and leave every ordinary stage
+    untagged; not plain `flow_chart`, whose one purple decision diamond is
+    for a BRANCH, not a pass-through checkpoint on an otherwise straight
+    line.
+  * `diagram_kind: phased_process` when a longer procedure naturally breaks
+    into a handful of higher-level PHASES (Design -> Build -> Launch;
+    Capture -> Process -> Serve), each phase containing its own few steps -
+    set each node's `lane` to its phase name. This is the usual fix when a
+    single procedure would otherwise need 8+ steps in one flat
+    `flow_chart`/`process` chain - split it into phases here instead of
+    shipping one oversized diagram.
+  * `diagram_kind: converging_arrows` when several genuinely PARALLEL
+    approaches/causes/inputs (not a time sequence - they don't happen one
+    after another) all lead to the SAME single outcome - tag that one
+    outcome node `shape_role: "result"`. Good for "whichever approach you
+    take, it still ends in X".
+  * `diagram_kind: sequence_diagram` for a technical request/response
+    exchange between a FEW named actors/components (a user, a client, a
+    server, a model, a tool) where WHO is talking to WHOM matters as much
+    as the order - the real UML sequence-diagram notation (vertical
+    lifelines, numbered message arrows read top to bottom). `nodes` are the
+    actors; `edges`, in the exact order they happen, are the messages
+    (`label` is the message itself, e.g. "query", "retrieved docs",
+    "response"). Not `flow_chart`, which has only one implicit actor.
+  * When a chapter describes SEVERAL distinct technical patterns/variants
+    that each have their own short call sequence (several LLM-pipeline
+    patterns, several API-integration styles), give each one its own small
+    `sequence_diagram`/`stage_gate_process`/`flow_chart` rather than one
+    combined diagram chaining them all together - see the pacing rule
+    above ("When content actually describes SEVERAL (3-5) DISTINCT
+    patterns...").
   * NEVER `schematic`/`concept_map`/`hierarchy`/`comparison` for a
     coordinate-axis graph or curve - a supply-and-demand curve, a
     distance-time or velocity-time graph, a function's plot, any X-Y
@@ -1312,7 +1444,8 @@ How to produce blocks:
   data_flow_diagram, er_diagram, swimlane, pyramid, funnel, honeycomb,
   puzzle_pieces, gears_process, matrix, radial_mindmap, venn,
   chevron_process, timeline, staircase_process, balance_comparison,
-  nested_circles, network_mesh, decision_tree, fishbone, layered_diagram,
+  nested_circles, network_mesh, flow_network, radial_flow, decision_tree,
+  fishbone, layered_diagram,
   gantt_chart, donut_segments, pie_wedge, wavy_journey_path,
   progress_rings, orbit_diagram, bridge_process, chain_links,
   flower_petal, hourglass_diagram, org_chart, circuit_schematic (real

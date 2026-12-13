@@ -141,6 +141,11 @@ def test_an_invalid_pending_split_payload_is_skipped_not_fatal(storage):
 
 
 def test_one_bad_part_among_several_does_not_block_the_others(storage):
+    """Whole-document block count/order, not page[0] specifically, is what
+    this checks - same reasoning as the multi-part test above: a tall alt
+    style (e.g. `scurve`'s own full-width cards) can legitimately push the
+    inserted part onto the next page once `reflow_document` repaginates,
+    without that meaning the bad part blocked the good one."""
     good_part = _part_spec("n", "A procedure (Part 2 of 3)")
     original = _block_with_pending_splits(pending=[
         {"spec": {"nodes": "not a list"}, "svg_base64": "", "width": 1, "height": 1},
@@ -152,7 +157,10 @@ def test_one_bad_part_among_several_does_not_block_the_others(storage):
 
     assert len(report.inserted) == 1
     assert len(report.skipped) == 1
-    assert len(document.pages[0].blocks) == 2
+    blocks = [block for _, block in document.iter_blocks()]
+    assert len(blocks) == 2
+    assert blocks[0].id == "first_part_block"
+    assert blocks[1].content["spec"]["title"] == "A procedure (Part 2 of 3)"
 
 
 def test_document_is_reflowed_only_when_something_was_actually_inserted(storage, monkeypatch):

@@ -24,6 +24,7 @@ from app.schemas.diagram import DiagramSpec
 from app.schemas.document import Block
 from app.schemas.template import CourseTemplate
 from app.services.concept_qa import DiagramQAResult, evaluate_concept_experience
+from app.services.diagram_content_qa import SOURCE_GROUNDING_UNSUPPORTED
 from app.services.memory_service import MemoryService, get_memory_service
 from app.services.openai_service import AIClient, get_ai_client
 from app.services.quality_framework import visual_qa_finding_entries
@@ -148,8 +149,10 @@ class ConceptVisualService:
         self.memory = memory or get_memory_service()
         self.planner = VisualPlanner(self.ai, self.settings, self.memory)
 
-    async def _check(self, spec: DiagramSpec) -> DiagramQAResult:
-        return await evaluate_concept_experience(spec, ai=self.ai, settings=self.settings)
+    async def _check(self, spec: DiagramSpec, *, source_excerpt: str = "") -> DiagramQAResult:
+        return await evaluate_concept_experience(
+            spec, ai=self.ai, settings=self.settings, source_excerpt=source_excerpt,
+        )
 
     async def _plan_and_prepare(
         self, *, purpose: str, prompt: str, caption: str, course_title: str, block_id: str, qa_feedback: str = "",
@@ -168,6 +171,7 @@ class ConceptVisualService:
         block: Block,
         template: CourseTemplate,
         course_title: str,
+        source_excerpt: str = "",
     ) -> bool:
         content = block.content
         purpose = str(content.get("purpose") or "")
@@ -207,7 +211,7 @@ class ConceptVisualService:
             )
             return False
 
-        result = await self._check(spec)
+        result = await self._check(spec, source_excerpt=source_excerpt)
         if not result.passed:
             log.info(
                 "Concept QA failed for %s (%s) - retrying with targeted feedback",
@@ -222,7 +226,7 @@ class ConceptVisualService:
                 log.warning("Concept visual QA retry failed for %s: %s", block.id, exc)
                 retried = None
             if retried is not None and retried.is_usable():
-                retried_result = await self._check(retried)
+                retried_result = await self._check(retried, source_excerpt=source_excerpt)
                 if len(retried_result.issues) < len(result.issues):
                     spec, result = retried, retried_result
 
@@ -282,6 +286,21 @@ class ConceptVisualService:
                 # without a new AI planning call. See
                 # DocumentService.update_visual_spec.
                 "spec": spec.model_dump(mode="json"),
+                # Split out of the general bucket below, mirroring
+                # `diagram_service.generate_for_block`'s identical split: a
+                # claim the source excerpt doesn't address either way
+                # (ambiguous, not contradicted) is a genuinely different,
+                # less-certain case that must route to `quality_framework`'s
+                # `review_findings` bucket specifically (severity="blocker" +
+                # verification_status="unverified") - see
+                # `SOURCE_GROUNDING_UNSUPPORTED`'s own dispatch in
+                # `quality_framework._visual_qa_source`. A CONFIRMED
+                # contradiction (`contradicts_source_text`/`numeric_
+                # contradicts_source_text`/`identifier_value_contradicts_
+                # source_text`) stays in the general bucket below, same
+                # "ship anyway, flagged major" treatment as every other
+                # content-QA issue here, for the identical reason diagram_
+                # service's own comment on this split gives.
                 "visual_qa_findings": visual_qa_finding_entries(
                     # Carries each issue's own real provenance (quality-
                     # governance follow-up, Phase 3.7) - Layer 1 (structural)
@@ -293,11 +312,20 @@ class ConceptVisualService:
                     # ALL layer-2 - but reading each issue's own flag keeps
                     # this correct even if that contract ever changes.
                     [
-                        (issue.reason, issue.detail, issue.deterministic) for issue in result.issues
+                        (issue.reason, issue.detail, issue.deterministic)
+                        for issue in result.issues
+                        if issue.reason != SOURCE_GROUNDING_UNSUPPORTED
                     ] + ([("replace_image_correction_drift", drift_issue, True)] if drift_issue else [])
                     + ([("replace_image_correction_not_applied", under_correction_issue, True)] if under_correction_issue else [])
                     + ([("concept_complexity_mismatch", complexity_mismatch_issue, True)] if complexity_mismatch_issue else []),
                     resolution="rendered_with_unresolved_issues",
+                ) + visual_qa_finding_entries(
+                    [
+                        (issue.reason, issue.detail, issue.deterministic)
+                        for issue in result.issues
+                        if issue.reason == SOURCE_GROUNDING_UNSUPPORTED
+                    ],
+                    resolution="source_grounding_unsupported",
                 ),
             },
         )

@@ -109,6 +109,7 @@ class AIClient(abc.ABC):
         system: str = "",
         schema: type[BaseModel] | None = None,
         phase: str = "research",
+        purpose: str = "",
         on_event: Callable[[str], None] | None = None,
     ) -> ResearchResult:
         """Gather grounded notes, using web search where the model supports it.
@@ -120,6 +121,15 @@ class AIClient(abc.ABC):
         progress (what it's searching for, which page it's opening) is
         reported to it as short human-readable lines as they happen. When
         not given, behaviour is unchanged - one blocking call.
+
+        `purpose` tags this call in cost/telemetry recording (see `_record`),
+        exactly like `structured()`'s own `purpose` - optional, defaults to
+        a generic `research[fast|deep]` label, so the one pre-existing
+        caller (app.agents.research.ResearchAgent, never passes it) is
+        unaffected. Added so a second caller of this method (app.services.
+        plagiarism_qa's web-search check) can be told apart from the
+        chapter-research phase in telemetry and in tests that count calls
+        by kind (see test_performance.py's own `research_calls` filter).
         """
 
     @abc.abstractmethod
@@ -642,6 +652,7 @@ class OpenAIClient(AIClient):
         system: str = "",
         schema: type[BaseModel] | None = None,
         phase: str = "research",
+        purpose: str = "",
         on_event: Callable[[str], None] | None = None,
     ) -> ResearchResult:
         requested = self.settings.deep_research_model if deep else self.settings.research_model
@@ -774,7 +785,7 @@ class OpenAIClient(AIClient):
         finally:
             self._record(
                 kind="research",
-                purpose=label,
+                purpose=purpose or label,
                 model=model_name,
                 started=started,
                 retries=retries,

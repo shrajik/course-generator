@@ -1937,8 +1937,15 @@ class ImageService:
                 structured_fallback = False
             log.info("Falling back to a raster illustration for %s", block.id)
         elif kind == "concept_experience" and self.settings.enable_concept_experience_visuals:
+            # Diagram-correctness audit fix: `source_excerpt` was already in
+            # scope here (the sibling `diagrams.generate_for_block` call two
+            # lines above already receives it) but was never threaded
+            # through to this pipeline - concept_experience's own QA
+            # (`concept_qa`) had no course text to ground its factual-
+            # correctness check against at all until this fix.
             ok = await self.concept_visuals.generate_for_block(
-                course_id=course_id, block=block, template=template, course_title=course_title
+                course_id=course_id, block=block, template=template, course_title=course_title,
+                source_excerpt=source_excerpt,
             )
             if ok:
                 return True

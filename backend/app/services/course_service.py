@@ -60,6 +60,7 @@ from app.course.document.diagram_splitting import insert_split_diagrams
 from app.course.document.layout import image_generation_failed
 from app.course.document.visual_repair import audit_and_repair_visuals
 from app.services.diagram_diversity import balance_diagram_kinds
+from app.services.diagram_repair import repair_withheld_diagrams
 from app.services.visual_review import VisualReviewService
 from app.course.templates.registry import ensure_template_loaded, load_template
 from app.services.audience_gate import check_audience_compatibility
@@ -1736,8 +1737,29 @@ class CourseService:
                         course_audience=record.input.target_audience,
                         cited_source_titles_by_chapter=cited_source_titles_by_chapter,
                     )
+
+                # Withheld-diagram repair: every diagram/flow-chart/SmartArt
+                # block normal generation withheld (a confirmed quality
+                # rejection, never just "not generated yet") gets one bounded,
+                # explicitly-informed second attempt here, rather than
+                # shipping as a permanent blank gap - see
+                # app.services.diagram_repair's own module docstring for why
+                # this is a genuine correction, not a blind retry.
+                try:
+                    warnings.extend(
+                        await repair_withheld_diagrams(
+                            document, template, images=self.images, course_title=document.course_title,
+                            cited_source_titles_by_chapter=cited_source_titles_by_chapter,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001 - advisory only, never blocks generation
+                    log.warning("Diagram repair pass failed for %s: %s", record.course_id, exc)
+
                 # A failed picture shrinks to a one-line strip, so the pages
-                # need re-flowing then too, not only when something succeeded.
+                # need re-flowing then too, not only when something succeeded
+                # - re-checked AFTER the repair pass above so a now-fixed
+                # block's real (larger) size is what gets laid out, not its
+                # old blank-strip placeholder.
                 if images or any(image_generation_failed(block) for _, block in document.iter_blocks()):
                     reflow_document(document, template)
 

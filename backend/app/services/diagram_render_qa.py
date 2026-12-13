@@ -33,10 +33,14 @@ from app.render.diagram_renderer import (
     STAIRCASE_LABEL_SIZE,
     STANDARD_FLOWCHART_LABEL_SIZE,
     TIMELINE_LABEL_SIZE,
+    _BOWTIE_LABEL_SIZE,
     _BRIDGE_LABEL_SIZE,
     _CHAIN_LABEL_SIZE,
+    _CHEVRON_DIAG_LABEL_SIZE,
     _CIRCUIT_LABEL_SIZE,
+    _CUBE_BAND_DETAIL_SIZE,
     _DFD_LABEL_SIZE,
+    _DISK_DETAIL_SIZE,
     _DONUT_LABEL_SIZE,
     _GEAR_LABEL_SIZE,
     _HONEYCOMB_LABEL_SIZE,
@@ -49,9 +53,21 @@ from app.render.diagram_renderer import (
     _PT_SYMBOL_SIZE,
     _PROGRESS_RING_LABEL_SIZE,
     _PUZZLE_LABEL_SIZE,
+    _PYRAMID_ANNOT_DETAIL_SIZE,
     _RANKED_BAR_LABEL_SIZE,
     _SANS_RATIO,
     _SPECTRUM_LABEL_SIZE,
+    _DECISION_ROW_LABEL_SIZE,
+    _DIAMOND_DETAIL_SIZE,
+    _FUNNEL_DETAIL_SIZE,
+    _KANBAN_DETAIL_SIZE,
+    _RACI_ROW_LABEL_SIZE,
+    _SIPOC_TITLE_SIZE,
+    _VALUE_CHAIN_SUPPORT_LABEL_SIZE,
+    _GATE_LABEL_SIZE,
+    _PHASE_STEP_LABEL_SIZE,
+    _CONVERGE_LABEL_SIZE,
+    _SEQ_LABEL_SIZE,
 )
 from app.schemas.document import CONTENT_WIDTH
 
@@ -873,8 +889,15 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
     # its pill shape renders larger). readability_issues needs the REAL
     # base size each kind actually draws at to judge "too small once
     # scaled", never the old box convention's LABEL_SIZE for any of these.
-    _RING_KINDS = ("cycle", "concept_map", "conceptual", "radial_mindmap", "venn")
-    _STANDARD_FLOWCHART_KINDS = ("flow_chart", "process", "decision_tree", "fishbone", "layered_diagram")
+    # radial_flow now renders as a numbered-circle ring (`_circle_node`,
+    # the same helper `cycle` uses - see diagram_renderer._layout_
+    # radial_flow's own docstring on why it moved off its old fixed-box
+    # look), so it shares this bucket's floor too; flow_network draws
+    # through `_node_block` at the module default LABEL_SIZE, so it needs
+    # no entry here - same "no dedicated entry needed" reasoning iceberg/
+    # feedback_loop_process/input_process_output already document below.
+    _RING_KINDS = ("cycle", "concept_map", "conceptual", "radial_mindmap", "venn", "radial_flow")
+    _STANDARD_FLOWCHART_KINDS = ("flow_chart", "process", "decision_tree", "fishbone")
     if kind in _RING_KINDS or kind == "er_diagram":
         # er_diagram mixes `_node_block` entity boxes with `_draw_attribute_
         # oval`'s smaller attribute ovals (also sized at RING_LABEL_SIZE - a
@@ -898,12 +921,33 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         label_base_size = _DFD_LABEL_SIZE
     elif kind in _STANDARD_FLOWCHART_KINDS:
         label_base_size = STANDARD_FLOWCHART_LABEL_SIZE
+    elif kind == "layered_diagram":
+        # Two styles (see diagram_renderer._layered_diagram_style):
+        # `_layout_layered_bands` draws labels at STANDARD_FLOWCHART_LABEL_
+        # SIZE=19.0; `_layout_layered_disks` draws its smaller detail text
+        # at _DISK_DETAIL_SIZE=14.5. The smaller of the two is the
+        # conservative floor - the same "register the smallest size this
+        # kind actually draws" rule the er_diagram/data_flow_diagram
+        # branches above already use.
+        label_base_size = _DISK_DETAIL_SIZE
     elif kind == "chevron_process":
-        label_base_size = CHEVRON_LABEL_SIZE
+        # Two styles (see diagram_renderer._chevron_process_style):
+        # `_layout_chevron_process` draws its labels at CHEVRON_LABEL_
+        # SIZE=19.0; `_layout_chevron_diagonal` draws its own label at the
+        # smaller _CHEVRON_DIAG_LABEL_SIZE=17.0. The smaller of the two is
+        # the conservative floor, same rule as every other dual-style kind
+        # above.
+        label_base_size = _CHEVRON_DIAG_LABEL_SIZE
     elif kind == "timeline":
         label_base_size = TIMELINE_LABEL_SIZE
     elif kind == "staircase_process":
-        label_base_size = STAIRCASE_LABEL_SIZE
+        # Two styles (see diagram_renderer._staircase_process_style):
+        # `_layout_staircase_process` draws its labels at STAIRCASE_LABEL_
+        # SIZE=19.0; `_layout_staircase_cubes` draws its smaller detail
+        # text at _CUBE_BAND_DETAIL_SIZE=15.0. The smaller of the two is
+        # the conservative floor - same "register the smallest size this
+        # kind actually draws" rule layered_diagram's own branch above uses.
+        label_base_size = _CUBE_BAND_DETAIL_SIZE
     elif kind == "balance_comparison":
         label_base_size = BALANCE_LABEL_SIZE
     elif kind == "nested_circles":
@@ -948,6 +992,65 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         label_base_size = _CIRCUIT_LABEL_SIZE
     elif kind == "periodic_table":
         label_base_size = _PT_SYMBOL_SIZE
+    elif kind == "bowtie_diagram":
+        label_base_size = _BOWTIE_LABEL_SIZE
+    elif kind == "raci_matrix":
+        label_base_size = _RACI_ROW_LABEL_SIZE
+    elif kind == "decision_matrix":
+        label_base_size = _DECISION_ROW_LABEL_SIZE
+    elif kind == "kanban_board":
+        label_base_size = _KANBAN_DETAIL_SIZE
+    elif kind == "sipoc_diagram":
+        label_base_size = _SIPOC_TITLE_SIZE
+    elif kind == "value_chain":
+        label_base_size = _VALUE_CHAIN_SUPPORT_LABEL_SIZE
+    elif kind == "funnel":
+        # Two styles (see diagram_renderer._funnel_style): the plain
+        # trapezoid stack draws its label at _PYRAMID_LABEL_SIZE=19.0;
+        # `_layout_funnel_swimlane` draws its own smaller detail text at
+        # _FUNNEL_DETAIL_SIZE=15.0. The smaller of the two is the
+        # conservative floor, same rule as every other dual-style kind
+        # above.
+        label_base_size = _FUNNEL_DETAIL_SIZE
+    elif kind == "strategy_diamond":
+        # The hub's own fitted label (base_size=18.0, see _layout_
+        # strategy_diamond) is bigger than each satellite's own caption
+        # (_DIAMOND_DETAIL_SIZE=15.0) - the smaller of the two is the
+        # conservative floor, same rule as every other multi-size kind
+        # above.
+        label_base_size = _DIAMOND_DETAIL_SIZE
+    elif kind == "pyramid":
+        # Two styles (see diagram_renderer._pyramid_style):
+        # `_layout_pyramid` draws its label at _PYRAMID_LABEL_SIZE=19.0;
+        # `_layout_pyramid_annotated` draws its own caption at the smaller
+        # _PYRAMID_ANNOT_DETAIL_SIZE=15.0. The smaller of the two is the
+        # conservative floor, same rule as every other dual-style kind
+        # above.
+        label_base_size = _PYRAMID_ANNOT_DETAIL_SIZE
+    elif kind == "stage_gate_process":
+        # An ordinary stage box draws through `_node_block` at the generic
+        # LABEL_SIZE=19.0; a gate diamond draws its own smaller
+        # _GATE_LABEL_SIZE=15.0 - the smaller of the two is the
+        # conservative floor, same rule as every other dual-size kind
+        # above.
+        label_base_size = _GATE_LABEL_SIZE
+    elif kind == "phased_process":
+        label_base_size = _PHASE_STEP_LABEL_SIZE
+    elif kind == "converging_arrows":
+        # A source draws through `_node_block` at the generic
+        # LABEL_SIZE=19.0; the shared result draws its own
+        # _CONVERGE_LABEL_SIZE+2.0=17.0 - the smaller of the two
+        # (_CONVERGE_LABEL_SIZE itself, 15.0) is the conservative floor,
+        # same rule as every other dual-size kind above.
+        label_base_size = _CONVERGE_LABEL_SIZE
+    elif kind == "sequence_diagram":
+        # An actor's own label is the meaningful content here
+        # (_SEQ_LABEL_SIZE=15.0) - the small numbered badge on each message
+        # arrow is a position marker, not real content, same "a numbered
+        # badge isn't the kind's own floor" reasoning bridge_process/
+        # gears_process's own circled step numbers already aren't checked
+        # against either.
+        label_base_size = _SEQ_LABEL_SIZE
     else:
         # iceberg/feedback_loop_process/input_process_output all draw
         # their node content through `_node_block` at LABEL_SIZE, same as
@@ -956,7 +1059,18 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
     issues: list[RenderQAIssue] = [
         *text_overflow_issues(root),
         *readability_issues(canvas_w, base_font_size=label_base_size),
-        *occupancy_issues(root, canvas_w, canvas_h),
+        # sequence_diagram joins this exemption for a structural reason no
+        # other kind has: `occupancy_ratio` only measures the bounding box
+        # of `class="diagram-box"` elements, but this kind's own boxes (the
+        # actor headers) legitimately sit in one thin strip at the very
+        # top - the real content underneath (the dashed lifelines, the
+        # numbered message arrows, the Key table) is just as real as any
+        # other kind's, it simply isn't drawn as a "diagram-box" rect (a
+        # lifeline is a line, not a node). A real, confirmed case: a clean,
+        # correctly laid out 4-actor/6-message sequence diagram still
+        # measured under MIN_OCCUPANCY purely because its 4 small actor
+        # boxes occupy a thin band relative to the full canvas height.
+        *([] if kind == "sequence_diagram" else occupancy_issues(root, canvas_w, canvas_h)),
         *shared_segment_issues(root),
         # Gated to the wheel-style kinds this fix actually targeted and
         # verified (concept_map/conceptual) - a broader rollout surfaced a
@@ -992,8 +1106,11 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         # gantt_chart's tick gridlines are DESIGNED to run collinear with
         # (behind) every task bar in their column - that's the standard
         # Gantt reference-grid convention, not a connector drifting along
-        # an unrelated node's border.
-        *(border_collinear_issues(root) if kind != "gantt_chart" else []),
+        # an unrelated node's border. quadrant_bubble_chart joins it for the
+        # same reason: its axis-cross and 25/75% gridlines (_layout_
+        # quadrant_bubble_chart) are a background reference grid every
+        # bubble legitimately sits on top of, not a connector.
+        *(border_collinear_issues(root) if kind not in ("gantt_chart", "quadrant_bubble_chart") else []),
         # network_mesh draws genuinely undirected connections - plain,
         # 65%-opacity lines/curves, never an arrowhead marker (see
         # _layout_network_mesh) - so even a close landing there is a much
@@ -1056,9 +1173,25 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
     # shared point - an unavoidable, structural property of a
     # radiates-from-one-centre shape family, not a real collision between
     # two things that are supposed to stay apart.
+    # tree_map joins them for the same reason as nested_circles: a child
+    # tile (via `DiagramNode.parent_id`, see `_layout_tree_map`/
+    # `_slice_treemap`) is DELIBERATELY sliced out of, and drawn entirely
+    # inside, its own parent's rectangle - the whole point of a treemap's
+    # nesting, not two unrelated tiles colliding.
+    # chevron_process joins for the same reason as donut_segments/pie_
+    # wedge/flower_petal just above: its "diagonal" alt style (see
+    # diagram_renderer._layout_chevron_diagonal) draws each band as a
+    # slanted parallelogram, placed to visually touch the next one along
+    # their shared diagonal edge - an axis-aligned bounding box is always
+    # wider than a slanted shape's own true outline, so even two bands that
+    # only touch (never truly overlap) register overlapping BBOXES purely
+    # from the slant, a structural property of this shape family, not a
+    # real collision. Its other style (`_layout_chevron_process`'s own
+    # notched arrows) already keeps its own boxes genuinely apart via
+    # `_CHEVRON_GAP`, so this exemption never hides a real bug there.
     _OVERLAP_EXEMPT_KINDS = (
         "venn", "nested_circles", "honeycomb", "chain_links",
-        "donut_segments", "pie_wedge", "flower_petal",
+        "donut_segments", "pie_wedge", "flower_petal", "tree_map", "chevron_process",
     )
     if kind not in _OVERLAP_EXEMPT_KINDS:
         for i, a in enumerate(nodes):
@@ -1083,9 +1216,20 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
     # documents just above - every one of their own `<path>` node shapes
     # meets every other one exactly at that shared centre, which an
     # edge-vs-node containment check can't tell apart from a real
-    # connector straying into an unrelated node.
+    # connector straying into an unrelated node. bowtie_diagram joins for
+    # yet another distinct, also-legitimate reason: its single shared
+    # trunk line (see _layout_bowtie_diagram) is DELIBERATELY drawn to run
+    # straight through every barrier box in its row - a barrier gating the
+    # one path between the cause funnel and the event is the entire visual
+    # point of that shape, not a connector straying into an unrelated node.
+    # quadrant_bubble_chart joins for the same reason gantt_chart does just
+    # above: its axis-cross/gridlines (_layout_quadrant_bubble_chart) are a
+    # background reference grid every bubble is DESIGNED to sit on top of.
     node_shapes = _node_shapes(root)
-    if kind not in ("gantt_chart", "bridge_process", "donut_segments", "pie_wedge", "flower_petal"):
+    if kind not in (
+        "gantt_chart", "bridge_process", "donut_segments", "pie_wedge", "flower_petal", "bowtie_diagram",
+        "quadrant_bubble_chart",
+    ):
         for edge in edges:
             for p0, p1 in zip(edge, edge[1:]):
                 samples = _sample_segment(p0, p1)

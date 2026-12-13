@@ -162,14 +162,6 @@ def _cover_page(
         ),
         Block(
             id=new_block_id(),
-            type=BlockType.DIVIDER,
-            content={},
-            style=BlockStyle(border_color=theme.accent_color, border_width=3),
-            layout=BlockLayout(x=64, width=120, height=6),
-            meta=BlockMeta(origin="system", section_key="cover"),
-        ),
-        Block(
-            id=new_block_id(),
             type=BlockType.PARAGRAPH,
             content={
                 "text": f"Audience: {blueprint.audience}\n"
@@ -198,10 +190,6 @@ def _cover_page(
             )
         )
     _stack(blocks, start_y=260.0, gap=22.0)
-    # The divider is a thin rule - keep it thin regardless of the estimator.
-    for block in blocks:
-        if block.type is BlockType.DIVIDER:
-            block.layout.height = 6.0
     return Page(
         id=page_id(1),
         page_number=1,

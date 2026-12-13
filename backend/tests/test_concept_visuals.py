@@ -344,6 +344,26 @@ class TestConceptExperienceRenderer:
         assert "class Car" in html
         assert "cev-technical" in html
 
+    def test_a_long_technical_signature_wraps_instead_of_clipping(self):
+        """Real, confirmed bug: `.cev-technical` used to be `white-space:
+        nowrap` with `overflow-x:auto` - a scrollbar safety net that does
+        nothing in a static PDF/print export (no scrolling there), so a
+        signature too wide for the card simply bled off the edge, visibly
+        clipped mid-word in the exported PDF. `white-space:nowrap` must be
+        gone so the browser can wrap at the signature's own `->` spaces
+        instead of forcing it onto one unbreakable line."""
+        spec = _good_metaphor_spec(
+            technical_signature=(
+                "input -> tokenize -> assemble_prompt -> prefill(KV) -> decode(autoregressive) -> detokenize"
+            ),
+        )
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        compact = html.replace(" ", "").replace("\n", "")
+        technical_rule = re.search(r"\.cev-technical\{([^}]*)\}", compact)
+        assert technical_rule is not None
+        assert "white-space:nowrap" not in technical_rule.group(1)
+        assert "detokenize" in html
+
     def test_flow_cue_shows_class_to_object_direction(self):
         html = render_concept_experience_html(_java_class_and_object_spec(), TemplateTheme()).decode("utf-8")
         assert "new Car(...)" in html
@@ -1250,8 +1270,31 @@ class TestConceptMapRealBrowserGeometry:
             # angle (-90deg = 12 o'clock, clockwise - see
             # _concept_map_satellite_angles) so it increases monotonically
             # with satellite index instead of wrapping at +-180deg.
+            #
+            # The tiny `+ 1e-3` below (confirmed via direct measurement, not
+            # a guess - see this test's own investigation) fixes a real but
+            # harmless floating-point tie at exactly the 12-o'clock
+            # satellite: real-browser geometry for a pentagon (n=5) measured
+            # that satellite's centre at (cx=341.0, hub cx=341.00001525...)
+            # - sub-pixel noise from `getBoundingClientRect` on the hub's
+            # own (differently-shaped, differently-rounded) circle, not the
+            # renderer's declared geometry, which places every satellite at
+            # an EXACT multiple of 360/count degrees. That ~1.5e-5px offset
+            # puts this satellite's raw_deg at -90.000004 instead of exactly
+            # -90.0 - and since Python's `%` always returns a result with
+            # the same sign as the divisor, `(-0.000004) % 360.0` wraps to
+            # ~359.999996, not ~0: a satellite rendered in EXACTLY the
+            # correct position reads as "angle 360, dead last" instead of
+            # "angle 0, first" purely from which side of an exact-zero
+            # floating-point tie the real browser's own sub-pixel rounding
+            # happened to land on. 1e-3 degrees comfortably covers that
+            # observed ~4e-6 noise with orders of magnitude of margin, while
+            # staying many times smaller than the real angular spacing
+            # between any two satellites (>=36deg even at this module's own
+            # 10-satellite ceiling) - it can only ever correct this exact
+            # boundary tie, never mask a genuinely scrambled angular order.
             raw_deg = math.degrees(math.atan2(cy - hub_cy, cx - hub_cx))
-            sat_angles[sid] = (raw_deg + 90.0) % 360.0
+            sat_angles[sid] = (raw_deg + 90.0 + 1e-3) % 360.0
 
         # Satellites keep the same clockwise order they were declared in -
         # a real rendering check that the angular placement
@@ -1714,15 +1757,48 @@ class TestMultiDomainConcepts:
         html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
         assert html.index("SYN-ACK") < html.index(">ACK<") or html.index("SYN-ACK") < html.rindex("ACK")
 
-    async def test_stack_data_structure_renders_front_and_top_badges(self):
-        """A static equivalent of push/pop controls: the FRONT/TOP badges
-        show at a glance where an operation would act, without a button."""
+    async def test_stack_data_structure_renders_only_a_top_badge_never_front(self):
+        """Diagram-correctness audit: a stack is LIFO with exactly ONE
+        active end ("top") - it has no "front" at all, so labelling its
+        base end FRONT (the old, unconditional behaviour) was factually
+        wrong, not just a styling nit. A static equivalent of push/pop
+        controls: the badge shows at a glance where an operation would act,
+        without a button."""
         planner = VisualPlanner(ai=MockAIClient(get_settings()))
         spec = await planner.plan(purpose="What is a stack in data structures", prompt="", caption="", course_title="Course")
         spec = apply_concept_blueprint_defaults(spec)
         html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
         assert "cev-ds-track" in html
         assert "cev-ds-end-badge" in html
+        assert "TOP" in html
+        assert "FRONT" not in html
+
+    def test_queue_data_structure_renders_front_and_back_badges(self):
+        """A queue genuinely has two distinct active ends - FRONT (dequeue)
+        and BACK (enqueue) - unlike a stack's single "top"."""
+        spec = DiagramSpec(
+            kind="concept_experience", concept="queue", representation="data_structure",
+            structure_kind="queue",
+            entities=[VisualEntity(id=f"e{i}", label=f"Item {i}") for i in range(3)],
+        )
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        assert "FRONT" in html
+        assert "BACK" in html
+        assert "TOP" not in html
+
+    def test_plain_list_data_structure_renders_no_end_badges(self):
+        """A plain list/array has no push/pop/enqueue/dequeue semantics at
+        either end - showing FRONT/TOP badges on it would assert an
+        operation that doesn't apply."""
+        spec = DiagramSpec(
+            kind="concept_experience", concept="array", representation="data_structure",
+            structure_kind="list",
+            entities=[VisualEntity(id=f"e{i}", label=f"Item {i}") for i in range(3)],
+        )
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        assert '<span class="cev-ds-end-badge">' not in html
+        assert "FRONT" not in html
+        assert "TOP" not in html
 
     def test_data_structure_with_relationships_renders_connectors_not_a_flat_row(self):
         """A tree/graph-shaped data_structure (e.g. a binary search tree,
@@ -3032,6 +3108,50 @@ class TestComparisonRenderer:
         html = render_concept_experience_html(_comparison_spec(), TemplateTheme()).decode("utf-8")
         assert "<script" not in html
         assert "<button" not in html
+
+
+class TestComparisonEntityCountQA:
+    """Root-cause fix (production course audit): a 10-entity comparison
+    table (Logits/Temperature scaling/Softmax/Greedy/Sampling/Top-k/Top-p/
+    Beam search/Determinism-Diversity/Speed-Compute, almost entirely sparse
+    "-" cells) rendered as a severely squeezed, text-wrapping/clipped mess
+    - `_comparison_table_html`'s `table-layout:fixed` splits a fixed width
+    evenly across every column, so nothing bounded how narrow a column
+    could get. See `_MAX_COMPARISON_ENTITIES`'s own docstring in
+    concept_qa.py."""
+
+    async def test_a_comparison_within_the_cap_passes(self):
+        spec = _comparison_spec()  # 2 entities, well under the cap
+        result = await evaluate_concept_experience(spec)
+        assert TOO_DENSE not in {i.reason for i in result.issues}
+
+    async def test_a_comparison_over_the_cap_is_flagged_too_dense(self):
+        spec = DiagramSpec(
+            kind="concept_experience", representation="comparison",
+            title="Decoding Strategies",
+            entities=[
+                VisualEntity(id=f"e{i}", label=f"Entity {i}", properties={"k": "v"})
+                for i in range(10)
+            ],
+        )
+        result = await evaluate_concept_experience(spec)
+        assert TOO_DENSE in {i.reason for i in result.issues}
+
+    async def test_the_same_entity_count_is_not_flagged_for_a_non_comparison_representation(self):
+        """The cap is specific to "comparison"'s own column-width math - an
+        "object" row of the same 10 entities renders as a wrapping card
+        grid, not a fixed-width table, so it is never subject to this
+        particular defect."""
+        spec = DiagramSpec(
+            kind="concept_experience", representation="object",
+            title="Ten Things",
+            entities=[
+                VisualEntity(id=f"e{i}", label=f"Entity {i}", properties={"k": "v"})
+                for i in range(10)
+            ],
+        )
+        result = await evaluate_concept_experience(spec)
+        assert TOO_DENSE not in {i.reason for i in result.issues}
 
 
 class TestTimelineRenderer:

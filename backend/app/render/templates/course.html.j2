@@ -52,6 +52,7 @@
   .title { font-size: 1.05em; font-weight: 700; margin-bottom: 6px; }
   .muted { color: {{ theme.muted_color }}; }
   .caption { font-size: 12.5px; color: {{ theme.muted_color }}; margin-top: 6px; }
+  .figure-label { font-weight: 700; color: {{ theme.text_color }}; }
   .attribution { font-size: 10.5px; color: {{ theme.muted_color }}; margin-top: 3px; }
   .attribution a { color: inherit; }
 
@@ -232,7 +233,9 @@
            message, surfaced only in the editor/admin views, never here. -#}
         <div class="img-missing" style="height:{{ b.image_box }}px">Visual unavailable</div>
       {% endif %}
-      {% if c.get('caption') and c.get('illustration_style') != 'section_intro' %}<div class="caption">{{ c.get('caption') }}</div>{% endif %}
+      {% if c.get('illustration_style') != 'section_intro' and (b.figure_number or c.get('caption')) %}
+      <div class="caption">{% if b.figure_number %}<span class="figure-label">Figure {{ b.figure_number }}</span>{% if c.get('caption') %}: {% endif %}{% endif %}{{ c.get('caption') }}</div>
+      {% endif %}
       {% if c.get('image_source') == 'wikimedia' and c.get('attribution_text') and c.get('illustration_style') != 'section_intro' %}
       <div class="attribution">{% if c.get('source_url') %}<a href="{{ c.get('source_url') }}">{{ c.get('attribution_text') }}</a>{% else %}{{ c.get('attribution_text') }}{% endif %}</div>
       {% endif %}

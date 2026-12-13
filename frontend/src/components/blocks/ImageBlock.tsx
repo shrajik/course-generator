@@ -2,7 +2,8 @@
 
 import { useRef, useState } from "react";
 import { ImageOff } from "lucide-react";
-import { Caption, readText } from "./parts";
+import { EditableText } from "./EditableText";
+import { readText } from "./parts";
 import { assetUrl } from "@/lib/api/documents";
 import { isSectionIntroImage } from "@/lib/editor/pairing";
 import { nextLabelId, pctFromPointer } from "@/lib/editor/overlayLabels";
@@ -101,6 +102,46 @@ function IllustrationWithOverlay({
  * unchanged. */
 
 const _FLEXIBLE_HEIGHT_KINDS = new Set(["concept_experience", "toc"]);
+
+/** Same caption field as every other block's `Caption` (./parts) - still a
+ * single plain-text edit on `content.caption` - but prefixed with a bold,
+ * non-editable "Figure N" label computed server-side (see backend
+ * app.course.document.figure_numbering), so a generated illustration,
+ * diagram or flow chart reads like a real textbook figure. Kept local to
+ * this file rather than added to the shared `Caption` component, since a
+ * table/code block's caption has no such number. */
+function FigureCaption({
+  figureNumber,
+  text,
+  editable,
+  onCommit,
+}: {
+  figureNumber: string | null;
+  text: string;
+  editable: boolean;
+  onCommit: (value: string) => void;
+}) {
+  if (!figureNumber && !text && !editable) return null;
+  return (
+    <div className="mt-1.5 flex items-baseline gap-1 text-[12.5px] text-ink-500">
+      {figureNumber ? (
+        <span className="shrink-0 font-semibold text-ink-700">
+          Figure {figureNumber}
+          {text || editable ? ":" : ""}
+        </span>
+      ) : null}
+      <EditableText
+        as="div"
+        value={text}
+        editable={editable}
+        multiline={false}
+        onCommit={onCommit}
+        placeholder="Caption"
+        className="min-w-0"
+      />
+    </div>
+  );
+}
 
 export function ImageBlock({ block, documentId, editable, onEdit }: BlockViewProps) {
   const path = typeof block.content.path === "string" ? block.content.path : null;
@@ -229,7 +270,8 @@ export function ImageBlock({ block, documentId, editable, onEdit }: BlockViewPro
           which draws no caption for it; drawing one here would also overflow
           the slot reserved for it. */}
       {isSectionIntroImage(block) ? null : (
-        <Caption
+        <FigureCaption
+          figureNumber={typeof block.meta?.figure_number === "string" ? block.meta.figure_number : null}
           text={readText(block.content, "caption")}
           editable={editable}
           onCommit={(value) => onEdit("caption", value)}

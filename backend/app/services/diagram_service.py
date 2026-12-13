@@ -65,10 +65,24 @@ from app.core.config import Settings, get_settings
 from app.course.blocks.normalizer import _reads_as_young_learner_audience
 from app.core.errors import AIServiceError
 from app.core.logging import get_logger
-from app.render.diagram_renderer import render_diagram_svg
+from app.render.diagram_renderer import (
+    _FLOW_CHART_STYLES,
+    _HEX_RE,
+    _flow_chart_style,
+    _relative_luminance,
+    _smart_art_eligible_styles,
+    _smart_art_style,
+    flow_chart_allow_standard_only,
+    render_diagram_svg,
+)
 from app.render.schematic_layout import resolve_schematic_layout
 from app.render.visual_blueprints import apply_blueprint_defaults
 from app.schemas.blocks import merge_content
+from app.services.diagram_style_diversity import (
+    FLOW_CHART_GROUP,
+    SMART_ART_GROUP,
+    get_diagram_style_diversity_registry,
+)
 from app.schemas.diagram import (
     DIAGRAM_KINDS,
     RELATIONSHIP_KINDS,
@@ -238,6 +252,136 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   them -> ranked_bars. Leave `edges` empty; give every node a `value_pct`
   (0-100, whatever scale the brief's own ranking uses) - the renderer
   sorts and sizes the bars automatically, never pre-sort `nodes` yourself.
+- The brief introduces a NAMED acronym where each letter stands for its own
+  word/concept (PEST, SWOT, SMART goals, ADDIE, RACI) -> acronym_breakdown.
+  One node per letter, in the acronym's own spelling order - leave `edges`
+  empty. Set `label` to the FULL WORD that letter stands for (e.g.
+  "Politics", not "P" - the renderer derives the big letter itself from
+  this word's first character, so it can never mismatch); set `detail` to
+  a short explanation of what that word means in this specific context,
+  shown as a callout beside its hexagon.
+- The brief is a real risk-analysis shape: ONE central hazard/risk event,
+  multiple triggers causing it, multiple bad outcomes resulting from it,
+  with protective controls in between -> bowtie_diagram. Leave `edges`
+  empty; every node's `shape_role` decides which part it is: "event" for
+  the one central risk (exactly one - if the brief implies several
+  distinct risks, pick the single most central one, never draw more),
+  "cause" for a trigger (fans in from the left), "consequence" for a
+  resulting bad outcome (fans out to the right - this is also the default
+  for a node left with `shape_role` blank, so an event-only or
+  consequence-only oversight still places it sensibly), "barrier" for a
+  protective control - set its `lane` to "prevention" (stops a cause from
+  reaching the event) or "recovery" (limits a consequence after the event
+  already happened); barriers are optional, include them only when the
+  brief actually names real controls.
+- The brief assigns RESPONSIBILITY for a set of tasks across named roles or
+  people (who is Responsible, Accountable, Consulted, Informed for each
+  task) -> raci_matrix. One node per task (`label`); for each node's
+  `properties`, add one entry per role with the value exactly "R", "A",
+  "C", or "I" (e.g. `{"Engineering": "R", "PM": "A"}`) - a role left out of
+  one task's `properties` simply shows blank, never invent a value you
+  aren't told.
+- The brief WEIGHS several options against several scored criteria to
+  recommend a winner (choosing a vendor, a tool, a strategy by scoring each
+  on cost/quality/speed) -> decision_matrix. One node per option (`label`);
+  set `decision_criteria` to one entry per criterion (`name`, `weight` -
+  relative, doesn't need to sum to 100); for each option node's
+  `properties`, add one entry per criterion name with a score from "0" to
+  "10" as a string. Never `matrix`/`comparison` for this - neither computes
+  a weighted winner.
+- The brief places items by their position on TWO continuous axes at once
+  (effort vs. impact, risk vs. likelihood, an Eisenhower/BCG-style map) ->
+  quadrant_bubble_chart. One node per item; set `x_pct`/`y_pct` (0-100) to
+  its real position on each axis, and optionally `value_pct` (0-100) to
+  size its bubble by a third quantity. Set `matrix_x_label`/`matrix_y_label`
+  (and optionally `matrix_x_low`/`matrix_x_high`/`matrix_y_low`/
+  `matrix_y_high`) to name the axes. Not `matrix` - that only ever draws
+  exactly 4 fixed cells, never a continuous position.
+- The brief shows WORK ITEMS moving across workflow stages (a kanban/task
+  board: To Do / In Progress / Done) -> kanban_board. One node per task
+  (`label`, optional `detail`); set each node's `lane` to its column name
+  (e.g. "To Do") - columns appear left to right in the order first seen.
+- The brief maps a PROCESS using the classic Suppliers/Inputs/Process/
+  Outputs/Customers structure -> sipoc_diagram. One node per item; set each
+  node's `lane` to exactly one of "Suppliers", "Inputs", "Process",
+  "Outputs", or "Customers" - the five columns always appear in that fixed
+  order regardless of which ones you actually used.
+- The brief is a Porter-style VALUE CHAIN (primary activities producing a
+  margin, supported by cross-cutting functions like HR/technology/
+  procurement) -> value_chain. One node per PRIMARY activity (`label`,
+  default `shape_role`), in left-to-right order (e.g. Inbound Logistics,
+  Operations, Outbound Logistics, Marketing & Sales, Service) - never
+  include a "Margin" node yourself, it is added automatically. One node per
+  SUPPORT activity with `shape_role: "support"` (e.g. Firm Infrastructure,
+  HR Management, Technology Development, Procurement).
+- The brief reports one or a few independent METRIC READINGS against a
+  target/risk/maturity scale (a KPI dashboard, a risk score, a performance
+  gauge) -> gauge_chart. One node per gauge (`label`); set `value_pct`
+  (0-100) to its real reading. Not `progress_rings` (a plain ring, no
+  risk-zone dial) when the brief specifically calls for a speedometer-style
+  gauge.
+- The brief shows many categories' RELATIVE SIZE/SHARE of one whole, by
+  AREA rather than length or angle (market share by segment, budget
+  allocation, storage usage by file type) -> tree_map. One node per
+  category; set `value_pct` to its real proportion (any positive number -
+  a relative weight, not required to sum to 100). To nest a category's own
+  sub-breakdown inside it, give the sub-items a `parent_id` equal to their
+  own category's unique `id`. Not `pie_wedge`/`donut_segments` (angle-
+  encoded) when area is the more natural reading, and not `nested_circles`
+  (full containment, not sibling proportion).
+- The brief shows a QUANTITY flowing from one set of sources to another set
+  of destinations, where the relative SIZE of each flow matters (traffic
+  sources to outcomes, budget allocation across departments, energy flow)
+  -> sankey_flow. One node per source AND one node per destination
+  (`label`, unique `id`); one edge per flow, `source`/`target` set to those
+  ids, `label` set to the flow's own magnitude as a plain number (e.g.
+  "40") - optionally followed by a unit (e.g. "40 users"). Only two columns
+  (sources -> destinations); never chain a destination into becoming
+  another edge's source.
+- The brief specifically names Hambrick & Fredrickson's "strategy diamond"
+  framework (one central strategic premise supported by its surrounding
+  elements - Arenas, Differentiators, Vehicles, Staging & Pacing, Economic
+  Logic) -> strategy_diamond. The FIRST node is the central premise (its
+  `label`/`detail` are drawn inside the central diamond shape); every other
+  node is one supporting element, arranged evenly around it (lines drawn
+  automatically - no edges needed). Not `concept_map`/`radial_mindmap` for
+  this specific framework.
+- The brief is a linear procedure with real CHECKPOINTS between some stages
+  (a review, an approval, a validation that genuinely gates the next stage)
+  -> stage_gate_process. One node per stage, in order; leave `edges` empty.
+  Tag just the checkpoint nodes `shape_role: "gate"` (drawn as a small
+  diamond) - leave every ordinary stage's `shape_role` blank. Keep a gate's
+  own `label` SHORT (2-4 words, e.g. "Review passes?", "Valid?",
+  "Approved?") - it has to fit inside a small diamond; put the full
+  checkpoint criterion in `detail` instead, which always reaches the Key
+  table in full regardless of label length.
+- The brief's procedure naturally breaks into a handful of higher-level
+  PHASES, each with its own few steps (Design, Build, Launch; or Capture,
+  Process, Serve) -> phased_process. One node per step, in order; leave
+  `edges` empty. Set each node's `lane` to its phase name - phases stack top
+  to bottom in the order first seen, and steps within one phase are drawn
+  left to right in that same order.
+- The brief describes several genuinely PARALLEL approaches/causes/inputs
+  (not a time sequence) that all lead to the SAME single outcome ->
+  converging_arrows. One node per approach/cause plus one shared outcome
+  node; leave `edges` empty. Tag the one outcome node `shape_role:
+  "result"` - every other node is treated as a source feeding it.
+- The brief describes a technical request/response exchange between a FEW
+  named actors/components where WHO is talking to WHOM matters (a user
+  calling a system, a client/server exchange, an agent calling a tool) ->
+  sequence_diagram. One node per actor (`label` = actor name, unique `id`),
+  in the order their lifelines should appear left to right. One edge per
+  MESSAGE, in the EXACT order they happen (edges are read top to bottom as
+  time, never reordered) - `source`/`target` the sending/receiving actor's
+  id, `label` the message itself (e.g. "query", "retrieved docs",
+  "response"). Never use this for a single-actor procedure - that is
+  `flow_chart`/`process`.
+- The brief describes SEVERAL (3-5) distinct technical patterns/variants
+  that each have their own short call sequence (several LLM-pipeline
+  patterns, several API-integration styles) - author each one as its OWN
+  separate, short diagram (one `sequence_diagram`/`stage_gate_process`/
+  `flow_chart` per pattern), never combine them into one diagram chaining
+  every pattern's steps together end-to-end.
 - The brief describes a THING made of parts, or a phenomenon/mechanism whose
   components relate to or act on each other, and a labelled-boxes-and-arrows
   diagram communicates it well enough (an organisation, a reaction pathway,
@@ -472,6 +616,23 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   connection existing IS the information). Do not use this for a simple
   hub-and-spoke (one central thing, others only connect to IT, never to
   each other) - that's radial_mindmap instead.
+- The brief is a process/data flow that genuinely BRANCHES, MERGES, or
+  LOOPS BACK - not a single-file chain, and not naturally grouped into
+  roles/actors -> flow_network. Give every node real `id`s and add one
+  edge per REAL connection, exactly as the content actually branches/
+  merges (one node feeding several, several feeding one, or a later node
+  looping back to an earlier one) - never force it into the single
+  consecutive chain data_flow_diagram requires. The renderer computes each
+  node's own column from the real edges you give it (no `level` needed);
+  any edge whose target doesn't come later is drawn as its own distinct
+  return arrow, so a genuine loop-back is always safe to include exactly
+  as it really works, never worked around or dropped.
+- The brief is an ecosystem of interconnected things with NO natural
+  top-to-bottom order and no one central hub (unlike radial_mindmap) - an
+  interconnection map that should read as a web, not a procedure ->
+  radial_flow. One edge per real, DIRECTED connection (who feeds whom) -
+  `edge.label` is a short (1-3 word) connection type if genuinely useful,
+  blank otherwise.
 - The brief describes a CASCADE of decisions/questions, each branch
   leading to a further decision or a final outcome (a troubleshooting
   guide, "which plan is right for you", eligibility logic) ->
@@ -740,16 +901,19 @@ chain_links/flower_petal/hourglass_diagram/org_chart:
   document says this" or "what resources exist on this topic" - a reading
   list belongs in the course's own Sources section, never as a concept_map
   or any other diagram kind.
-- For smart_art/chevron_process/funnel/honeycomb/puzzle_pieces specifically,
+- For smart_art/chevron_process/funnel/honeycomb/puzzle_pieces/radial_mindmap/ranked_bars specifically,
   optionally set a node's `icon` to ONE of these exact keywords when it
   genuinely fits that node's own concept - a small pictogram badge draws
-  next to the label: person, people, gear, lock, shield, chart, chart_line,
-  idea, check, warning, clock, target, arrow, document, database, cloud,
-  globe, mail, search, flag, star, money, calendar, link. Leave `icon`
+  next to the label (inside the circle, above the label, for
+  radial_mindmap; beside the label, for ranked_bars): person, people,
+  gear, lock, shield, chart, chart_line, idea, check, warning, clock,
+  target, arrow, document, database, cloud, globe, mail, search, flag,
+  star, money, calendar, link. Leave `icon`
   blank rather than forcing a poor match - a blank icon still draws a
-  normal numbered badge instead, never a broken or missing one. Never
-  invent a keyword outside this exact list; an unrecognised one silently
-  draws no icon at all. Ignored by every other kind.
+  normal numbered badge (or, for radial_mindmap/ranked_bars, simply no
+  icon) instead, never a broken or missing one. Never invent a keyword
+  outside this exact list; an unrecognised one silently draws no icon at
+  all. Ignored by every other kind.
 
 Rules for spectrum/iceberg/feedback_loop_process/causal_loop/
 input_process_output/ranked_bars (see each kind's own section above for its
@@ -835,7 +999,7 @@ _DISPATCH_END_MARKER = "For `flow_chart`/`process` specifically:"
 _FLOWCHART_MINIBLOCK_END_MARKER = "\nRules for flow_chart/process/cycle/concept_map/"
 _UNIVERSAL_START_MARKER = "- Base every label and detail only on the brief below."
 _UNIVERSAL_END_MARKER = (
-    "- For smart_art/chevron_process/funnel/honeycomb/puzzle_pieces specifically,"
+    "- For smart_art/chevron_process/funnel/honeycomb/puzzle_pieces/radial_mindmap/ranked_bars specifically,"
 )
 
 _HEADER_RE = re.compile(
@@ -1246,6 +1410,50 @@ def _withhold_structured_diagram(
 _RING_OR_WHEEL_KINDS = ("flow_chart", "process", "cycle", "concept_map", "conceptual")
 
 
+def _apply_style_diversity(course_id: str, spec: DiagramSpec) -> bool:
+    """Course-level style-diversity fix (see app.services.diagram_style_
+    diversity's own module docstring): mutates `spec.style_override` in
+    place when an EARLIER same-kind diagram in this course already claimed
+    this diagram's own natural (hash-based) style, offering it a
+    different, still-eligible style instead. Call this on the FINAL spec
+    that's actually about to ship - same timing as `apply_diagram_
+    consistency` just below this function's own call site, and for the
+    identical reason: the registry must only ever learn from, and only
+    ever adjust, what a reader will really see, never an intermediate
+    candidate a later retry might still discard. Returns True iff it
+    actually changed the style - the caller's cue to re-render (cheap,
+    deterministic, no AI call) so the override takes effect in the
+    picture, not just the stored spec JSON.
+
+    A flow_chart/process diagram with a genuine decision/branch (see
+    `flow_chart_allow_standard_only`), or a smart_art under 4 nodes (see
+    `_smart_art_eligible_styles`'s own 4-item floor), is never touched -
+    both are FORCED to their one correct style for correctness, not by
+    stylistic choice, and must never be diversified away from it, nor
+    count as "using up" that style slot against a genuinely free-choice
+    sibling diagram."""
+    kind = spec.normalised_kind()
+    spec_key = spec.title + "|" + "|".join(n.label for n in spec.nodes)
+    registry = get_diagram_style_diversity_registry()
+    if kind in ("flow_chart", "process"):
+        if flow_chart_allow_standard_only(spec.nodes, spec.edges):
+            return False
+        natural = _flow_chart_style(spec_key, allow_standard_only=False)
+        claimed = registry.claim_style(FLOW_CHART_GROUP, course_id, natural, _FLOW_CHART_STYLES)
+    elif kind == "smart_art":
+        eligible = _smart_art_eligible_styles(len(spec.nodes))
+        if len(eligible) <= 1:
+            return False
+        natural = _smart_art_style(spec_key, node_count=len(spec.nodes))
+        claimed = registry.claim_style(SMART_ART_GROUP, course_id, natural, eligible)
+    else:
+        return False
+    if claimed == natural:
+        return False
+    spec.style_override = claimed
+    return True
+
+
 def _with_figure_caption(spec: DiagramSpec, block: Block) -> DiagramSpec:
     """Prefixes a ring/wheel diagram's own title with "Fig. {chapter
     number}: " - the textbook-style caption the new circular rendering
@@ -1395,6 +1603,62 @@ def _flow_chart_connectivity_issues(spec: DiagramSpec) -> list[str]:
     elif len(sinks) == 0:
         issues.append("every node has an outgoing edge - there is no valid End (a bounded procedure needs one)")
     return issues
+
+
+def _dfd_branching_issue(spec: DiagramSpec) -> str | None:
+    """`app.render.diagram_renderer._layout_dfd` draws a `data_flow_diagram`
+    as a PURE position-based chain by design (see that function's own
+    docstring: "each node connects only to the next") - it draws exactly
+    one connector between every consecutive pair of nodes and looks up an
+    edge label ONLY for that same consecutive pair. `DiagramSpec.is_usable()`
+    already refuses to ship a `data_flow_diagram` whose real edges aren't
+    EXACTLY that consecutive chain (see its own comment: "requiring the
+    edge set to be EXACTLY the consecutive-pair chain... is the only way to
+    guarantee what gets drawn is what the model actually said was
+    connected") - which is correct and must stay as the final safety net,
+    but on its own it only ever leads to `_linear_chain_split` (which can't
+    help a non-chain graph either) and then an unconditional withhold: a
+    permanently blank gap for ANY content that genuinely branches, merges,
+    loops back, or has lanes - a real, confirmed case (an 11-node
+    architecture spec whose own `prompt` explicitly described "lanes:
+    Client, App Server, Control Plane" with branching call paths, generated
+    before this `is_usable()` guard existed) shipped a straight top-to-
+    bottom chain of circles that silently dropped 4 of its 14 real edges
+    and invented connections between nodes that were never actually linked.
+
+    Checked on the SPEC itself, BEFORE the combined retry below, the same
+    "before rendering/withholding gets a chance to paper over it"
+    discipline `_flow_chart_connectivity_issues` already uses. Returns a
+    human-readable issue for the retry-feedback channel (`None` when the
+    spec IS a pure chain - the common, correct case, where this is a
+    costless no-op) - the caller folds this into the SAME combined retry as
+    every other structural check and, unlike every other check here, re-
+    points `kind_hint` at `swimlane` rather than asking for a smaller/
+    cleaner `data_flow_diagram`: a genuinely branching/lane-based flow has
+    no "simpler" DFD form that's also still correct, and swimlane is the
+    one sequential-family kind built to show exactly this shape (lanes,
+    branches, call paths) without `_layout_dfd`'s own hard linear-only
+    limitation. This is the one real, structured chance to AVOID the blank
+    gap `is_usable()` would otherwise force - if the retry still can't
+    produce either a real swimlane or a genuine pure chain, `is_usable()`
+    correctly withholds rather than ship the silently-wrong picture."""
+    if spec.normalised_kind() != "data_flow_diagram":
+        return None
+    nodes = [n for n in spec.nodes if n.id]
+    if len(nodes) < 3:
+        return None
+    node_ids = [n.id for n in nodes]
+    required_pairs = {(node_ids[i], node_ids[i + 1]) for i in range(len(node_ids) - 1)}
+    real_pairs = {(e.source, e.target) for e in spec.edges if e.source in node_ids and e.target in node_ids}
+    if real_pairs == required_pairs:
+        return None
+    dropped = len(real_pairs - required_pairs)
+    return (
+        f"This data_flow_diagram's real connections branch, merge, or loop back ({dropped} of its edges "
+        "don't simply go from one node straight to the next) - this kind can only ever draw a single "
+        "straight chain and would silently drop every connection that isn't that. This content needs "
+        "'swimlane' instead, which can actually show branching call paths between lanes/roles."
+    )
 
 
 # Delimiter characters a relationship label gets flagged for joining two or
@@ -1638,7 +1902,26 @@ def _complexity_mismatch_issue(spec: DiagramSpec) -> str | None:
 # diagram is deliberately NOT covered (the same "do not introduce a generic
 # patcher without understanding the existing layout algorithms" discipline
 # the er_diagram label-shrink fix already followed this session).
-_LINEAR_SPLITTABLE_KINDS = frozenset({"flow_chart", "process"})
+# data_flow_diagram joins flow_chart/process for the same reason it joined
+# max_nodes_for's tightened cap just above - and it is actually the SAFEST
+# of the three: app.render.diagram_renderer._layout_dfd's own docstring
+# already promises every DFD spec renders as a pure node[0]->node[1]->...
+# chain unconditionally (no branch/merge support exists in that layout at
+# all), so the "must be a pure chain" guard below can never reject a real
+# DFD spec the way it occasionally has to for a genuinely branching
+# flow_chart/process.
+_LINEAR_SPLITTABLE_KINDS = frozenset({"flow_chart", "process", "data_flow_diagram"})
+# The consolidation retry's own "switch to a better-fitting kind instead of
+# just shrinking" offer (see the `needs_consolidation` feedback branch
+# below) is only ever allowed to land on one of these - the four compact
+# kinds that offer exist for, plus staying in the original sequential
+# family. Keeps an unpinned retry from drifting to an unrelated kind
+# (concept_map, er_diagram, ...) that the model picked for some other
+# reason entirely.
+_FLOW_CHART_ALTERNATIVE_KINDS = frozenset({
+    "flow_chart", "process", "stage_gate_process", "phased_process",
+    "converging_arrows", "sequence_diagram",
+})
 # A sane ceiling on how many parts one split will ever produce - beyond
 # this, a chain this long is more likely mis-structured content (everything
 # crammed into one diagram's `nodes` list that should have been several
@@ -1758,7 +2041,23 @@ def _usability_gap_feedback(spec: DiagramSpec) -> str | None:
                 "one `edges` entry connecting two nodes, with a specific, labelled relationship type "
                 "(not just a bare list of unconnected boxes)."
             )
-    elif kind in ("er_diagram", "data_flow_diagram", "circuit_schematic"):
+    elif kind == "data_flow_diagram":
+        # The "real edges branch/merge/don't match the chain" case is
+        # already fully owned by `_dfd_branching_issue` - checked earlier,
+        # separately, and folded into this SAME combined retry with its
+        # own, more specific "retry pinned to swimlane" feedback (see that
+        # function's own docstring). Duplicating that here would hand the
+        # model two overlapping, differently-worded fixes for one problem
+        # (this one even naming a different, wrong target kind). Only the
+        # one gap `_dfd_branching_issue` doesn't cover - fewer than 3 nodes
+        # with literally no `edges` at all, which it skips entirely - is
+        # handled here.
+        if not spec.edges:
+            return (
+                f"This {kind} has nodes but no `edges` connecting them - a {kind} is exactly its "
+                "connections; add the relationships/flows between the nodes you already have."
+            )
+    elif kind in ("er_diagram", "circuit_schematic"):
         if not spec.edges:
             return (
                 f"This {kind} has nodes but no `edges` connecting them - a {kind} is exactly its "
@@ -1806,7 +2105,27 @@ class DiagramService:
     @staticmethod
     def _normalise(spec: DiagramSpec) -> DiagramSpec:
         """Guarantee unique node ids and resolve edges that reference a label
-        instead of an id (models occasionally do this despite the schema)."""
+        instead of an id (models occasionally do this despite the schema).
+
+        Also clears a model-set `node.color` that's too pale to pass as a
+        "dark colours" diagram (same < 0.45 luminance bar `_readable_text_
+        colors` already uses to decide whether a fill needs white text) - a
+        real, confirmed case: the model itself (never a human) was filling
+        in washed-out hex values like "#E8F1FB" on ordinary flow_chart
+        process boxes, which `color`'s own "Edit Visuals override" priority
+        then faithfully honoured over the renderer's own rich/dark role
+        default, silently reproducing the exact pale look this course's
+        client repeatedly asked to have removed. Clearing it (not forcing a
+        replacement hex) is deliberate: an empty `color` falls back to
+        _node_colors'/_cycling_color's own already-dark default, the same
+        "no override" behaviour this field has always had - never touches a
+        REAL person's own pick via the Edit Visuals editor, since that path
+        never goes through spec generation/_normalise at all."""
+        for node in spec.nodes:
+            color = node.color.strip()
+            if color and _HEX_RE.match(color) and _relative_luminance(color) >= 0.45:
+                node.color = ""
+
         seen_ids: set[str] = set()
         by_label: dict[str, str] = {}
         for index, node in enumerate(spec.nodes):
@@ -1959,7 +2278,20 @@ class DiagramService:
         course_title: str,
         source_excerpt: str = "",
         cited_source_titles: Sequence[str] = (),
+        repair_feedback: str = "",
     ) -> bool:
+        """`repair_feedback` (course-level withheld-diagram repair - see
+        app.services.diagram_repair's own module docstring): a human-
+        readable reason a PREVIOUS attempt at this exact block was withheld,
+        passed straight into the initial `_request_spec` call's own
+        `qa_feedback` (normally only ever populated by this method's own
+        internal combined retry below - see that call site's comment). This
+        makes the very first attempt of a dedicated repair call a genuine,
+        informed correction from the start, instead of a blind repeat that
+        has no idea why the last attempt failed. Blank (the default) is
+        always a safe no-op - every ordinary call site (`ImageService.
+        generate_for_block`, the editor's `replace_image` flow) is completely
+        unaffected."""
         content = block.content
         purpose = str(content.get("purpose") or "")
         prompt = str(content.get("prompt") or "")
@@ -2104,7 +2436,7 @@ class DiagramService:
             spec = await self._request_spec(
                 purpose=purpose, prompt=prompt, caption=caption, course_title=course_title,
                 memory=memory_text, kind_hint=kind_hint, pin_kind=False, block_id=block.id,
-                existing_outline=existing_outline,
+                qa_feedback=repair_feedback, existing_outline=existing_outline,
                 template_audience=template_audience, template_style=template_style,
             )
         except Exception as exc:  # noqa: BLE001 - withhold rather than fall back to illustration
@@ -2162,6 +2494,11 @@ class DiagramService:
         # (Close, Escalate, Keep Task) none of which pointed at a single
         # shared End left one path with nothing to connect to.
         connectivity_issues = _flow_chart_connectivity_issues(spec)
+        # A data_flow_diagram whose real edges branch/merge/loop back -
+        # _layout_dfd can only ever draw a straight chain, so this would
+        # silently drop every connection that isn't - see
+        # _dfd_branching_issue's own docstring.
+        dfd_branching_issue = _dfd_branching_issue(spec)
         # Density-management follow-up (Phase 4/6): a sixth, independent
         # structural check - total text volume SUBSTANTIALLY over the rough
         # per-node guide (see `_needs_density_retry`'s own comment on why
@@ -2196,19 +2533,51 @@ class DiagramService:
         if (
             needs_consolidation or needs_edge_consolidation or needs_label_rewrite
             or needs_kind_correction or connectivity_issues or needs_density_retry
-            or complexity_mismatch or usability_gap_feedback
+            or complexity_mismatch or usability_gap_feedback or dfd_branching_issue
         ):
             feedback_parts: list[str] = []
             retry_kind_hint = spec.normalised_kind()
+            # Whether this retry's own "switch to a better-fitting kind"
+            # offer (below) should actually be allowed to take effect - only
+            # when consolidation is the one thing wrong (a separate,
+            # explicit kind_hint mismatch always wins; see needs_kind_
+            # correction's own retry_kind_hint reassignment just below,
+            # which must still be obeyed exactly) and the oversized kind is
+            # one this offer was written for.
+            allow_kind_switch_for_size = (
+                needs_consolidation
+                and not needs_kind_correction
+                and spec.normalised_kind() in ("flow_chart", "process")
+            )
             if needs_consolidation:
-                feedback_parts.append(
+                retry_kind = spec.normalised_kind()
+                consolidation_message = (
                     f"Your previous attempt had {labelled_count} nodes, more than a "
-                    f"{spec.normalised_kind()} diagram can clearly show (maximum {cap}). "
+                    f"{retry_kind} diagram can clearly show (maximum {cap}). "
                     "Consolidate closely related steps so the total is at most "
                     f"{cap} nodes, while keeping the sequence faithful to the brief - "
                     "merge an action with its immediate follow-up rather than dropping "
                     "any genuinely distinct stage."
                 )
+                if retry_kind in ("flow_chart", "process"):
+                    # The real, preferred fix for an oversized plain chain
+                    # isn't always "trim wording until it barely fits" - if
+                    # the procedure actually has checkpoints, phases,
+                    # parallel approaches, or a multi-actor exchange, one of
+                    # the four compact kinds built for exactly that shape
+                    # reads far better than a shrunk single-file chain (see
+                    # DIAGRAM_KINDS' own comment: "itne bde flow chart ache
+                    # ni lgte" - a flowchart this big doesn't look good).
+                    consolidation_message += (
+                        " Before just shrinking wording, check whether this content actually fits "
+                        "a better shape instead: real checkpoints/approvals between stages -> "
+                        "stage_gate_process; a handful of higher-level phases, each with its own "
+                        "steps -> phased_process; several parallel approaches all leading to the "
+                        "same one outcome -> converging_arrows; a request/response exchange between "
+                        "named actors -> sequence_diagram. Only consolidate within flow_chart/process "
+                        "if none of those genuinely fits."
+                    )
+                feedback_parts.append(consolidation_message)
             if needs_edge_consolidation:
                 feedback_parts.append(
                     f"Your previous attempt had {edge_count} relationships/edges, more than this "
@@ -2241,6 +2610,10 @@ class DiagramService:
                 )
                 if not needs_kind_correction:
                     retry_kind_hint = "flow_chart"
+            if dfd_branching_issue:
+                feedback_parts.append(dfd_branching_issue)
+                if not needs_kind_correction:
+                    retry_kind_hint = "swimlane"
             if needs_density_retry:
                 feedback_parts.append(
                     "This diagram's total text (across every label/detail/edge-label combined) is "
@@ -2265,14 +2638,28 @@ class DiagramService:
             try:
                 corrected = await self._request_spec(
                     purpose=purpose, prompt=prompt, caption=caption, course_title=course_title,
-                    memory=memory_text, kind_hint=retry_kind_hint, pin_kind=True, block_id=block.id,
-                    qa_feedback=" ".join(feedback_parts), existing_outline=existing_outline,
+                    memory=memory_text, kind_hint=retry_kind_hint, pin_kind=not allow_kind_switch_for_size,
+                    block_id=block.id, qa_feedback=" ".join(feedback_parts), existing_outline=existing_outline,
                     template_audience=template_audience, template_style=template_style,
                 )
                 corrected = self._normalise(corrected)
                 corrected_count = len([n for n in corrected.nodes if n.label.strip()])
-                kind_ok = not needs_kind_correction or not _kind_conflicts(kind_hint, corrected.normalised_kind())
-                count_ok = not needs_consolidation or corrected_count <= cap
+                corrected_kind = corrected.normalised_kind()
+                kind_ok = not needs_kind_correction or not _kind_conflicts(kind_hint, corrected_kind)
+                if (
+                    allow_kind_switch_for_size
+                    and corrected_kind != spec.normalised_kind()
+                    and corrected_kind in _FLOW_CHART_ALTERNATIVE_KINDS
+                ):
+                    # The model took this retry's own "switch to a better-
+                    # fitting kind" offer - judge the result by the NEW
+                    # kind's own node cap, not the original flow_chart/
+                    # process cap (`cap` above), which was never meant to
+                    # apply to a different shape (e.g. phased_process's own
+                    # cap of 12 is deliberately looser than flow_chart's 9).
+                    count_ok = corrected_count <= max_nodes_for(corrected_kind)
+                else:
+                    count_ok = not needs_consolidation or corrected_count <= cap
                 if kind_ok and count_ok:
                     spec = corrected
                     unresolved_connectivity_issues = (
@@ -2729,7 +3116,15 @@ class DiagramService:
         # Only actually re-renders (a cheap, deterministic, zero-AI-call
         # pass) when an icon genuinely needed overriding, so this is a true
         # no-op for the common case where nothing needed to change.
-        if apply_diagram_consistency(course_id, spec):
+        # `_apply_style_diversity` (see its own docstring) runs at this
+        # exact same point, for the exact same "final spec only" reason -
+        # unconditionally, not short-circuited by the consistency check,
+        # since either one changing something independently needs its own
+        # re-render.
+        needs_rerender = apply_diagram_consistency(course_id, spec)
+        if _apply_style_diversity(course_id, spec):
+            needs_rerender = True
+        if needs_rerender:
             try:
                 svg_bytes, width, height = render_diagram_svg(spec, template.theme)
             except Exception as exc:  # noqa: BLE001 - keep the pre-override render rather than fail the block

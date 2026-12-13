@@ -118,9 +118,12 @@ class MockAIClient(AIClient):
         system: str = "",
         schema: type[BaseModel] | None = None,
         phase: str = "research",
+        purpose: str = "",
         on_event: Callable[[str], None] | None = None,
     ) -> ResearchResult:
-        self.calls.append({"kind": "research", "deep": deep, "structured": schema is not None})
+        self.calls.append(
+            {"kind": "research", "deep": deep, "structured": schema is not None, "purpose": purpose}
+        )
         title = _line(_TITLE_RE, prompt, "the chapter topic")
         if on_event is not None:
             # Same "real payload, just paced" convention as structured()'s

@@ -335,6 +335,20 @@ class Settings(BaseSettings):
     # avoids this backend routinely hitting the executor's own 429 "busy"
     # response under normal parallel-chapter load.
     code_execution_concurrency: int = Field(default=2, ge=0, le=32)
+
+    # --- plagiarism / copyright QA (FRD FR-QA-01/FR-QA-02/FR-QA-03) ---------
+    # app.services.plagiarism_qa.check_source_overlap (comparing a written
+    # block against the chapter's own reference material - uploaded source
+    # documents, the knowledge library, web research) is deterministic and
+    # free, so it always runs, like every other structural check in
+    # app.agents.reviewer - no flag. These two settings govern only its
+    # sibling, check_web_overlap: a real, grounded web-search call per
+    # checked block (AIClient.research), so - exactly like code-cell
+    # execution verification above - it needs its own kill switch and a
+    # conservative per-chapter budget cap bounding the added latency/cost.
+    enable_plagiarism_web_check: bool = True
+    plagiarism_web_check_max_passages_per_chapter: int = Field(default=3, ge=1, le=20)
+    plagiarism_web_check_concurrency: int = Field(default=2, ge=0, le=32)
     #  Trim the context handed to the writer / reviewer: input size is latency.
     research_context_chars: int = Field(default=6000, ge=1000, le=40000)
     reviewer_context_chars: int = Field(default=20000, ge=2000, le=120000)
@@ -677,6 +691,7 @@ class Settings(BaseSettings):
             "visual_review": self.visual_review_concurrency,
             "visual_repair": self.visual_repair_concurrency,
             "wikimedia": self.wikimedia_concurrency,
+            "plagiarism_web_check": self.plagiarism_web_check_concurrency,
         }.get(phase, 0)
         return override or self.max_concurrency
 

@@ -228,6 +228,40 @@ def _entity_icon_char(entity: VisualEntity) -> str:
     return first_char.upper() if first_char.isalpha() else "◆"
 
 
+def _step_icon_char(step: VisualStep) -> str:
+    """Same unchecked-whole-word bug as `_entity_icon_char` above (see that
+    function's own "Second root-cause fix" paragraph), confirmed again in a
+    real "process" concept_experience visual: a planner set `step.icon` to
+    whole words ("message", "token", "database", "spark") instead of a
+    short glyph, and every one of this kind's three step-based renderers
+    (`_step_card_html`, `_zig_card_html`, `_timeline_entry_html`) dropped
+    that value straight into a FIXED-size container - `.cev-icon` (plain
+    bold text) or worse, `.cev-zig-blob`'s small 50px circle - with no
+    sanitization at all, unlike every entity-based renderer which already
+    goes through `_entity_icon_char`. Inside the fixed circle this produced
+    exactly the reported symptom: one step's word happened to be short
+    enough to sit on one line ("spark") while its neighbours wrapped
+    awkwardly across two ("prompt" -> "pro"/"mpt"), an inconsistent,
+    visibly broken look across what should be a uniform row of badges.
+
+    Deliberately returns "" (never a neutral "◆" placeholder) when nothing
+    short is available - unlike an entity, which has no other badge and so
+    is "never bare/iconless" by that function's own rule, a step ALWAYS
+    already shows its own number badge (`_zig_badge_html`/`.cev-step-
+    number`), so omitting a decorative icon glyph entirely is itself a
+    perfectly deliberate, finished-looking result, not a gap to paper over
+    with an invented symbol the model never asked for."""
+    icon = step.icon.strip()
+    if icon and len(icon) <= 2:
+        return icon
+    label = icon or step.label.strip()
+    core = re.sub(r"\s*\([^)]*\)\s*$", "", label).strip()
+    if not core or " " in core:
+        return ""
+    first_char = core[:1]
+    return first_char.upper() if first_char.isalpha() else ""
+
+
 # A property key that describes the card's own PRESENTATION rather than any
 # fact about the entity - e.g. a model emitting {"style": "border + drop
 # shadow"} (a real, confirmed case). Styling is this renderer's own job
@@ -684,6 +718,11 @@ def _concept_map_node_html(
     )
 
 
+# Extra perpendicular push (past the curve's own bow) for where a spoke's
+# relationship label sits - see _concept_map_curved_spoke_path's docstring.
+_CONCEPT_MAP_LABEL_OFFSET = 15.0
+
+
 def _concept_map_curved_spoke_path(
     *, x1: float, y1: float, x2: float, y2: float
 ) -> tuple[str, float, float]:
@@ -691,10 +730,18 @@ def _concept_map_curved_spoke_path(
     perpendicular to the straight line between them (a fixed, consistent
     "always bows the same way" curvature, not a randomised wobble) -
     matching a real hand-drawn concept-map's curved connectors instead of
-    a plain straight chord. Returns (path `d`, label_x,
-    label_y) - the label point is the curve's OWN midpoint (the quadratic
-    bezier at t=0.5), not the straight line's midpoint, so a label sits
-    visually ON the curve rather than floating off to one side of it."""
+    a plain straight chord. Returns (path `d`, label_x, label_y).
+
+    Diagram-correctness audit: the label point used to be the curve's OWN
+    midpoint (the quadratic bezier at t=0.5) - by construction, text
+    centred exactly on the line it names, which in practice rendered as
+    the label sitting on top of / through the connector rather than
+    "beside" it (confirmed on a real concept_map: "includes"/"anti-pattern"
+    labels visually overlapping their own spoke). The curve's own bow
+    already gives a perpendicular direction to push along; the label now
+    uses a LARGER bow than the curve's own path (curve shape is unchanged -
+    only where the label sits moves), landing it clearly to one side of
+    the line it's naming instead of centred on it."""
     dx, dy = x2 - x1, y2 - y1
     length = math.hypot(dx, dy) or 1.0
     px, py = -dy / length, dx / length  # unit vector perpendicular to the spoke
@@ -702,8 +749,12 @@ def _concept_map_curved_spoke_path(
     mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
     ctrl_x, ctrl_y = mx + px * bow, my + py * bow
     path_d = f"M{x1:.1f},{y1:.1f} Q{ctrl_x:.1f},{ctrl_y:.1f} {x2:.1f},{y2:.1f}"
-    label_x = 0.25 * x1 + 0.5 * ctrl_x + 0.25 * x2
-    label_y = 0.25 * y1 + 0.5 * ctrl_y + 0.25 * y2
+    # Label sits beside the curve, not on it - same perpendicular side as
+    # the curve's own bow, pushed an extra _CONCEPT_MAP_LABEL_OFFSET past it.
+    label_bow = bow + _CONCEPT_MAP_LABEL_OFFSET
+    label_ctrl_x, label_ctrl_y = mx + px * label_bow, my + py * label_bow
+    label_x = 0.25 * x1 + 0.5 * label_ctrl_x + 0.25 * x2
+    label_y = 0.25 * y1 + 0.5 * label_ctrl_y + 0.25 * y2
     return path_d, label_x, label_y
 
 
@@ -1196,7 +1247,8 @@ def _style_html(theme: TemplateTheme) -> str:
 .cev-technical{{
   font-family:{theme.mono_font_family};font-size:12.5px;background:{theme.surface_color};
   border:1px solid {theme.border_color};border-radius:8px;padding:8px 12px;text-align:center;
-  margin:0 auto 18px;max-width:fit-content;white-space:nowrap;overflow-x:auto;
+  margin:0 auto 18px;width:fit-content;max-width:100%;white-space:normal;
+  overflow-wrap:break-word;line-height:1.6;
 }}
 .cev-template-row{{display:flex;justify-content:center;margin-bottom:8px;}}
 .cev-flow-cue{{text-align:center;color:{theme.muted_color};font-size:12.5px;margin:2px 0 12px;line-height:1.5;animation:cevFadeUp .4s ease .15s both;}}
@@ -1260,7 +1312,11 @@ def _style_html(theme: TemplateTheme) -> str:
   border-radius:0;clip-path:polygon(25% 3%, 75% 3%, 100% 50%, 75% 97%, 25% 97%, 0% 50%);
 }}
 .cev-label{{font-size:15px;font-weight:800;margin-top:2px;}}
-.cev-props{{font-size:11.5px;margin-top:7px;display:flex;flex-direction:column;gap:3px;}}
+/* Diagram-correctness audit: 11.5px rendered at ~8.7px post-print-scale -
+   the same too-small-caption complaint that already drove the :only-child
+   tree-card bump to 13px (below). Raised the default too, not just that
+   one narrow case. */
+.cev-props{{font-size:13px;margin-top:7px;display:flex;flex-direction:column;gap:3px;}}
 .cev-prop{{display:block;}}
 .cev-prop b{{font-weight:700;margin-right:3px;}}
 .cev-actions{{font-size:11px;color:{theme.muted_color};margin-top:7px;}}
@@ -1328,7 +1384,10 @@ def _style_html(theme: TemplateTheme) -> str:
   font-size:11.5px;font-weight:800;display:flex;align-items:center;justify-content:center;margin:0 auto 5px;
   box-shadow:0 1px 3px rgba(0,0,0,.12);
 }}
-.cev-step-desc{{font-size:11px;color:{theme.muted_color};margin-top:5px;}}
+/* Diagram-correctness audit: 11px rendered at ~8.3px post-print-scale -
+   the step/timeline body text, genuinely hard to read on a printed page
+   (same category as the tree-card font fix already applied elsewhere). */
+.cev-step-desc{{font-size:13px;color:{theme.muted_color};margin-top:5px;}}
 .cev-step-arrow{{color:{theme.accent_color};font-size:22px;font-weight:700;padding:0 2px;}}
 /* comparison renderer */
 .cev-cmp-wrap{{overflow-x:auto;}}
@@ -1341,12 +1400,15 @@ def _style_html(theme: TemplateTheme) -> str:
 }}
 .cev-cmp-col .cev-icon-badge{{width:38px;height:38px;margin-bottom:6px;}}
 .cev-cmp-col .cev-icon{{font-size:18px;}}
-.cev-cmp-col-label{{font-size:13px;font-weight:800;word-break:break-word;}}
+.cev-cmp-col-label{{font-size:15px;font-weight:800;word-break:break-word;}}
+/* Diagram-correctness audit: row-label/cell text raised from 11.5px/12px -
+   the same too-small-caption complaint found across this file's other
+   body/detail text. */
 .cev-cmp-row-label{{
-  text-align:left;padding:9px 12px;font-size:11.5px;font-weight:700;color:{theme.muted_color};
+  text-align:left;padding:9px 12px;font-size:13px;font-weight:700;color:{theme.muted_color};
 }}
 .cev-cmp-cell{{
-  padding:9px 10px;text-align:center;font-size:12px;font-weight:600;color:{theme.text_color};
+  padding:9px 10px;text-align:center;font-size:13.5px;font-weight:600;color:{theme.text_color};
   border-top:1px solid {theme.border_color};
 }}
 .cev-cmp-table tbody tr:first-child .cev-cmp-cell{{border-top:2px solid {theme.border_color};}}
@@ -2046,6 +2108,35 @@ def _render_tree(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
 # ---------------------------------------------------------------------------
 
 
+def _data_structure_end_labels(spec: DiagramSpec) -> tuple[str, str, str, str]:
+    """(start_badge, end_badge, start_caption, end_caption) for
+    `_render_data_structure`'s two end markers.
+
+    Diagram-correctness audit: this used to be unconditionally FRONT/TOP for
+    every data_structure, which is factually wrong for a stack - a stack is
+    LIFO with exactly ONE active end ("top"), it has no "front" at all.
+    Reads `spec.structure_kind` (see that field's own docstring) to show
+    terminology that actually matches what's depicted; falls back to a
+    keyword search over `concept`/`title`/`core_message` for a spec
+    generated before `structure_kind` existed, defaulting to a plain list
+    (no badges/caption at all) rather than asserting an operation a plain
+    list/array doesn't have."""
+    kind = spec.structure_kind.strip().lower()
+    if not kind:
+        haystack = f"{spec.concept} {spec.title} {spec.core_message}".lower()
+        if "stack" in haystack:
+            kind = "stack"
+        elif "queue" in haystack or "deque" in haystack:
+            kind = "queue"
+        else:
+            kind = "list"
+    if kind == "stack":
+        return "", "TOP", "", "top of stack →"
+    if kind in ("queue", "deque"):
+        return "FRONT", "BACK", "← front", "back →"
+    return "", "", "", ""
+
+
 def _render_data_structure(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
     """Entities render as an ordered sequence - a stack/queue/linked-list's
     own front-to-back arrangement, taken directly from `entities`' own list
@@ -2070,26 +2161,26 @@ def _render_data_structure(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
         ends_html = ""
     else:
         last_index = len(spec.entities) - 1
+        start_badge, end_badge, start_caption, end_caption = _data_structure_end_labels(spec)
         items_html = "".join(
             f'<div class="cev-ds-item-wrap">'
             f'{_entity_card_html(entity, extra_class="cev-instance cev-ds-item", index=index)}'
             # A badge on the two end elements so a non-technical reader sees
             # at a glance *where* push/pop/enqueue/dequeue would act,
-            # without needing to read the "front / top-back" caption text.
-            + (f'<span class="cev-ds-end-badge">FRONT</span>' if index == 0 and last_index > 0 else "")
-            + (f'<span class="cev-ds-end-badge">TOP</span>' if index == last_index else "")
+            # without needing to read the caption text - see
+            # `_data_structure_end_labels`'s own docstring for why these
+            # differ by structure kind instead of always being FRONT/TOP.
+            + (f'<span class="cev-ds-end-badge">{_esc(start_badge)}</span>'
+               if start_badge and index == 0 and last_index > 0 else "")
+            + (f'<span class="cev-ds-end-badge">{_esc(end_badge)}</span>' if end_badge and index == last_index else "")
             + f'<div class="cev-ds-index">{index}</div>'
             f"</div>"
             for index, entity in enumerate(spec.entities)
         )
         track_class = "cev-ds-track"
-        # "front" (left) is where dequeue removes from; "top / back" (right) is
-        # where push/pop/enqueue conceptually act, matching the FRONT/TOP
-        # badges above regardless of whether the spec is stack-flavoured
-        # (top) or queue-flavoured (back).
         ends_html = (
-            '<div class="cev-ds-ends"><span>&larr; front</span><span>top / back &rarr;</span></div>'
-            if spec.entities
+            f'<div class="cev-ds-ends"><span>{_esc(start_caption)}</span><span>{_esc(end_caption)}</span></div>'
+            if spec.entities and (start_caption or end_caption)
             else ""
         )
 
@@ -2113,7 +2204,8 @@ def _render_data_structure(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
 def _step_card_html(step: VisualStep, index: int) -> str:
     role = _resolve_color_role(step.color_role)
     css_vars = f"--cev-fill:{role.fill};--cev-stroke:{role.stroke};--cev-text:{role.text};"
-    icon_html = f'<div class="cev-icon">{_esc(step.icon)}</div>' if step.icon.strip() else ""
+    icon_char = _step_icon_char(step)
+    icon_html = f'<div class="cev-icon">{_esc(icon_char)}</div>' if icon_char else ""
     desc_html = f'<div class="cev-step-desc">{_esc(step.description)}</div>' if step.description.strip() else ""
     delay = f"{min(index, 8) * 0.07:.2f}s"
     return (
@@ -2159,7 +2251,8 @@ def _zig_badge_html(index: int) -> str:
 def _zig_card_html(step: VisualStep, index: int, *, solo: bool = False) -> str:
     role = _resolve_color_role(step.color_role)
     css_vars = f"--cev-fill:{role.fill};--cev-stroke:{role.stroke};--cev-text:{role.text};"
-    icon_html = f'<span class="cev-zig-icon">{_esc(step.icon)}</span>' if step.icon.strip() else ""
+    icon_char = _step_icon_char(step)
+    icon_html = f'<span class="cev-zig-icon">{_esc(icon_char)}</span>' if icon_char else ""
     desc_html = f'<div class="cev-zig-desc">{_esc(step.description)}</div>' if step.description.strip() else ""
     classes = "cev-zig-card cev-zig-card-solo" if solo else "cev-zig-card"
     delay = f"{min(index, 8) * 0.07:.2f}s"
@@ -2315,7 +2408,8 @@ def _render_comparison(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
 def _timeline_entry_html(step: VisualStep, index: int) -> str:
     role = _resolve_color_role(step.color_role)
     css_vars = f"--cev-fill:{role.fill};--cev-stroke:{role.stroke};--cev-text:{role.text};"
-    icon_html = f'<div class="cev-icon">{_esc(step.icon)}</div>' if step.icon.strip() else ""
+    icon_char = _step_icon_char(step)
+    icon_html = f'<div class="cev-icon">{_esc(icon_char)}</div>' if icon_char else ""
     desc_html = f'<div class="cev-step-desc">{_esc(step.description)}</div>' if step.description.strip() else ""
     delay = f"{min(index, 8) * 0.07:.2f}s"
     return (

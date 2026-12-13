@@ -66,6 +66,10 @@ export interface BlockMeta {
   origin?: string;
   continued?: boolean;
   updated_at?: string | null;
+  // Recomputed fresh by the backend on every document load - see
+  // app.course.document.figure_numbering. null for any block that isn't a
+  // numbered figure.
+  figure_number?: string | null;
   [key: string]: unknown;
 }
 

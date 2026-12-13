@@ -91,6 +91,8 @@ async def test_update_visual_spec_re_renders_the_svg_with_the_new_label(service,
 
 
 async def test_update_visual_spec_honors_a_role_and_color_override(service, documents, technical_input):
+    from app.render.diagram_renderer import _shade
+
     record, _document = await _seeded_document(service, documents, technical_input)
     edited = _spec_dict()
     edited["nodes"][0]["role"] = "start"
@@ -100,7 +102,12 @@ async def test_update_visual_spec_honors_a_role_and_color_override(service, docu
 
     svg_bytes = documents.storage.asset_abs_path(record.course_id, response.block.content["path"]).read_bytes()
     text = svg_bytes.decode("utf-8")
-    assert "#bbf7d0" in text  # the "start" role's default fill, now applied via the override
+    # The "start" role's own default colour, now applied via the override -
+    # accepting either the plain hue or its own `_shade`-darkened variant
+    # since some alt flow_chart styles (e.g. "scurve", see its own `fill =
+    # stroke` swap in _layout_process_scurve) deliberately draw the badge
+    # as a solid flat shape in the darker shade rather than the plain hue.
+    assert "#16a34a" in text or _shade("#16a34a", toward_black=0.3) in text
     assert "#f59e0b" in text  # the custom node's own stroke colour
 
 

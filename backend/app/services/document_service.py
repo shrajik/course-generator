@@ -11,6 +11,7 @@ from app.core.errors import NotFoundError, ValidationFailedError
 from app.core.ids import course_id_for_document, utc_now_iso
 from app.core.logging import get_logger
 from app.course.document.builder import reflow_document
+from app.course.document.figure_numbering import assign_figure_numbers
 from app.course.document.patcher import apply_patch
 from app.course.document.visual_repair import audit_and_repair_visuals
 from app.course.templates.registry import ensure_template_loaded, load_template
@@ -125,9 +126,16 @@ class DocumentService:
     async def load(self, document_id: str) -> CourseDocument:
         if self.use_db:
             async with get_database_service() as db:
-                return await db.load_document(document_id)
-        course_id = self.storage.resolve_course_id_for_document(document_id)
-        return self.storage.load_document(course_id)
+                document = await db.load_document(document_id)
+        else:
+            course_id = self.storage.resolve_course_id_for_document(document_id)
+            document = self.storage.load_document(course_id)
+        # Recomputed fresh on every load (never trusted from storage) so a
+        # figure inserted, removed or reordered since the last save can
+        # never leave a stale "Figure N" label behind - see
+        # figure_numbering's own docstring for the full rationale.
+        assign_figure_numbers(document)
+        return document
 
     # --- manual editor saves ------------------------------------------------
     async def save(self, document_id: str, incoming: CourseDocument) -> CourseDocument:
@@ -171,6 +179,9 @@ class DocumentService:
 
         await self._save_document(document)
         log.info("Saved manual edits to %s (v%s)", document_id, document.version)
+        # The editor's own response, not just the next GET, must reflect any
+        # figure the save just added/removed/reordered.
+        assign_figure_numbers(document)
         return document
 
     # --- AI editing -------------------------------------------------------

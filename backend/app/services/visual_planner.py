@@ -306,6 +306,13 @@ Fill these fields:
   stray summary entity there gets added to or removed instead of a real
   element - name/length/slice-example facts about the structure as a whole
   belong in `core_message` or `technical_signature`, not as an extra entity.
+- `structure_kind`: ONLY for "data_structure" - exactly one of "stack",
+  "queue", "deque", "list" naming what's actually being depicted (blank for
+  every other representation). The renderer uses this to label the
+  structure's active end(s) correctly - a stack has no "front" at all (one
+  active end, "top"), a queue has a separate "front" (dequeue end) and
+  "back" (enqueue end), a plain list/array has neither. Get this right:
+  it directly drives what the visual tells the learner, not cosmetics.
   Each entity has an `id` (short, stable), `label`,
   `role`, `properties` (a dict of short property-name to short value, e.g.
   {"color": "Red"} - never a full sentence as a value). Every key must be a
