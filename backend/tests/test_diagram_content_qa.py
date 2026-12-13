@@ -16,6 +16,7 @@ from app.services.diagram_content_qa import (
     MISSPELLED_OR_GARBLED_TEXT,
     NUMERIC_CONTRADICTS_SOURCE_TEXT,
     OFF_TOPIC,
+    PROMPT_INSTRUCTION_LEAKED_INTO_LABEL,
     SOURCE_GROUNDING_UNSUPPORTED,
     STRUCTURALLY_GARBLED_TEXT,
     UNNECESSARILY_COMPLEX,
@@ -81,6 +82,23 @@ async def test_source_filename_in_edge_label_short_circuits_before_any_ai_call()
     result = await evaluate_content(spec, brief="Explain the request flow.", course_title="T", ai=_ExplodingAI(None))
     assert not result.passed
     assert {issue.reason for issue in result.issues} == {CITATION_LEAKED_INTO_LABEL}
+    assert all(issue.deterministic for issue in result.issues)
+
+
+async def test_prompt_instruction_marker_leaked_into_node_label_short_circuits_before_any_ai_call():
+    """Layer 0 (deterministic, free): a real, confirmed production case - a
+    concept_map's node literally read "REQUESTED DIAGRAM TYPE: concept_map",
+    the model having echoed `DiagramService`'s own internal prompt-scaffolding
+    header back as if it were subject-matter content (most likely under heavy
+    rate-limit retry pressure degrading the completion's coherence). Never
+    spends the LLM critique call to confirm it."""
+    spec = _spec(kind="concept_map", nodes=[
+        DiagramNode(id="a", label="REQUESTED DIAGRAM TYPE: concept_map", detail="Illustrates"),
+        DiagramNode(id="b", label="Using UDP for transactional operations"),
+    ])
+    result = await evaluate_content(spec, brief="Explain common connection mistakes.", course_title="T", ai=_ExplodingAI(None))
+    assert not result.passed
+    assert {issue.reason for issue in result.issues} == {PROMPT_INSTRUCTION_LEAKED_INTO_LABEL}
     assert all(issue.deterministic for issue in result.issues)
 
 

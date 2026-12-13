@@ -1142,24 +1142,26 @@ def test_dfd_branching_issue_is_a_noop_for_a_pure_chain_but_flags_a_real_branch(
     assert _dfd_branching_issue(other_kind) is None
 
 
-async def test_a_branching_dfd_retries_pinned_to_swimlane_and_resolves_cleanly(service, monkeypatch):
+async def test_a_branching_dfd_retries_pinned_to_flow_network_and_resolves_cleanly(service, monkeypatch):
     """The real fix for the dropped-edges bug above: a data_flow_diagram
-    whose real edges branch/merge/loop retries pinned to 'swimlane' (the one
-    sequential-family kind built to show lanes/branching call paths) rather
-    than asking for a smaller/cleaner data_flow_diagram, since there is no
-    such thing - any genuinely branching content silently loses edges in
-    that kind no matter how few nodes it has."""
+    whose real edges branch/merge/loop retries pinned to 'flow_network' (the
+    unconstrained-by-lane-count kind built to show real branch/merge/loop-back
+    connections - see DIAGRAM_KINDS' own comment) rather than asking for a
+    smaller/cleaner data_flow_diagram, since there is no such thing - any
+    genuinely branching content silently loses edges in that kind no matter
+    how few nodes it has. This used to retry pinned to 'swimlane' before that
+    kind became restricted (see DIAGRAM_SYSTEM's own bullet on why)."""
     template = load_template("technical")
     block = _diagram_block(diagram_kind="")
     captured: dict = {}
 
-    def _clean_swimlane_spec() -> DiagramSpec:
+    def _clean_flow_network_spec() -> DiagramSpec:
         return DiagramSpec(
-            kind="swimlane",
+            kind="flow_network",
             nodes=[
-                DiagramNode(id="client", label="Client", lane="App Server"),
-                DiagramNode(id="api", label="API", lane="App Server"),
-                DiagramNode(id="policy", label="Policy Engine", lane="Control Plane"),
+                DiagramNode(id="client", label="Client"),
+                DiagramNode(id="api", label="API"),
+                DiagramNode(id="policy", label="Policy Engine"),
             ],
             edges=[
                 DiagramEdge(source="client", target="api"),
@@ -1176,7 +1178,7 @@ async def test_a_branching_dfd_retries_pinned_to_swimlane_and_resolves_cleanly(s
         captured["kind_hint"] = kind_hint
         captured["pin_kind"] = pin_kind
         captured["qa_feedback"] = qa_feedback
-        return _clean_swimlane_spec()
+        return _clean_flow_network_spec()
 
     monkeypatch.setattr(DiagramService, "_request_spec", fake_request_spec)
 
@@ -1185,9 +1187,9 @@ async def test_a_branching_dfd_retries_pinned_to_swimlane_and_resolves_cleanly(s
     )
 
     assert ok is True
-    assert captured["kind_hint"] == "swimlane"
+    assert captured["kind_hint"] == "flow_network"
     assert captured["pin_kind"] is True
-    assert "swimlane" in captured["qa_feedback"]
+    assert "flow_network" in captured["qa_feedback"]
 
 
 async def test_a_dfd_still_branching_after_retry_is_withheld_not_shipped_wrong(service, monkeypatch):
@@ -1225,6 +1227,67 @@ async def test_a_dfd_still_branching_after_retry_is_withheld_not_shipped_wrong(s
     assert block.content.get("omitted_after_qa_failure") is True
     assert block.content.get("path") is None
     assert block.content["kind"] == "diagram"  # intent preserved for next time, never a raster fallback
+
+
+async def test_a_model_that_still_picks_swimlane_is_retried_toward_sequence_diagram(service, monkeypatch):
+    """`swimlane` is restricted (see DIAGRAM_SYSTEM's own bullet - real,
+    confirmed rendering-quality complaints across multiple courses). A model
+    that reaches for it anyway (against that explicit instruction) gets one
+    retry pinned to sequence_diagram rather than shipping it, mirroring the
+    exact same combined-retry mechanism needs_kind_correction already uses."""
+    template = load_template("technical")
+    block = _diagram_block(diagram_kind="")
+    captured: dict = {}
+
+    def _bad_swimlane_spec() -> DiagramSpec:
+        return DiagramSpec(
+            kind="swimlane",
+            nodes=[
+                DiagramNode(id="a", label="Customer", lane="Customer"),
+                DiagramNode(id="b", label="Agent", lane="Support Agent"),
+                DiagramNode(id="c", label="Billing", lane="Billing System"),
+            ],
+            edges=[
+                DiagramEdge(source="a", target="b"),
+                DiagramEdge(source="b", target="c"),
+            ],
+        )
+
+    def _clean_sequence_diagram_spec() -> DiagramSpec:
+        return DiagramSpec(
+            kind="sequence_diagram",
+            nodes=[
+                DiagramNode(id="a", label="Customer"),
+                DiagramNode(id="b", label="Agent"),
+                DiagramNode(id="c", label="Billing"),
+            ],
+            edges=[
+                DiagramEdge(source="a", target="b", label="raises ticket"),
+                DiagramEdge(source="b", target="c", label="forwards charge"),
+            ],
+        )
+
+    calls = {"n": 0}
+
+    async def fake_request_spec(self, *, kind_hint, pin_kind, qa_feedback="", **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _bad_swimlane_spec()
+        captured["kind_hint"] = kind_hint
+        captured["pin_kind"] = pin_kind
+        captured["qa_feedback"] = qa_feedback
+        return _clean_sequence_diagram_spec()
+
+    monkeypatch.setattr(DiagramService, "_request_spec", fake_request_spec)
+
+    ok = await service.images.diagrams.generate_for_block(
+        course_id="course_swimlane_restricted", block=block, template=template, course_title="Test Course",
+    )
+
+    assert ok is True
+    assert captured["kind_hint"] == "sequence_diagram"
+    assert "restricted" in captured["qa_feedback"]
+    assert block.content.get("kind") == "diagram"
 
 
 # ---------------------------------------------------------------------------
@@ -5817,6 +5880,64 @@ def test_swimlane_renders_one_header_per_lane_and_all_nodes():
     assert width > 0 and height > 0
 
 
+def test_swimlane_widens_its_canvas_for_many_lanes_with_dense_text():
+    """A real, confirmed bug from a real generated course: a 5-lane
+    swimlane (Client/DNS/CDN Edge/Origin/Monitoring), each node carrying a
+    one-sentence detail, used to render at the single shared CANVAS_WIDTH
+    (880px) regardless of lane count - squeezing each lane to ~140px and
+    forcing every detail sentence to wrap across many lines, producing an
+    880x2372 image (over 2.7x taller than wide). Embedded on a page, the
+    page-fit scaler then had to shrink that already-narrow width even
+    further to fit the extreme height - "doesn't fill the page, text is
+    tiny, arrows look bad". A 5-lane case with this much text must now
+    render both wider AND with a much saner (far less tall) aspect ratio,
+    while staying completely clean per diagram_render_qa - confirming the
+    widened canvas never pushes text below the readability floor."""
+    nodes = [
+        DiagramNode(id="client", label="Client (user agent)", lane="Client",
+                    detail="Sends DNS query, then HTTP request to resolved address"),
+        DiagramNode(id="dns", label="DNS resolver", lane="DNS",
+                    detail="Returns a CDN edge address - steers the user to an edge"),
+        DiagramNode(id="forward", label="Forward request to origin", lane="CDN Edge",
+                    detail="Forwards request when cache miss or cached content is considered stale"),
+        DiagramNode(id="cachecheck", label="CDN edge - cache check", lane="CDN Edge",
+                    detail="Checks cache and applies Cache-Control rules from origin; "
+                    "uses origin health status when routing"),
+        DiagramNode(id="serve", label="Serve cached response", lane="CDN Edge",
+                    detail="Responds directly from cache to the client"),
+        DiagramNode(id="origin", label="Origin server", lane="Origin",
+                    detail="Authoritative content source; sets Cache-Control on responses"),
+        DiagramNode(id="health", label="Health monitoring", lane="Monitoring",
+                    detail="Probes origin availability and reports health to the CDN; "
+                    "influences a CDN routing decisions"),
+    ]
+    edges = [
+        DiagramEdge(source="client", target="dns"),
+        DiagramEdge(source="dns", target="cachecheck"),
+        DiagramEdge(source="cachecheck", target="forward"),
+        DiagramEdge(source="forward", target="origin"),
+        DiagramEdge(source="origin", target="health"),
+        DiagramEdge(source="health", target="cachecheck"),
+        DiagramEdge(source="cachecheck", target="serve"),
+        DiagramEdge(source="serve", target="client"),
+    ]
+    spec = DiagramSpec(kind="swimlane", title="How DNS + CDN steer a user to edge and origin", nodes=nodes, edges=edges)
+    svg_bytes, width, height = render_diagram_svg(spec, TemplateTheme())
+    assert width > CANVAS_WIDTH, "a 5-lane, text-dense swimlane must widen past the old fixed canvas"
+    assert height / width < 2.0, f"aspect ratio {height/width:.2f} is still far too tall for a page-embedded diagram"
+    assert validate_rendered_svg(svg_bytes, kind="swimlane") == []
+
+
+def test_swimlane_canvas_is_unchanged_for_an_ordinary_two_or_three_lane_case():
+    """The widening fix above must be a genuine no-op for the common,
+    already-working case: a 2-3 lane swimlane already fits comfortably
+    within the shared CANVAS_WIDTH, so it must keep rendering at exactly
+    that width - never narrower, never wider for no reason."""
+    spec = _swimlane_spec()  # 3 lanes: Customer / Support Agent / Billing System
+    _svg_bytes, width, _height = render_diagram_svg(spec, TemplateTheme())
+    assert width == CANVAS_WIDTH
+
+
 def test_swimlane_draws_a_full_height_lane_band_not_just_a_header():
     """A real, confirmed design gap: this renderer used to draw only a
     coloured HEADER at the top of each lane, with nothing marking a
@@ -6951,6 +7072,43 @@ def test_flow_chart_step_cards_header_band_is_never_misread_as_an_edge():
     assert text.count('<g class="diagram-icon">') >= 1  # at least one dot-diamond connector
     for node in spec.nodes:
         assert node.label in text
+
+
+def test_step_cards_row_wrap_arrow_stops_short_of_the_next_cards_header():
+    """Real, confirmed regression this guards (a "Convert user journey ->
+    SLO & capacity plan" flow_chart): the row-wrap rail's arrowhead used
+    to land exactly on the next row's first card's own top edge, visually
+    piercing into/merging with that card's coloured header band instead of
+    pointing cleanly at it from above. The arrow's tip must stop
+    `_STEP_CARD_ROW_ARROW_GAP` px short of the card, same "touches, never
+    crosses into" convention every other box-targeting connector in this
+    module already follows via `_shorten_to_box_edge`."""
+    import re
+
+    from app.render.diagram_renderer import (
+        _STEP_CARD_ROW_ARROW_GAP,
+        _layout_process_step_cards,
+    )
+
+    nodes = [DiagramNode(id=f"n{i}", label=f"Step {i}", detail="A short detail.") for i in range(7)]
+    elements, _height = _layout_process_step_cards(nodes, theme=TemplateTheme(), top=40.0)
+    svg_text = "".join(elements)
+
+    card_tops = sorted(
+        float(y) for y in re.findall(r'<rect class="diagram-box"[^>]*y="([\d.]+)"', svg_text)
+    )
+    rail_paths = re.findall(
+        r'<path d="M[\d.]+,[\d.]+ L[\d.]+,[\d.]+ L[\d.]+,[\d.]+ L[\d.]+,([\d.]+)" fill="none"[^>]*marker-end',
+        svg_text,
+    )
+    assert len(rail_paths) == 2  # 7 nodes wraps into 3 rows -> 2 row-boundary connectors
+    for tip_y_str in rail_paths:
+        tip_y = float(tip_y_str)
+        # The tip must land just above SOME card's own top edge, with
+        # exactly the configured gap - never touching (gap == 0) and never
+        # drifting past a different, unrelated amount.
+        matching_card_top = min(card_tops, key=lambda top: abs((top - _STEP_CARD_ROW_ARROW_GAP) - tip_y))
+        assert abs((matching_card_top - _STEP_CARD_ROW_ARROW_GAP) - tip_y) < 0.5
 
 
 def test_flow_chart_scurve_big_number_never_overlaps_wrapped_text():

@@ -1441,7 +1441,8 @@ How to produce blocks:
   tell which one was B, the surface normal, or the sign convention).
 - Set `diagram_kind` whenever you can tell which shape fits (flow_chart,
   process, cycle, concept_map, hierarchy, comparison, smart_art,
-  data_flow_diagram, er_diagram, swimlane, pyramid, funnel, honeycomb,
+  data_flow_diagram, er_diagram, sequence_diagram (NEVER swimlane, which is
+  restricted - see DIAGRAM_SYSTEM's own reasoning), pyramid, funnel, honeycomb,
   puzzle_pieces, gears_process, matrix, radial_mindmap, venn,
   chevron_process, timeline, staircase_process, balance_comparison,
   nested_circles, network_mesh, flow_network, radial_flow, decision_tree,
@@ -2086,8 +2087,9 @@ Rules:
   concept_map for an abstract structure's components and how they relate,
   hierarchy, comparison, smart_art, data_flow_diagram for a system/pipeline
   walkthrough needing distinct external-caller/data-store shapes, er_diagram
-  for a genuine multi-table database schema, swimlane for a process where
-  which role/actor/system does each step is itself part of the point) -
+  for a genuine multi-table database schema, sequence_diagram for a process
+  where which role/actor/system does each step is itself part of the point -
+  NEVER swimlane, which is restricted; see DIAGRAM_SYSTEM's own reasoning) -
   never diagram the course/lesson itself, only the subject matter. Leave `kind`
   as "illustration" (the default) for a photographic/artistic scene - this
   includes a coordinate-axis graph or curve (a supply-and-demand curve, a

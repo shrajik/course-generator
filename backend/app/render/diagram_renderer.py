@@ -3666,6 +3666,20 @@ _LANE_COLORS = [
 # drawn as a straight line through an intervening row's node and text).
 _SWIMLANE_RAIL_RESERVE = 70.0
 
+# The least a swimlane's own body width (`lane_w - 20`, see `_node_block`'s
+# own 20px side inset) can be and still wrap a normal one-to-two-sentence
+# node detail onto a readable few lines - see `_layout_swimlane`'s own
+# comment on the real, confirmed bug (a 5-lane diagram squeezed to ~140px
+# lanes) this floor, applied to the diagram's own CANVAS width rather than
+# just its lane width, fixes.
+_MIN_SWIMLANE_LANE_W = 210.0
+
+# The most this diagram's own canvas can widen to and still clear
+# app.services.diagram_render_qa's own readability floor once displayed at
+# the page's real content width - see `_layout_swimlane`'s own comment on
+# this cap, right where it's applied.
+_MAX_SWIMLANE_CANVAS_W = 1100.0
+
 
 def _segment_crosses_any_box(
     x1: float, y1: float, x2: float, y2: float, boxes: list[tuple[float, float, float, float]], *, inset: float = 2.0
@@ -3699,7 +3713,7 @@ def _segment_crosses_any_box(
 
 def _layout_swimlane(
     nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
-) -> tuple[list[str], float]:
+) -> tuple[list[str], float, float]:
     """A swimlane: one coloured-header column per distinct `node.lane`
     (lanes appear left to right in the order first seen). Nodes are grouped
     into ROWS - step 0 is whichever node(s) have no incoming edge, step N is
@@ -3729,7 +3743,40 @@ def _layout_swimlane(
         if lane not in lanes:
             lanes.append(lane)
     if not lanes:
-        return [], 0.0
+        return [], CANVAS_WIDTH, 0.0
+
+    # A real, confirmed bug independent of everything else in this
+    # function: this diagram's own width used to always be the fixed,
+    # shared `CANVAS_WIDTH` (880px) no matter how many lanes it had, so
+    # a 4-5 lane swimlane (one real generated course had 5: Client, DNS,
+    # CDN Edge, Origin, Monitoring) squeezed each lane into ~140px, forcing
+    # every node's own detail sentence to wrap across many lines - the
+    # resulting diagram measured a genuine 880x2372 (height 2.7x its own
+    # width). Embedded on a page, the page-fit scaler then had to shrink
+    # that already-narrow width even further to make the extreme height
+    # fit - exactly the "doesn't fill the page, text is tiny, arrows look
+    # bad" complaint. The fix: widen the CANVAS, like `hierarchy`/
+    # `concept_map`/`er_diagram` already do for their own content-driven
+    # reasons (see their own `canvas_w = max(CANVAS_WIDTH, ...)` lines) -
+    # every lane keeps at least `_MIN_SWIMLANE_LANE_W` of real body width,
+    # so a many-lane swimlane renders WIDE (its natural, legible shape)
+    # instead of TALL. A 2-3 lane swimlane is unaffected (already fits
+    # comfortably within CANVAS_WIDTH, so `max(...)` keeps the old width).
+    #
+    # Capped at `_MAX_SWIMLANE_CANVAS_W`, though: a canvas widened without
+    # limit would eventually fail app.services.diagram_render_qa's own
+    # `readability_issues` check - a diagram's text is baked into its SVG,
+    # so once this is scaled down to the page's real ~666px content width,
+    # a canvas much past this cap would shrink the node label (drawn at
+    # LABEL_SIZE=19.0 - see `_node_block`) below the 11px readability
+    # floor (666 * 19.0 / 11.0 ~= 1150px; this cap leaves real margin
+    # under that line). Past this many lanes, lane width shrinks back
+    # toward the old per-lane floor just below - a bounded trade-off
+    # (reads less spacious, never unreadable), same philosophy as every
+    # other width-vs-legibility floor in this module.
+    lane_gap = 20.0
+    min_total_w = len(lanes) * _MIN_SWIMLANE_LANE_W + (len(lanes) - 1) * lane_gap
+    canvas_w = max(CANVAS_WIDTH, min(min_total_w + 2 * MARGIN, _MAX_SWIMLANE_CANVAS_W))
 
     rows = _swimlane_rows(nodes, edges)
     rows_grouped: dict[int, list[DiagramNode]] = {}
@@ -3745,8 +3792,7 @@ def _layout_swimlane(
         # ONLY when at least one edge actually needs the rail (checked
         # below) - an ordinary swimlane with no skip/back edges keeps its
         # lanes at their full, un-shrunk width.
-        total_w = CANVAS_WIDTH - 2 * MARGIN - (_SWIMLANE_RAIL_RESERVE if reserve_rail else 0.0)
-        lane_gap = 20.0
+        total_w = canvas_w - 2 * MARGIN - (_SWIMLANE_RAIL_RESERVE if reserve_rail else 0.0)
         lane_w = max((total_w - lane_gap * (len(lanes) - 1)) / len(lanes), 140.0)
         body_top = top + _LANE_HEADER_H + 24.0
         lane_x: dict[str, float] = {}
@@ -3811,7 +3857,7 @@ def _layout_swimlane(
 
     sorted_rows = sorted(row_bounds)
     row_order = {r: i for i, r in enumerate(sorted_rows)}
-    rail_x = CANVAS_WIDTH - MARGIN - _SWIMLANE_RAIL_RESERVE / 2
+    rail_x = canvas_w - MARGIN - _SWIMLANE_RAIL_RESERVE / 2
     placed_rails: list[tuple[float, float, float]] = []
     # A GLOBAL counter, one per rerouted edge (not per node/side): every
     # reroute gets its own offset magnitude+sign combination
@@ -4026,11 +4072,11 @@ def _layout_swimlane(
 
     bottom = lane_bottom
     if key_entries:
-        key_rows, key_h = _key_table_rows(key_entries, top=bottom + 24.0, width=CANVAS_WIDTH - 2 * MARGIN, theme=theme)
+        key_rows, key_h = _key_table_rows(key_entries, top=bottom + 24.0, width=canvas_w - 2 * MARGIN, theme=theme)
         elements.extend(key_rows)
         bottom += 24.0 + key_h
 
-    return elements, bottom - top
+    return elements, canvas_w, bottom - top
 
 
 # --- textbook-style ring/wheel (flow_chart/process/cycle, concept_map) ----
@@ -6098,6 +6144,7 @@ def _layout_process_ribbon(
 _STEP_CARD_W = 190.0
 _STEP_CARD_GAP_X = 46.0
 _STEP_CARD_GAP_Y = 56.0
+_STEP_CARD_ROW_ARROW_GAP = 8.0
 _STEP_CARD_LABEL_SIZE = 18.0
 _STEP_CARD_DETAIL_SIZE = 14.5
 _STEP_CARD_HEADER_H = 78.0
@@ -6264,9 +6311,21 @@ def _layout_process_step_cards(
             last_x, last_cy, last_hw, last_hh = centers[index + row_count - 1]
             next_x, next_cy, next_hw, next_hh = centers[index + row_count]
             rail_y = last_cy + last_hh + gap_y / 2
+            # Root-cause fix (real, confirmed course render, a "Convert user
+            # journey -> SLO & capacity plan" flow_chart): the rail's final
+            # vertical segment used to run all the way to `next_cy -
+            # next_hh`, the next card's own top edge, with `marker-end`
+            # landing the arrowhead triangle exactly there - visually
+            # confirmed as the tip piercing into/merging with the card's
+            # coloured header band instead of pointing cleanly at it from
+            # above. `_STEP_CARD_ROW_ARROW_GAP` pulls the tip back a few px
+            # short of the edge, the same "arrow touches the box, doesn't
+            # cross into it" clearance every other box-targeting connector
+            # in this module already gets via `_shorten_to_box_edge`.
+            arrow_tip_y = next_cy - next_hh - _STEP_CARD_ROW_ARROW_GAP
             connector_elements.append(
                 f'<path d="M{last_x:.1f},{last_cy + last_hh:.1f} L{last_x:.1f},{rail_y:.1f} '
-                f'L{next_x:.1f},{rail_y:.1f} L{next_x:.1f},{next_cy - next_hh:.1f}" '
+                f'L{next_x:.1f},{rail_y:.1f} L{next_x:.1f},{arrow_tip_y:.1f}" '
                 f'fill="none" stroke="{theme.accent_color}" stroke-width="2.5" stroke-linejoin="round" '
                 f'marker-end="url(#diagram-arrow)"/>'
             )
@@ -16668,7 +16727,8 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
     kind = spec.normalised_kind()
     top = MARGIN
     title_svg = ""
-    if spec.title.strip():
+    has_title = bool(spec.title.strip())
+    if has_title:
         # max_lines was a hard 1 - a title longer than one line at this
         # width (very common: this module's own titles are routinely
         # prefixed "Fig. N: " and often end in a parenthetical, e.g. "Fig.
@@ -16687,10 +16747,30 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
         # `_wrap`/`_text` calls, same 2-line-never-truncate guarantee) -
         # only the background behind it and its colour are new, so every
         # existing "does the title text say X" test keeps passing.
+        # The bar's own markup (rect + centred text) is built LATER, once
+        # `canvas_w` is final (see just below the kind dispatch, right before
+        # `canvas_h` is computed) - not here, where only the DEFAULT
+        # `CANVAS_WIDTH` is known yet. Root-cause fix for a real, confirmed
+        # bug: well over a dozen kinds (concept_map, hierarchy, swimlane,
+        # network_mesh, decision_tree, sequence_diagram, ...) widen their OWN
+        # canvas past CANVAS_WIDTH after this point, but the title bar used
+        # to be drawn right here, baked to the OLD, narrower CANVAS_WIDTH - so
+        # on every one of those widened diagrams the finished title banner
+        # visibly stopped short of the canvas's real right edge, reading as
+        # left-aligned rather than centred/full-width (a real screenshot: a
+        # concept_map wheel wider than CANVAS_WIDTH left its title banner
+        # ending well before the wheel's own rightmost circle). The WRAP
+        # width stays CANVAS_WIDTH-based deliberately, never canvas_w (which
+        # isn't known yet, and re-wrapping wider after the fact could change
+        # the line count/height computed here, shifting `top` and every
+        # layout function's placement below it out from under them) - a
+        # title that already wraps cleanly at the narrower width only ever
+        # needs MORE room once centred on a wider canvas, never less, so this
+        # never reintroduces the truncation bug the 2-line wrap exists for.
         title_font_size = _scaled_font_size(21)
         title_lines = _wrap(spec.title, font_size=title_font_size, width=CANVAS_WIDTH - 2 * MARGIN - 32, max_lines=2, bold=True)
         bar_pad = 14.0
-        _title_text_svg, title_text_h = _text(
+        _, title_text_h = _text(
             CANVAS_WIDTH / 2,
             top + bar_pad + title_font_size,
             title_lines,
@@ -16700,13 +16780,7 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
             font_family=theme.font_family,
         )
         bar_h = title_text_h + 2 * bar_pad
-        bar_w = CANVAS_WIDTH - 2 * MARGIN
-        title_svg = (
-            f'<rect x="{MARGIN:.1f}" y="{top:.1f}" width="{bar_w:.1f}" height="{bar_h:.1f}" rx="12" '
-            f'fill="{theme.accent_color}" filter="url(#{_SHADOW_FILTER_ID})"/>'
-            f"{_sheen_overlay_rect(MARGIN, top, bar_w, bar_h, 12)}"
-            f"{_title_text_svg}"
-        )
+        title_top = top
         title_h = bar_h
         top += title_h + 20
 
@@ -16760,7 +16834,7 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
     elif kind == "data_flow_diagram":
         elements, content_h = _layout_dfd(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "swimlane":
-        elements, content_h = _layout_swimlane(spec.nodes, spec.edges, theme=theme, top=top)
+        elements, canvas_w, content_h = _layout_swimlane(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "hierarchy":
         elements, content_h, canvas_w = _layout_hierarchy(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "comparison":
@@ -16950,6 +17024,29 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
             elements, content_h = _layout_vertical(
                 spec.nodes, spec.edges, theme=theme, connected=False, top=top, icon_badge=True,
             )
+
+    if has_title:
+        # Built here, now that `canvas_w` is final (see the big comment at
+        # this title's own `title_lines`/`bar_h` computation above for why) -
+        # centred on and spanning the ACTUAL canvas, whatever width the
+        # dispatch above settled on, not the default CANVAS_WIDTH this
+        # function started with.
+        bar_w = canvas_w - 2 * MARGIN
+        title_text_svg, _ = _text(
+            canvas_w / 2,
+            title_top + bar_pad + title_font_size,
+            title_lines,
+            font_size=title_font_size,
+            weight=700,
+            color="#ffffff",
+            font_family=theme.font_family,
+        )
+        title_svg = (
+            f'<rect x="{MARGIN:.1f}" y="{title_top:.1f}" width="{bar_w:.1f}" height="{bar_h:.1f}" rx="12" '
+            f'fill="{theme.accent_color}" filter="url(#{_SHADOW_FILTER_ID})"/>'
+            f"{_sheen_overlay_rect(MARGIN, title_top, bar_w, bar_h, 12)}"
+            f"{title_text_svg}"
+        )
 
     canvas_h = max(top + content_h + MARGIN, top + MARGIN)
 

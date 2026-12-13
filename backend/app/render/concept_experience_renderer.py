@@ -228,40 +228,6 @@ def _entity_icon_char(entity: VisualEntity) -> str:
     return first_char.upper() if first_char.isalpha() else "◆"
 
 
-def _step_icon_char(step: VisualStep) -> str:
-    """Same unchecked-whole-word bug as `_entity_icon_char` above (see that
-    function's own "Second root-cause fix" paragraph), confirmed again in a
-    real "process" concept_experience visual: a planner set `step.icon` to
-    whole words ("message", "token", "database", "spark") instead of a
-    short glyph, and every one of this kind's three step-based renderers
-    (`_step_card_html`, `_zig_card_html`, `_timeline_entry_html`) dropped
-    that value straight into a FIXED-size container - `.cev-icon` (plain
-    bold text) or worse, `.cev-zig-blob`'s small 50px circle - with no
-    sanitization at all, unlike every entity-based renderer which already
-    goes through `_entity_icon_char`. Inside the fixed circle this produced
-    exactly the reported symptom: one step's word happened to be short
-    enough to sit on one line ("spark") while its neighbours wrapped
-    awkwardly across two ("prompt" -> "pro"/"mpt"), an inconsistent,
-    visibly broken look across what should be a uniform row of badges.
-
-    Deliberately returns "" (never a neutral "◆" placeholder) when nothing
-    short is available - unlike an entity, which has no other badge and so
-    is "never bare/iconless" by that function's own rule, a step ALWAYS
-    already shows its own number badge (`_zig_badge_html`/`.cev-step-
-    number`), so omitting a decorative icon glyph entirely is itself a
-    perfectly deliberate, finished-looking result, not a gap to paper over
-    with an invented symbol the model never asked for."""
-    icon = step.icon.strip()
-    if icon and len(icon) <= 2:
-        return icon
-    label = icon or step.label.strip()
-    core = re.sub(r"\s*\([^)]*\)\s*$", "", label).strip()
-    if not core or " " in core:
-        return ""
-    first_char = core[:1]
-    return first_char.upper() if first_char.isalpha() else ""
-
-
 # A property key that describes the card's own PRESENTATION rather than any
 # fact about the entity - e.g. a model emitting {"style": "border + drop
 # shadow"} (a real, confirmed case). Styling is this renderer's own job
@@ -2204,14 +2170,11 @@ def _render_data_structure(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
 def _step_card_html(step: VisualStep, index: int) -> str:
     role = _resolve_color_role(step.color_role)
     css_vars = f"--cev-fill:{role.fill};--cev-stroke:{role.stroke};--cev-text:{role.text};"
-    icon_char = _step_icon_char(step)
-    icon_html = f'<div class="cev-icon">{_esc(icon_char)}</div>' if icon_char else ""
     desc_html = f'<div class="cev-step-desc">{_esc(step.description)}</div>' if step.description.strip() else ""
     delay = f"{min(index, 8) * 0.07:.2f}s"
     return (
         f'<div class="cev-card cev-step" style="{css_vars}animation-delay:{delay};" data-step-id="{_esc(step.id)}">'
         f'<div class="cev-step-number">{index + 1}</div>'
-        f"{icon_html}"
         f'<div class="cev-label">{_esc(step.label)}</div>'
         f"{desc_html}"
         f"</div>"
@@ -2251,15 +2214,13 @@ def _zig_badge_html(index: int) -> str:
 def _zig_card_html(step: VisualStep, index: int, *, solo: bool = False) -> str:
     role = _resolve_color_role(step.color_role)
     css_vars = f"--cev-fill:{role.fill};--cev-stroke:{role.stroke};--cev-text:{role.text};"
-    icon_char = _step_icon_char(step)
-    icon_html = f'<span class="cev-zig-icon">{_esc(icon_char)}</span>' if icon_char else ""
     desc_html = f'<div class="cev-zig-desc">{_esc(step.description)}</div>' if step.description.strip() else ""
     classes = "cev-zig-card cev-zig-card-solo" if solo else "cev-zig-card"
     delay = f"{min(index, 8) * 0.07:.2f}s"
     return (
         f'<div class="{classes}" style="{css_vars}animation-delay:{delay};" data-step-id="{_esc(step.id)}">'
         f"{_zig_badge_html(index)}"
-        f'<div class="cev-zig-blob">{icon_html}</div>'
+        f'<div class="cev-zig-blob"></div>'
         f'<div class="cev-zig-text"><div class="cev-label">{_esc(step.label)}</div>{desc_html}</div>'
         f"</div>"
     )
@@ -2315,15 +2276,43 @@ def _zigzag_steps_html(steps: list[VisualStep]) -> str:
     return "".join(parts)
 
 
+_PROCESS_WRAP_THRESHOLD = 6
+
+
 def _render_process(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
     # "process"/"sequence"/"pipeline"/"state_machine" render as a numbered
     # two-column zigzag of icon+text cards (see _zigzag_steps_html) - "cycle"
     # keeps its own separate renderer/layout (a left-to-right row + loop-back
-    # badge - see _render_cycle), so this is exactly what every other
-    # representation reaching this function wants, with no per-representation
-    # branching needed here.
+    # badge - see _render_cycle).
+    #
+    # Root-cause fix (real, confirmed course render, a 10-step "DNS
+    # resolution through a CDN edge to origin" pipeline): the zigzag's row
+    # count grows with the step count at a FIXED 2 cards per row - at 10
+    # steps that's 5 rows plus 4 curved connectors, tall enough to exceed
+    # one page's reserved height (`_MAX_HEIGHT`, see `_fit_scale`), which
+    # then uniformly shrinks the WHOLE diagram down via a CSS transform to
+    # make it fit - visually confirmed as a diagram that looks far smaller
+    # than the page it's on, with no text-size control left to recover it.
+    # Past `_PROCESS_WRAP_THRESHOLD` steps, this switches to the same
+    # flex-wrap step-card grid `_render_cycle` already uses successfully
+    # for an arbitrary step count (`.cev-steps`/`_step_card_html`, a plain
+    # "&rarr;" between consecutive cards) - it naturally fits more cards
+    # per row on a wide page instead of ever being capped at 2, so a long
+    # pipeline's natural height stays within one page's budget at full
+    # size instead of needing a shrink. A short process (the common case)
+    # keeps the nicer zigzag look unchanged.
     steps = _effective_steps(spec)
-    steps_html = _zigzag_steps_html(steps)
+    if len(steps) > _PROCESS_WRAP_THRESHOLD:
+        parts: list[str] = []
+        for index, step in enumerate(steps):
+            if index:
+                parts.append('<div class="cev-step-arrow">&rarr;</div>')
+            parts.append(_step_card_html(step, index))
+        steps_html = "".join(parts)
+        grid_class = "cev-steps"
+    else:
+        steps_html = _zigzag_steps_html(steps)
+        grid_class = "cev-zig-grid"
     # A plain step count gives a non-technical reader an immediate sense of
     # scale before reading the grid itself.
     meta_html = f'<div class="cev-step-counter">{len(steps)} steps</div>' if steps else ""
@@ -2333,7 +2322,7 @@ def _render_process(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
 {_style_html(theme)}
 {_header_html(spec, theme)}
 {meta_html}
-<div class="cev-zig-grid">{steps_html}</div>
+<div class="{grid_class}">{steps_html}</div>
 </div>"""
     return body.encode("utf-8")
 
@@ -2408,8 +2397,6 @@ def _render_comparison(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
 def _timeline_entry_html(step: VisualStep, index: int) -> str:
     role = _resolve_color_role(step.color_role)
     css_vars = f"--cev-fill:{role.fill};--cev-stroke:{role.stroke};--cev-text:{role.text};"
-    icon_char = _step_icon_char(step)
-    icon_html = f'<div class="cev-icon">{_esc(icon_char)}</div>' if icon_char else ""
     desc_html = f'<div class="cev-step-desc">{_esc(step.description)}</div>' if step.description.strip() else ""
     delay = f"{min(index, 8) * 0.07:.2f}s"
     return (
@@ -2419,7 +2406,6 @@ def _timeline_entry_html(step: VisualStep, index: int) -> str:
         f'<div class="cev-timeline-stem" style="{css_vars}"></div>'
         f"</div>"
         f'<div class="cev-card cev-timeline-card" style="{css_vars}">'
-        f"{icon_html}"
         f'<div class="cev-label">{_esc(step.label)}</div>'
         f"{desc_html}"
         f"</div>"
@@ -2744,6 +2730,76 @@ def _entity_chars(entity: VisualEntity) -> int:
     return len(entity.label.strip()) + props + actions
 
 
+# Average rendered character width as a fraction of font-size, for this
+# module's own sans-serif body text - mirrors `_SANS_RATIO` in the sibling
+# `app.render.diagram_renderer` module (a value already proven there for the
+# identical "how many lines will this text wrap onto" question), kept as
+# this module's own constant rather than a cross-module import since every
+# other text-fit heuristic here (_COMPACT_CHARS/_WIDE_CHARS, _slot_width)
+# is already this module's own, independent of that sibling.
+_CMP_CHAR_WIDTH_RATIO = 0.56
+_CMP_CELL_FONT = 13.5  # .cev-cmp-cell's own font-size
+_CMP_CELL_LINE_HEIGHT = 1.3
+_CMP_ROW_PAD_Y = 18.0  # .cev-cmp-cell's own 9px top+bottom padding
+_CMP_ROW_MIN_H = 40.0  # a single short line still needs at least this much
+
+
+def _comparison_table_height(entities: list[VisualEntity]) -> float:
+    """Wrap-aware row-height estimate for `_comparison_table_html`'s table,
+    shared by `_render_comparison` and `_render_object`'s matching
+    unconnected-properties-table branch (the same factoring reason
+    `_comparison_table_html` itself gives for being shared between them).
+
+    Root-cause fix (real, confirmed course render: a "TCP vs UDP"
+    comparison, where several criteria's cell text was a full sentence,
+    not a short value) - the previous estimate used one flat 40px per
+    property-key row regardless of how much text any cell in that row
+    actually carried, unlike every OTHER representation's estimate in this
+    module, which all account for wrapping via `_slot_width`. A real
+    multi-sentence cell wraps onto several lines in the browser's own
+    auto-growing table row, making the REAL rendered table taller than
+    that flat estimate ever reserved - and because this estimate is also
+    what `image_box_height` reserves for POSITIONING THE BLOCK AFTER this
+    one (concept_experience is in `_UNCAPPED_IMAGE_KINDS`, so nothing else
+    catches an underestimate the way `MAX_DIAGRAM_IMAGE_HEIGHT` does for an
+    ordinary diagram), the next block's page position was computed too
+    high - visually overlapping this table's own last, tallest rows, which
+    is exactly the "text overlapping near the end" that was reported.
+    """
+    if not entities:
+        return 0.0
+    keys: list[str] = []
+    seen: set[str] = set()
+    for entity in entities:
+        for key in entity.properties:
+            if key.strip() and key not in seen:
+                seen.add(key)
+                keys.append(key)
+    if not keys:
+        return 0.0
+    num_cols = max(len(entities), 1)
+    corner_w = _INNER_WIDTH * 0.26  # .cev-cmp-corner's own width
+    col_w = max((_INNER_WIDTH - corner_w) / num_cols - 20.0, 40.0)  # minus .cev-cmp-cell's own h-padding
+    row_label_w = max(corner_w - 24.0, 40.0)  # minus .cev-cmp-row-label's own h-padding
+
+    def lines_for(text: str, width: float) -> int:
+        if not text:
+            return 1
+        chars_per_line = max(int(width / (_CMP_CELL_FONT * _CMP_CHAR_WIDTH_RATIO)), 1)
+        return max(1, math.ceil(len(text) / chars_per_line))
+
+    total = 0.0
+    for key in keys:
+        row_label_lines = lines_for(key, row_label_w)
+        value_lines = max(
+            (lines_for(e.properties.get(key, "").strip() or "—", col_w) for e in entities),
+            default=1,
+        )
+        row_lines = max(row_label_lines, value_lines)
+        total += max(row_lines * _CMP_CELL_FONT * _CMP_CELL_LINE_HEIGHT + _CMP_ROW_PAD_Y, _CMP_ROW_MIN_H)
+    return total
+
+
 def _raw_pixel_size(spec: DiagramSpec) -> tuple[int, float]:
     """The uncapped, safety-inflated footprint estimate - see
     `estimate_pixel_size` for the accounting. Shared with `_fit_scale` so the
@@ -2763,14 +2819,28 @@ def _raw_pixel_size(spec: DiagramSpec) -> tuple[int, float]:
     renderer = _REPRESENTATION_RENDERERS.get(representation) or _render_object
 
     if renderer is _render_process:
-        # Two steps per row (see _render_process/_zigzag_steps_html) - height
-        # grows with the number of ROWS, not the number of steps, plus one
-        # curved connector between each pair of rows. Row height is still
-        # interpolated from how much text the busiest step's description
-        # wraps onto, the same way _slot_width interpolates a card's WIDTH
-        # elsewhere in this module.
+        # Past `_PROCESS_WRAP_THRESHOLD` steps, `_render_process` itself
+        # switches to the same flex-wrap step-card grid `_render_cycle`
+        # uses (see that function's own docstring for why) - this estimate
+        # has to branch the exact same way, or a long process's real,
+        # smaller flex-wrap footprint would still be estimated using the
+        # taller fixed-2-column zigzag formula, reserving far more page
+        # height than the diagram actually needs.
         steps = _effective_steps(spec)
-        if steps:
+        if steps and len(steps) > _PROCESS_WRAP_THRESHOLD:
+            height += 34.0  # plain step counter
+            busiest = max((_step_chars(s) for s in steps), default=0)
+            slot = _slot_width(busiest, compact=150, wide=226)  # card + ~arrow + gaps
+            per_row = max(1, _INNER_WIDTH // slot)
+            height += math.ceil(len(steps) / per_row) * 168.0
+        elif steps:
+            # Two steps per row (see _render_process/_zigzag_steps_html) -
+            # height grows with the number of ROWS, not the number of
+            # steps, plus one curved connector between each pair of rows.
+            # Row height is still interpolated from how much text the
+            # busiest step's description wraps onto, the same way
+            # _slot_width interpolates a card's WIDTH elsewhere in this
+            # module.
             height += 34.0  # plain step counter
             busiest = max((_step_chars(s) for s in steps), default=0)
             per_row = _slot_width(busiest, compact=88, wide=160)  # row height
@@ -2802,14 +2872,13 @@ def _raw_pixel_size(spec: DiagramSpec) -> tuple[int, float]:
     elif renderer is _render_comparison:
         # A fixed-layout table, never more than one "row of columns" - the
         # columns (entities) share the width evenly (table-layout:fixed, see
-        # _style_html) instead of wrapping, so height only grows with the
-        # number of property-key rows, not the number of things compared.
+        # _style_html) instead of wrapping onto more rows. Row HEIGHT still
+        # grows with how much any cell in that row wraps onto, though -
+        # see `_comparison_table_height`'s own docstring for the real,
+        # confirmed overlap this accounts for.
         if spec.entities:
-            keys: set[str] = set()
-            for entity in spec.entities:
-                keys.update(k for k in entity.properties if k.strip())
             height += 95.0  # column headers: icon badge + label + padding
-            height += len(keys) * 40.0
+            height += _comparison_table_height(spec.entities)
     elif renderer is _render_timeline:
         steps = _effective_steps(spec)
         if steps:
@@ -2933,15 +3002,14 @@ def _raw_pixel_size(spec: DiagramSpec) -> tuple[int, float]:
             and any(e.properties for e in instances)
         ):
             # Renders via `_comparison_table_html` (see the matching
-            # `_render_object` branch and `_render_comparison`'s own
-            # accounting just above for why) - never the flat per-character
-            # row-wrap math in the final `else` below, which is for the
-            # template+instances and property-less-list cases now.
-            keys: set[str] = set()
-            for entity in instances:
-                keys.update(k for k in entity.properties if k.strip())
+            # `_render_comparison` branch just above, and
+            # `_comparison_table_height`'s own docstring for the real,
+            # confirmed overlap its wrap-aware row accounting fixes) -
+            # never the flat per-character row-wrap math in the final
+            # `else` below, which is for the template+instances and
+            # property-less-list cases now.
             height += 95.0  # column headers: icon badge + label + padding
-            height += len(keys) * 40.0
+            height += _comparison_table_height(instances)
         elif not template_count and not any(e.properties for e in instances):
             # Renders via `_names_only_list_html` (see the matching
             # `_render_object` branch) - a single compact tag per entity,

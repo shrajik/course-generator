@@ -104,6 +104,21 @@ STRUCTURALLY_GARBLED_TEXT = "structurally_garbled_text"
 # is the new DIAGRAM_SYSTEM rule telling the model never to do this in the
 # first place, not a detector here.
 CITATION_LEAKED_INTO_LABEL = "citation_leaked_into_label"
+# A node/edge label or detail carrying this app's OWN internal prompt
+# scaffolding markers (the all-caps "REQUESTED DIAGRAM TYPE:"/"VISUAL
+# BRIEF:"/"CURRENT DIAGRAM"/"YOUR CORRECTION REQUEST"/"ORIGINAL BRIEF"/
+# "CORRECTION TYPE:" headers `DiagramService._build_prompt` wraps around the
+# real brief - see that function's own definitions of each) - a real,
+# confirmed production case: a concept_map's node literally read "REQUESTED
+# DIAGRAM TYPE: concept_map" as one of its satellite topics, the model having
+# echoed back its own instruction header as if it were subject-matter content
+# (most likely under the heavy Azure rate-limit retry pressure a course can
+# hit - see DiagramService's own retry/backoff handling - which degrades a
+# completion's coherence without making it outright unparseable JSON).
+# Deterministic and just as narrow as CITATION_LEAKED_INTO_LABEL above: none
+# of these exact marker strings ever occurs in genuine subject-matter text,
+# so this never flags ordinary content, only this specific failure mode.
+PROMPT_INSTRUCTION_LEAKED_INTO_LABEL = "prompt_instruction_leaked_into_label"
 # Canonical Visual Spec milestone: a diagram that actively CONTRADICTS the
 # course's own written text is treated exactly like garbled text above - a
 # confirmed defect that falls back to the raster illustration path rather
@@ -385,6 +400,35 @@ _WHITESPACE_RE = re.compile(r"\s+")
 _MIN_TITLE_MATCH_CHARS = 15
 
 
+_PROMPT_MARKER_RE = re.compile(
+    r"REQUESTED DIAGRAM TYPE:|VISUAL BRIEF:|CURRENT DIAGRAM\s*\(|"
+    r"YOUR CORRECTION REQUEST|ORIGINAL BRIEF\s*\(|CORRECTION TYPE:",
+)
+
+
+def _prompt_leak_issues(spec: DiagramSpec) -> list[DiagramQAIssue]:
+    """Layer 0 (sibling to `_citation_leak_issues` above): a node/edge label
+    or detail carrying one of this app's own internal prompt-scaffolding
+    marker headers instead of genuine subject-matter content - see
+    `PROMPT_INSTRUCTION_LEAKED_INTO_LABEL`'s own docstring for the real,
+    confirmed case this closes."""
+    texts: list[str] = [spec.title] if spec.title else []
+    for node in spec.nodes:
+        texts.extend((node.label, node.detail))
+    for edge in spec.edges:
+        texts.append(edge.label)
+    hits = {text for text in texts if text and _PROMPT_MARKER_RE.search(text)}
+    if not hits:
+        return []
+    return [DiagramQAIssue(
+        PROMPT_INSTRUCTION_LEAKED_INTO_LABEL,
+        "These contain this app's own internal prompt instruction text instead of "
+        f"genuine subject-matter content: {', '.join(repr(t) for t in sorted(hits)[:3])}. "
+        "A diagram's labels must describe the subject itself, never echo back an "
+        "instruction header - rewrite these as plain concept text about the actual brief.",
+    )]
+
+
 def _normalize_source_title(text: str) -> str:
     """Case/punctuation/extension/trailing-parenthetical-insensitive form of
     a title or filename, so "Nanopublications: The anatomy of a
@@ -564,6 +608,10 @@ async def evaluate_content(
     citation_leak = _citation_leak_issues(spec) or _cited_source_title_leak_issues(spec, cited_source_titles)
     if citation_leak:
         return DiagramQAResult(issues=citation_leak)
+
+    prompt_leak = _prompt_leak_issues(spec)
+    if prompt_leak:
+        return DiagramQAResult(issues=prompt_leak)
 
     # Layer 0 continued: a deterministic, high-confidence numeric or
     # identifier-value mismatch against the course's own text is at least as

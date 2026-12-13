@@ -97,6 +97,7 @@ from app.services.correction_intent import CORRECTION_INTENT_POLICY, classify_co
 from app.services.diagram_content_qa import (
     CITATION_LEAKED_INTO_LABEL,
     MISSPELLED_OR_GARBLED_TEXT,
+    PROMPT_INSTRUCTION_LEAKED_INTO_LABEL,
     SOURCE_GROUNDING_UNSUPPORTED,
     STRUCTURALLY_GARBLED_TEXT,
     evaluate_content,
@@ -478,18 +479,28 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   above); if that metadata matters for this entity pair, give it its own
   `shape_role: "attribute"` child node instead, the same way any other
   column would be modelled.
-- The brief is specifically about a process that crosses roles/actors/
-  systems, and which one does WHICH step actually matters (a support
-  ticket moving between a customer, a support agent and a billing system;
-  a request crossing a frontend, a backend and a database) -> swimlane.
-  Every node needs `lane` set to the role/actor/system it belongs to
-  (short, consistent names - the same lane name across nodes groups them
-  into one column, in the order lanes first appear). Order `nodes` the way
-  the work actually flows and add one edge per handoff, whether it stays
-  in the same lane or crosses into another - a crossing edge is normal and
-  expected, that's the whole point of this shape. Do NOT use swimlane just
-  because a process has multiple steps - only when WHO/WHAT SYSTEM does
-  each step is itself part of what the brief needs to teach.
+- `swimlane` is RESTRICTED - do NOT choose it for a fresh diagram, regardless
+  of how well the brief fits the "crosses roles/actors/systems" description
+  it used to cover. Real, confirmed production cases (several, across
+  different courses) showed its many-lane rendering squeezing lane text
+  unreadably even after repeated layout fixes - this kind has a structural
+  ceiling (how wide a page can realistically go) that keeps reappearing with
+  more lanes or longer lane text, unlike every other kind's own ceiling,
+  which a layout fix can actually close for good. A process that crosses
+  roles/actors/systems where WHO does which step actually matters is NOT
+  lost - it maps cleanly onto an already-working kind instead:
+  * A request/response exchange between a FEW named actors (a user calling a
+    system, a client/server handshake, an agent calling a tool) -> use
+    sequence_diagram instead (see its own bullet below - lifelines in
+    columns, one edge per message in order, exactly swimlane's "who does
+    which step" information without swimlane's lane-width problem).
+  * A longer multi-step procedure where the acting role matters less than
+    the sequence itself -> use flow_chart/process/data_flow_diagram instead,
+    naming the responsible role/actor directly inside each step's own
+    `label` or `detail` (e.g. "Billing system charges the card", not just
+    "Charge the card") rather than as a separate lane column.
+  Never reach for swimlane as a third option for either case above - one of
+  the two replacements above always applies.
 - Anything else - a short list of steps, pillars, principles or ideas with
   no real relationships between them -> smart_art. Leave `edges` empty.
 - The brief describes LEVELS of importance, priority or foundation (a
@@ -1010,17 +1021,25 @@ _ARROW_RE = re.compile(r"->\s*(.{0,80})", re.DOTALL)
 _WORD_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 _ARROW_CONNECTORS = frozenset({"or", "and"})
 
-# Kinds that never reach this prompt at all, so they're excluded from the
-# "every kind must have a bullet" requirement, not silently missed:
-# `schematic` is permanently retired (see its own paragraph in
-# DIAGRAM_SYSTEM - the caller already reroutes away from it before any call
-# reaches here); `concept_experience` is authored by a completely separate,
-# purpose-built pipeline (app.render.concept_experience_renderer) that never
-# calls _request_spec/DIAGRAM_SYSTEM at all. `conceptual` has no bullet of
-# its own by design - it's rendered identically to concept_map (see
+# Kinds excluded from the "every kind must have a bullet" requirement, not
+# silently missed: `schematic` is permanently retired (see its own paragraph
+# in DIAGRAM_SYSTEM - the caller already reroutes away from it before any
+# call reaches here) and never reaches this prompt at all; `concept_experience`
+# is authored by a completely separate, purpose-built pipeline
+# (app.render.concept_experience_renderer) that never calls
+# _request_spec/DIAGRAM_SYSTEM at all. `conceptual` has no bullet of its own
+# by design - it's rendered identically to concept_map (see
 # _RING_OR_WHEEL_KINDS grouping them together), so it reuses concept_map's
-# bullet rather than needing a duplicate.
-_NO_OWN_BULLET_EXPECTED = frozenset({"schematic", "concept_experience"})
+# bullet rather than needing a duplicate. `swimlane` IS still reachable (an
+# existing swimlane diagram's own correction/regeneration still pins
+# kind_hint to it - see DIAGRAM_SYSTEM's own restriction bullet, which
+# intentionally does NOT use the "-> swimlane" dispatch-arrow shape
+# `_kind_bullets` parses for, since it is a restriction notice, not a
+# selection rule) - _build_trimmed_diagram_system's own caller already
+# tolerates a lookup failure here as a cost-optimisation-only fallback to
+# the full prompt (see its own try/except), so this never breaks swimlane's
+# rare remaining use, only skips trimming it.
+_NO_OWN_BULLET_EXPECTED = frozenset({"schematic", "concept_experience", "swimlane"})
 _KIND_ALIASES = {"conceptual": "concept_map"}
 
 
@@ -1633,14 +1652,17 @@ def _dfd_branching_issue(spec: DiagramSpec) -> str | None:
     spec IS a pure chain - the common, correct case, where this is a
     costless no-op) - the caller folds this into the SAME combined retry as
     every other structural check and, unlike every other check here, re-
-    points `kind_hint` at `swimlane` rather than asking for a smaller/
+    points `kind_hint` at `flow_network` rather than asking for a smaller/
     cleaner `data_flow_diagram`: a genuinely branching/lane-based flow has
-    no "simpler" DFD form that's also still correct, and swimlane is the
-    one sequential-family kind built to show exactly this shape (lanes,
-    branches, call paths) without `_layout_dfd`'s own hard linear-only
-    limitation. This is the one real, structured chance to AVOID the blank
-    gap `is_usable()` would otherwise force - if the retry still can't
-    produce either a real swimlane or a genuine pure chain, `is_usable()`
+    no "simpler" DFD form that's also still correct. This used to re-point at
+    `swimlane` (the one sequential-family kind built to show branching call
+    paths without `_layout_dfd`'s own hard linear-only limitation) before
+    swimlane became restricted (see DIAGRAM_SYSTEM's own bullet on why) -
+    `flow_network` is its unconstrained-by-lane-count, already-working
+    replacement for exactly this shape (see DIAGRAM_KINDS' own comment on
+    why it was added). This is the one real, structured chance to AVOID the
+    blank gap `is_usable()` would otherwise force - if the retry still can't
+    produce either a real flow_network or a genuine pure chain, `is_usable()`
     correctly withholds rather than ship the silently-wrong picture."""
     if spec.normalised_kind() != "data_flow_diagram":
         return None
@@ -1657,7 +1679,8 @@ def _dfd_branching_issue(spec: DiagramSpec) -> str | None:
         f"This data_flow_diagram's real connections branch, merge, or loop back ({dropped} of its edges "
         "don't simply go from one node straight to the next) - this kind can only ever draw a single "
         "straight chain and would silently drop every connection that isn't that. This content needs "
-        "'swimlane' instead, which can actually show branching call paths between lanes/roles."
+        "'flow_network' instead, which can actually show branching, merging call paths - never "
+        "'swimlane', which is restricted."
     )
 
 
@@ -2489,6 +2512,11 @@ class DiagramService:
         # The writer asked for a specific shape (e.g. a relationship diagram)
         # but the model reached for a sequential one anyway.
         needs_kind_correction = _kind_conflicts(kind_hint, spec.normalised_kind())
+        # `swimlane` is restricted (see DIAGRAM_SYSTEM's own bullet) - a model
+        # that reaches for it anyway (against that explicit instruction) gets
+        # one retry steered to sequence_diagram/flow_chart instead, same
+        # combined-retry mechanism as every other structural correction here.
+        needs_swimlane_restriction = spec.normalised_kind() == "swimlane"
         # A bounded procedure needs exactly one Start and one shared End -
         # a real, confirmed case: a spec with three separate terminal nodes
         # (Close, Escalate, Keep Task) none of which pointed at a single
@@ -2534,6 +2562,7 @@ class DiagramService:
             needs_consolidation or needs_edge_consolidation or needs_label_rewrite
             or needs_kind_correction or connectivity_issues or needs_density_retry
             or complexity_mismatch or usability_gap_feedback or dfd_branching_issue
+            or needs_swimlane_restriction
         ):
             feedback_parts: list[str] = []
             retry_kind_hint = spec.normalised_kind()
@@ -2600,6 +2629,17 @@ class DiagramService:
                     f"a '{kind_hint}' one - use that shape instead."
                 )
                 retry_kind_hint = kind_hint
+            if needs_swimlane_restriction:
+                feedback_parts.append(
+                    "You produced a 'swimlane' diagram, but swimlane is restricted - it is not "
+                    "an available choice (see the system prompt's own reasoning). Use "
+                    "sequence_diagram instead if this is a request/response exchange between a "
+                    "few named actors, or flow_chart/process/data_flow_diagram instead for a "
+                    "longer procedure, naming the responsible role/actor inside each step's own "
+                    "label or detail rather than as a lane."
+                )
+                if not needs_kind_correction:
+                    retry_kind_hint = "sequence_diagram"
             if connectivity_issues:
                 feedback_parts.append(
                     "The rendered flowchart had structural problems: " + "; ".join(connectivity_issues) + ". "
@@ -2613,7 +2653,13 @@ class DiagramService:
             if dfd_branching_issue:
                 feedback_parts.append(dfd_branching_issue)
                 if not needs_kind_correction:
-                    retry_kind_hint = "swimlane"
+                    # flow_network/radial_flow (see DIAGRAM_KINDS' own
+                    # comment on why they were added) are the real,
+                    # unconstrained-by-lane-count fix for this - swimlane
+                    # used to be the only escape hatch here but is now
+                    # restricted (see needs_swimlane_restriction above), so
+                    # this never retries into it, even for this case.
+                    retry_kind_hint = "flow_network"
             if needs_density_retry:
                 feedback_parts.append(
                     "This diagram's total text (across every label/detail/edge-label combined) is "
@@ -2645,7 +2691,10 @@ class DiagramService:
                 corrected = self._normalise(corrected)
                 corrected_count = len([n for n in corrected.nodes if n.label.strip()])
                 corrected_kind = corrected.normalised_kind()
-                kind_ok = not needs_kind_correction or not _kind_conflicts(kind_hint, corrected_kind)
+                kind_ok = (
+                    (not needs_kind_correction or not _kind_conflicts(kind_hint, corrected_kind))
+                    and (not needs_swimlane_restriction or corrected_kind != "swimlane")
+                )
                 if (
                     allow_kind_switch_for_size
                     and corrected_kind != spec.normalised_kind()
@@ -2855,7 +2904,10 @@ class DiagramService:
             # (a diagram describing which document a fact came from, not
             # the subject matter itself), not a judgment call about how WELL
             # the diagram covers its brief.
-            garbled_types = {STRUCTURALLY_GARBLED_TEXT, MISSPELLED_OR_GARBLED_TEXT, CITATION_LEAKED_INTO_LABEL}
+            garbled_types = {
+                STRUCTURALLY_GARBLED_TEXT, MISSPELLED_OR_GARBLED_TEXT, CITATION_LEAKED_INTO_LABEL,
+                PROMPT_INSTRUCTION_LEAKED_INTO_LABEL,
+            }
             if any(issue.reason in garbled_types for issue in content_result.issues):
                 log.info(
                     "Diagram for %s still has garbled/misspelled/citation-leaked text after %s retries - "

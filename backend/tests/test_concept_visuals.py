@@ -1586,6 +1586,77 @@ class TestPixelSizeEstimation:
         _, many_height = estimate_pixel_size(many)
         assert many_height > few_height
 
+    def test_a_long_process_switches_to_the_flex_wrap_grid_and_shrinks_less(self):
+        """Root-cause fix (real, confirmed course render: a 10-step "DNS
+        resolution through a CDN edge to origin" pipeline): the zigzag's
+        fixed 2-cards-per-row layout made a 10-step process tall enough to
+        trigger a steep whole-diagram shrink-to-fit (`_fit_scale`), making
+        it look far smaller than the page it's on. Past
+        `_PROCESS_WRAP_THRESHOLD` steps, `render_concept_experience_html`
+        switches to the flex-wrap step-card grid `_render_cycle` already
+        uses (fits more cards per row instead of ever being capped at 2),
+        and `estimate_pixel_size` must agree, or the page layout would
+        reserve the taller zigzag footprint for content that no longer
+        renders that way."""
+        from app.schemas.template import TemplateTheme
+
+        steps = [
+            VisualStep(id=f"s{i}", label=f"Step {i}", description="Does a short thing.", order=i)
+            for i in range(10)
+        ]
+        spec = DiagramSpec(kind="concept_experience", representation="process", steps=steps)
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        assert re.search(r'class="cev-steps"', html) is not None
+        assert re.search(r'class="cev-zig-grid"', html) is None
+
+        short = DiagramSpec(
+            kind="concept_experience", representation="process",
+            steps=[VisualStep(id=f"s{i}", label=f"Step {i}", order=i) for i in range(5)],
+        )
+        _, short_height = estimate_pixel_size(short)
+        _, long_height = estimate_pixel_size(spec)
+        assert long_height > short_height
+
+    def test_a_short_process_still_uses_the_zigzag_grid(self):
+        """At or below `_PROCESS_WRAP_THRESHOLD`, the nicer zigzag look
+        (straddling corner badges, curved row connectors) is unchanged -
+        the flex-wrap fallback above is only for processes long enough to
+        need it."""
+        from app.schemas.template import TemplateTheme
+
+        steps = [VisualStep(id=f"s{i}", label=f"Step {i}", order=i) for i in range(6)]
+        spec = DiagramSpec(kind="concept_experience", representation="process", steps=steps)
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        assert re.search(r'class="cev-zig-grid"', html) is not None
+        assert re.search(r'class="cev-steps"', html) is None
+
+    def test_step_cards_never_show_an_inconsistent_per_card_icon_letter(self):
+        """Root-cause fix (real, confirmed course render): `_step_icon_char`
+        returned a single-letter fallback for a single-word step label
+        ("DNS" -> "D") but an empty string for a multi-word one ("CDN
+        Edge" -> ""), so a row of step cards showed a letter badge on some
+        cards and a bare/blank icon slot on others - a visibly
+        inconsistent look across what should be a uniform row. The
+        decorative per-step icon letter is removed entirely (every step
+        card/zig card/timeline entry already has its own number badge,
+        which is sufficient on its own), so no step-based render ever
+        shows a letter in an icon circle, for ANY step across process,
+        cycle, and timeline representations."""
+        from app.schemas.template import TemplateTheme
+
+        mixed_steps = [
+            VisualStep(id="s1", label="DNS", description="Single word.", order=0),
+            VisualStep(id="s2", label="CDN Edge", description="Multi word.", order=1),
+            VisualStep(id="s3", label="Origin", description="Single word again.", order=2),
+        ]
+        for representation in ("process", "cycle", "timeline"):
+            spec = DiagramSpec(
+                kind="concept_experience", representation=representation, steps=mixed_steps,
+            )
+            html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+            assert '<div class="cev-icon">' not in html, representation
+            assert '<span class="cev-zig-icon">' not in html, representation
+
     def test_optional_chrome_each_adds_height(self):
         bare = DiagramSpec(kind="concept_experience", representation="object")
         full = DiagramSpec(
@@ -3660,6 +3731,85 @@ class TestNewRepresentationsPixelSizeEstimation:
         _, few_height = estimate_pixel_size(few)
         _, many_height = estimate_pixel_size(many)
         assert many_height > few_height
+
+    def test_comparison_height_grows_with_how_much_cell_text_wraps_not_just_row_count(self):
+        """Root-cause fix (real, confirmed course render: a "TCP vs UDP"
+        comparison whose cells were full sentences, not short values): the
+        old estimate used one flat 40px per criterion row regardless of
+        cell text length, so this exact same-row-count pair would have
+        reported IDENTICAL heights - see
+        `_comparison_table_height`'s own docstring for the overlap that
+        caused."""
+        short_values = DiagramSpec(
+            kind="concept_experience", representation="comparison",
+            entities=[
+                VisualEntity(id="a", label="A", properties={"Speed": "Fast", "Cost": "Low"}),
+                VisualEntity(id="b", label="B", properties={"Speed": "Slow", "Cost": "High"}),
+            ],
+        )
+        long_values = DiagramSpec(
+            kind="concept_experience", representation="comparison",
+            entities=[
+                VisualEntity(id="a", label="A", properties={
+                    "Speed": "Much faster thanks to minimal per-message overhead and no handshake at all.",
+                    "Cost": "Lower infrastructure cost since no persistent connection state has to be kept.",
+                }),
+                VisualEntity(id="b", label="B", properties={
+                    "Speed": "Slower because every exchange needs a handshake plus acknowledgement round trips.",
+                    "Cost": "Higher cost from the extra connection-tracking state every session keeps open.",
+                }),
+            ],
+        )
+        _, short_height = estimate_pixel_size(short_values)
+        _, long_height = estimate_pixel_size(long_values)
+        assert long_height > short_height
+
+    async def test_comparison_estimate_never_undershoots_the_real_rendered_height(self):
+        """The actual invariant the fix above protects: `estimate_pixel_size`
+        is what `image_box_height` reserves for POSITIONING THE BLOCK AFTER
+        this one (concept_experience is in `_UNCAPPED_IMAGE_KINDS`, so no
+        other cap catches an underestimate here) - if the real browser-
+        rendered table comes out taller than this estimate, the next block
+        gets positioned too high and visually overlaps this table's own
+        last rows. Measured against a real browser, not just re-deriving
+        the same formula the estimate itself uses, so a wrong constant in
+        both places couldn't agree with itself and still pass."""
+        from playwright.async_api import async_playwright
+
+        spec = DiagramSpec(
+            kind="concept_experience", representation="comparison",
+            entities=[
+                VisualEntity(id="tcp", label="TCP", properties={
+                    "Connection type": "Connection-oriented - requires a three-way handshake before any "
+                                        "data can be transferred between the two hosts.",
+                    "Reliability": "Guaranteed delivery - lost segments are automatically retransmitted and "
+                                   "data arrives in the exact order it was sent.",
+                    "Use cases": "Web browsing, email and file transfer - anywhere correctness matters more "
+                                 "than raw speed.",
+                }),
+                VisualEntity(id="udp", label="UDP", properties={
+                    "Connection type": "Connectionless - a datagram is simply sent with no handshake or "
+                                        "session setup of any kind.",
+                    "Reliability": "Best-effort only - no acknowledgement, retransmission, or guarantee "
+                                   "datagrams arrive in order or arrive at all.",
+                    "Use cases": "Live video/voice calls, DNS lookups and online gaming, where a late packet "
+                                 "is worse than a dropped one.",
+                }),
+            ],
+        )
+        _, reserved_height = estimate_pixel_size(spec)
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(args=["--no-sandbox"])
+            page = await browser.new_page(viewport={"width": 700, "height": 2000})
+            await page.set_content(
+                f'<!doctype html><html><body style="margin:0;width:666px;">{html}</body></html>'
+            )
+            root = await page.query_selector(".cev-root")
+            box = await root.bounding_box()
+            await browser.close()
+        assert box is not None
+        assert reserved_height >= box["height"]
 
     def test_timeline_height_grows_with_milestone_count(self):
         few = DiagramSpec(
