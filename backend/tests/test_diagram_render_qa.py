@@ -133,6 +133,27 @@ def test_a_cubic_bezier_path_only_touching_its_own_endpoints_is_clean():
     assert validate_rendered_svg(_svg(width=200, height=200, body=body)) == []
 
 
+def test_text_cut_off_with_an_ellipsis_anywhere_is_flagged():
+    """Real, confirmed quality gap: every geometry check in this module
+    (overlap, overflow, out-of-canvas, crossing) can pass cleanly on a
+    diagram that still silently dropped real content - `_wrap`/
+    `_fit_boxed_text`'s own last-resort truncation marks exactly what it
+    cut with the single Unicode ellipsis character "…", which nothing in
+    this module looked for before. This is the permanent regression guard
+    for that whole class of silently-shipped-truncated-content bug (the
+    TCP/UDP comparison table and arrow_wheel detail-text cases both
+    reported against this codebase were real instances of it)."""
+    body = '<text x="10" y="10"><tspan x="10" y="10">Ship the release to every regi…</tspan></text>'
+    issues = validate_rendered_svg(_svg(body=body))
+    assert any(i.kind == "text_truncated_with_ellipsis" for i in issues)
+
+
+def test_text_with_no_ellipsis_is_not_flagged_as_truncated():
+    body = '<text x="10" y="10"><tspan x="10" y="10">Ship the release</tspan></text>'
+    issues = validate_rendered_svg(_svg(body=body))
+    assert not any(i.kind == "text_truncated_with_ellipsis" for i in issues)
+
+
 def test_an_element_positioned_outside_the_canvas_is_caught():
     body = '<rect class="diagram-box" x="10" y="10" width="60" height="30"/><line x1="10" y1="10" x2="500" y2="10"/>'
     issues = validate_rendered_svg(_svg(width=200, height=200, body=body))

@@ -436,6 +436,41 @@ def occupancy_issues(root: ET.Element, canvas_w: float, canvas_h: float) -> list
 _TEXT_OVERFLOW_TOLERANCE = 4.0
 
 
+def ellipsis_truncation_issues(root: ET.Element) -> list[RenderQAIssue]:
+    """A real, confirmed quality gap this whole module had: every truncation
+    path in `diagram_renderer.py` (`_wrap`'s own last-resort cutoff,
+    `_fit_boxed_text`'s shrink-then-truncate fallback, every kind's own
+    per-shape text fitting) marks what it cut with the single Unicode
+    ellipsis character "…" - deliberately never used anywhere else in this
+    renderer (confirmed: no label/detail/caption text is ever authored
+    with it, it exists in this codebase exclusively as "this content did
+    not fully fit"). Genuinely lost information (a reader seeing "Ship the
+    release to every regi…" instead of the complete sentence) is exactly
+    the kind of defect node_overlap/text_overflows_node/edge_crosses_node
+    already exist to catch - a diagram can pass every OTHER check in this
+    file (no overlap, nothing overflows its own box, nothing crosses an
+    edge) while still silently dropping real content, which none of those
+    geometry-only checks has any way to notice. Scanning every `<tspan>`
+    rendered anywhere, kind-agnostically (unlike most of this module's
+    checks, there is no kind whose truncation is "by design" - it is
+    always a last resort, never deliberate), closes that gap: this flows
+    into `diagram_service.py`'s existing retry-with-feedback loop exactly
+    like any other QA issue, giving the model a concrete, specific
+    instruction (shorten THIS text) instead of a diagram silently shipping
+    with content a reader can never actually read."""
+    issues: list[RenderQAIssue] = []
+    for el in root.iter():
+        if _local(el.tag) != "tspan":
+            continue
+        text = el.text or ""
+        if "…" in text:
+            issues.append(RenderQAIssue(
+                "text_truncated_with_ellipsis",
+                f"text '{text[:40]}' was cut off - shorten this content so it fits without truncating",
+            ))
+    return issues
+
+
 def text_overflow_issues(root: ET.Element) -> list[RenderQAIssue]:
     """Every `<g class="diagram-node">` group's own text, checked against
     its own `diagram-box` shape's right edge - using the SAME character-
@@ -875,6 +910,9 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
       touching (text always lives inside its own node's box in this
       renderer, so this also catches "a line runs through node text"),
     - a node's own text overflowing past its own box's right edge,
+    - any text anywhere in the diagram cut short with "…" (see
+      `ellipsis_truncation_issues` - kind-agnostic, since no kind's
+      truncation is ever by design),
     - anything drawn outside the diagram's own canvas bounds,
     - label text that would render too small to read once the diagram is
       scaled to the page's real display width (see `readability_issues`),
@@ -1090,6 +1128,7 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         label_base_size = LABEL_SIZE
     issues: list[RenderQAIssue] = [
         *text_overflow_issues(root),
+        *ellipsis_truncation_issues(root),
         *readability_issues(canvas_w, base_font_size=label_base_size),
         # sequence_diagram joins this exemption for a structural reason no
         # other kind has: `occupancy_ratio` only measures the bounding box

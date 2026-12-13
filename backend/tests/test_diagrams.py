@@ -7620,6 +7620,16 @@ def test_smart_art_arrow_wheel_style_renders_cleanly_with_no_qa_issues():
             svg_bytes, width, height = render_diagram_svg(spec, TemplateTheme())
             assert width > 0 and height > 0
             issues = validate_rendered_svg(svg_bytes, kind="smart_art")
+            # The one deliberately pathological case here - a single 68-
+            # character unbroken word, far past this kind's own documented
+            # 6-8 word detail cap - is EXPECTED to trip the (correct, real)
+            # ellipsis-truncation check: there is no font size or box this
+            # kind could shrink to that fits an unbreakable word this long,
+            # so graceful last-resort truncation (not a geometry defect -
+            # still no overlap/overflow/crossing) is the right outcome, not
+            # a bug. Every other case must stay fully clean.
+            if "Supercalifragilistic" in detail:
+                issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
             assert issues == [], f"count={count} icon={icon!r} issues={issues}"
             text = svg_bytes.decode("utf-8")
             for node in nodes:
@@ -11654,3 +11664,100 @@ def test_a_generically_coloured_flowchart_kind_renders_with_dark_rich_boxes():
     assert validate_rendered_svg(svg_bytes, kind="gears_process") == []
     fill, _ = _cycling_color_bold(spec.nodes[0], theme, 0)
     assert _relative_luminance(fill) < 0.45
+
+
+def test_every_flow_chart_and_smart_art_style_actually_renders_dark_not_pale_fills():
+    """Universal regression guard (client-demo-critical, repeatedly reported
+    complaint across this codebase's history: "colours are too light/
+    pastel"). The two targeted tests above each check exactly ONE kind and
+    ONE function call in isolation - this instead force-renders EVERY
+    flow_chart style (_FLOW_CHART_STYLES) and EVERY smart_art style
+    (_smart_art_eligible_styles' own full catalogue) via `style_override`,
+    with a realistic node set that also includes a start/end pair for
+    flow_chart (its own separate, fixed role-colour path, not the cycling
+    palette), and reads every ACTUAL rendered shape fill colour straight
+    out of the SVG - not a function called in isolation, the real pixels a
+    reader would actually see. Scans every shape tag (rect/circle/polygon/
+    path/ellipse) classed `diagram-box` OR `diagram-icon`, not only the
+    former: a real, confirmed gap found while building this very test -
+    step_cards/scurve's own accent colour lives on the header band's
+    `class="diagram-icon"` path (step_cards/scurve's own header band), not
+    only `class="diagram-box"` itself: scanning only the latter would have
+    missed step_cards/scurve's real accent colour entirely, which lives on
+    the header band instead of the (deliberately neutral white) card body.
+    Nor does it scan every unclassed shape indiscriminately: `ring`'s own
+    soft background "petal" ellipses (a real, confirmed, user-APPROVED
+    decorative look - see `_layout_ring_process`'s own docstring) are
+    intentionally pale/translucent BY DESIGN, and `stems`'s own glossy
+    highlight overlays and invisible layout hit-boxes are the same kind of
+    non-content chrome. The one consistent, principled signal every style
+    in this renderer already follows for "this shape IS the item's real
+    colour, not decoration": it is drawn FULLY OPAQUE (no `opacity`
+    attribute at all, the SVG default of 1) - every decorative overlay,
+    translucent background shape, or invisible hit-box this module draws
+    sets an explicit `opacity` below 1, confirmed empirically against
+    every style this test covers. Closes the gap a future change could
+    reopen in ANY one of these styles' own colour-picking code without a
+    single existing test ever noticing, since none of them previously
+    checked more than one style at a time."""
+    from app.render.diagram_renderer import _FLOW_CHART_STYLES, _smart_art_eligible_styles
+
+    theme = load_template("technical").theme
+    # Excluded, by design, not a loophole: a step/scurve CARD's own body is
+    # a deliberately neutral white/near-white surface (`theme.surface_color`
+    # - the exact same value this module already uses for every icon-
+    # backing circle and ring/wheel hub, see `_circle_node`) with the
+    # card's actual colour living in its header band/icon/number badge
+    # instead - a neutral card background is not a washed-out version of a
+    # brand hue, the thing this test exists to catch. The plain white page
+    # background rect is excluded for the identical reason.
+    _NEUTRAL_SURFACE_FILLS = {theme.surface_color.lower(), "#ffffff", "#fff"}
+    _SHAPE_TAGS = {"rect", "circle", "polygon", "path", "ellipse"}
+
+    def _fills_in(svg_bytes: bytes) -> list[str]:
+        root = ET.fromstring(svg_bytes)
+        fills = []
+        for el in root.iter():
+            tag = el.tag.split("}")[-1]
+            if tag not in _SHAPE_TAGS or el.get("opacity") is not None:
+                continue
+            fill = (el.get("fill") or "").strip()
+            if fill.startswith("#") and fill.lower() not in _NEUTRAL_SURFACE_FILLS:
+                fills.append(fill)
+        return fills
+
+    flow_nodes = [
+        DiagramNode(id="start", label="Start"),
+        DiagramNode(id="gather", label="Gather Requirements", detail="Interview stakeholders"),
+        DiagramNode(id="build", label="Build & Test", detail="Implement and verify the change"),
+        DiagramNode(id="end", label="End"),
+    ]
+    flow_edges = [
+        DiagramEdge(source="start", target="gather"),
+        DiagramEdge(source="gather", target="build"),
+        DiagramEdge(source="build", target="end"),
+    ]
+    for style in _FLOW_CHART_STYLES:
+        spec = DiagramSpec(
+            kind="flow_chart", title="Release Process", nodes=flow_nodes, edges=flow_edges,
+            style_override=style,
+        )
+        svg_bytes, _w, _h = render_diagram_svg(spec, theme)
+        fills = _fills_in(svg_bytes)
+        assert fills, f"flow_chart/{style}: no diagram-box fills found at all"
+        for fill in fills:
+            assert _relative_luminance(fill) < 0.45, f"flow_chart/{style}: pale fill {fill}"
+
+    smart_art_nodes = [
+        DiagramNode(id=f"n{i}", label=f"Benefit {i}", detail="A short supporting phrase here")
+        for i in range(6)
+    ]
+    for style in _smart_art_eligible_styles(len(smart_art_nodes)):
+        spec = DiagramSpec(
+            kind="smart_art", title="Why It Matters", nodes=smart_art_nodes, style_override=style,
+        )
+        svg_bytes, _w, _h = render_diagram_svg(spec, theme)
+        fills = _fills_in(svg_bytes)
+        assert fills, f"smart_art/{style}: no diagram-box fills found at all"
+        for fill in fills:
+            assert _relative_luminance(fill) < 0.45, f"smart_art/{style}: pale fill {fill}"

@@ -789,19 +789,35 @@ def _node_block(
         fill = _tint(stroke)
         stroke_width = 2.5 if emphasis else 1.5
     elif icon_badge and icon_color:
-        # UI/UX polish: an icon_badge list (smart_art, chevron_process's
-        # strip, architecture_diagram's leaves) used to draw its own badge
-        # circle in a different colour per item (see `icon_color` below)
-        # while the card itself stayed flat `theme.surface_color`/
+        # UI/UX polish: an icon_badge list (smart_art's own "list" style,
+        # its only real caller - see `_layout_vertical`) used to draw its
+        # own badge circle in a different colour per item (see `icon_color`
+        # below) while the card itself stayed flat `theme.surface_color`/
         # `theme.border_color` regardless - a real, confirmed "half
         # decorated" look on a real generated smart_art list (colourful
-        # icon circles sitting on identical plain grey cards). Tinting the
-        # card itself with the SAME per-item colour the badge already uses
-        # gives every item its own consistent visual identity, the real
+        # icon circles sitting on identical plain grey cards). Giving the
+        # card itself the SAME per-item colour the badge already uses gives
+        # every item its own consistent visual identity, the real
         # "SmartArt list" look, instead of one colour accent floating on an
         # otherwise undifferentiated stack of cards.
-        fill = _tint(icon_color)
-        stroke = icon_color
+        #
+        # Universal "dark, rich colours, not washed-out pastels" fix, found
+        # by an exhaustive audit that force-rendered and colour-checked
+        # EVERY flow_chart/smart_art style's own real pixels (every other
+        # style already uses this exact "hue as fill, darker shade as
+        # border" convention - see `_cycling_color_bold`/
+        # `_flow_role_colors` - this was the one spot still pale-tinting a
+        # bold colour as the fill instead): the card's own fill used to be
+        # `_tint(icon_color)`, the OLD pale convention this whole codebase
+        # moved away from everywhere else, with the real hue relegated to
+        # a thin border - this was the one `smart_art` style (its own
+        # DEFAULT/fallback one) still shipping washed-out cards. `icon_color`
+        # itself (already a validated, sufficiently dark hue - see
+        # `_cycling_color`'s own palette entries) is now the fill directly;
+        # `_readable_text_colors` below already auto-switches the label/
+        # detail text to white once it sees how dark this fill actually is.
+        fill = icon_color
+        stroke = _shade(icon_color, toward_black=0.3)
         stroke_width = 1.5
     else:
         fill = theme.accent_soft if emphasis else theme.surface_color
