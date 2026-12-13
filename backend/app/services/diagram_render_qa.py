@@ -272,9 +272,28 @@ def _edge_segments(root: ET.Element) -> list[list[tuple[float, float]]]:
 
 
 def _walk_path(d: str) -> list[tuple[float, float]]:
+    """Root-cause fix (real, confirmed defect: a rendered flow_network
+    diagram showed one connector's curve running straight through an
+    unrelated box's text - `validate_rendered_svg` reported zero issues on
+    it anyway). The regex here used to match only `MLQ`, silently dropping
+    every cubic-Bezier `C` command - but `_layout_hierarchy`,
+    `_layout_flow_network`, `_layout_radial_flow` and
+    `_layout_wavy_journey_path` all draw their real connector arrows as
+    `M... C...` paths (see each one's own docstring/arrow-drawing code).
+    A `C`-only path used to come back as a single lone point (just its `M`
+    start), which `_edge_segments`' own `len(points) >= 2` guard then threw
+    away entirely - so these 4 kinds' connectors were INVISIBLE to every
+    edge-based check in this module (edge_crosses_node, shared_segment_
+    issues, duplicate_arrowhead_issues, border_collinear_issues,
+    label_overlaps_node_issues): a "0 issues" result for them never
+    actually looked at the edges at all. `C` sampled at a finer step than
+    `Q` (12 points, not 4) since these specific curves can span several
+    diagram rows and bow substantially - a coarse polyline approximation
+    could itself cut a corner through (or around) a node the real smooth
+    curve does/doesn't actually touch."""
     points: list[tuple[float, float]] = []
     cur = (0.0, 0.0)
-    for cmd, args in re.findall(r"([MLQ])\s*([-\d.,\s]+)", d):
+    for cmd, args in re.findall(r"([MLQC])\s*([-\d.,\s]+)", d):
         nums = [float(n) for n in re.findall(r"-?[\d.]+", args)]
         if cmd in ("M", "L") and len(nums) >= 2:
             cur = (nums[0], nums[1])
@@ -284,6 +303,19 @@ def _walk_path(d: str) -> list[tuple[float, float]]:
             for t in (0.25, 0.5, 0.75, 1.0):
                 x = (1 - t) ** 2 * cur[0] + 2 * (1 - t) * t * ctrl[0] + t**2 * end[0]
                 y = (1 - t) ** 2 * cur[1] + 2 * (1 - t) * t * ctrl[1] + t**2 * end[1]
+                points.append((x, y))
+            cur = end
+        elif cmd == "C" and len(nums) >= 6:
+            ctrl1, ctrl2, end = (nums[0], nums[1]), (nums[2], nums[3]), (nums[4], nums[5])
+            for i in range(1, 13):
+                t = i / 12
+                mt = 1 - t
+                x = (
+                    mt**3 * cur[0] + 3 * mt**2 * t * ctrl1[0] + 3 * mt * t**2 * ctrl2[0] + t**3 * end[0]
+                )
+                y = (
+                    mt**3 * cur[1] + 3 * mt**2 * t * ctrl1[1] + 3 * mt * t**2 * ctrl2[1] + t**3 * end[1]
+                )
                 points.append((x, y))
             cur = end
     return points

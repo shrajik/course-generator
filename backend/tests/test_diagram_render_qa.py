@@ -104,6 +104,35 @@ def test_a_curved_path_crossing_a_node_is_also_caught():
     assert any(i.kind == "edge_crosses_node" for i in issues)
 
 
+def test_a_cubic_bezier_path_crossing_a_node_is_also_caught():
+    """Root-cause regression guard: `_walk_path` used to only recognise
+    `MLQ` path commands, silently dropping every cubic-bezier `C` entirely
+    - a `C`-only path came back as a single lone point (just its `M`
+    start), which `_edge_segments`' own `len(points) >= 2` guard then threw
+    away, making the whole connector invisible to every edge-based check
+    in this module. `_layout_hierarchy`, `_layout_flow_network`,
+    `_layout_radial_flow` and `_layout_wavy_journey_path` all draw their
+    real connectors as `M...C...` paths - a real, confirmed case: a
+    flow_network diagram's connector ran straight through an unrelated
+    box's own text, and `validate_rendered_svg` reported zero issues on it
+    anyway, because it had never actually looked at that edge at all."""
+    body = (
+        '<rect class="diagram-box" x="150" y="40" width="80" height="40"/>'
+        '<path d="M10,10 C100,60 280,60 370,10"/>'
+    )
+    issues = validate_rendered_svg(_svg(width=400, height=100, body=body))
+    assert any(i.kind == "edge_crosses_node" for i in issues)
+
+
+def test_a_cubic_bezier_path_only_touching_its_own_endpoints_is_clean():
+    body = (
+        '<rect class="diagram-box" x="10" y="10" width="80" height="40"/>'
+        '<rect class="diagram-box" x="10" y="150" width="80" height="40"/>'
+        '<path d="M50,50 C50,90 50,110 50,150"/>'
+    )
+    assert validate_rendered_svg(_svg(width=200, height=200, body=body)) == []
+
+
 def test_an_element_positioned_outside_the_canvas_is_caught():
     body = '<rect class="diagram-box" x="10" y="10" width="60" height="30"/><line x1="10" y1="10" x2="500" y2="10"/>'
     issues = validate_rendered_svg(_svg(width=200, height=200, body=body))

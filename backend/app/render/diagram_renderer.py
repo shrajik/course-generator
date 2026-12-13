@@ -7002,15 +7002,37 @@ def _layout_hierarchy(
             x += box_w + 24.0
         y += row_height + row_gap
 
+    # Root-cause fix (real, confirmed defect, only visible once diagram_
+    # render_qa's own `_walk_path` gained real cubic-bezier support - see
+    # its docstring, which let `duplicate_arrowhead_issues` finally SEE
+    # these curves at all): a node with two or more parents (a dotted-
+    # line/matrix-style report, or any genuinely shared child) had every
+    # incoming edge land at the exact same point - that child's own centre
+    # - since the landing x was always just `child[0]`, with no notion
+    # that more than one edge might converge there. Same "only spread out
+    # when something is actually shared" rule `_layout_flow_network`'s own
+    # `_landing_x` already follows - a child with just one parent still
+    # lands dead centre, unchanged.
+    landing_count: dict[str, int] = {}
+    for edge in edges:
+        if edge.source in positions and edge.target in positions:
+            landing_count[edge.target] = landing_count.get(edge.target, 0) + 1
+    landing_seen: dict[str, int] = {}
     for edge in edges:
         parent = positions.get(edge.source)
         child = positions.get(edge.target)
         if not parent or not child:
             continue
+        total = landing_count.get(edge.target, 1)
+        landing_x = child[0]
+        if total > 1:
+            n = landing_seen.get(edge.target, 0)
+            landing_seen[edge.target] = n + 1
+            landing_x = child[0] + (n - (total - 1) / 2.0) * _DUPLICATE_LANDING_SPACING
         elements.append(
             f'<path d="M{parent[0]:.1f},{parent[2]:.1f} '
             f'C{parent[0]:.1f},{(parent[2] + child[1]) / 2:.1f} '
-            f'{child[0]:.1f},{(parent[2] + child[1]) / 2:.1f} {child[0]:.1f},{child[1] - 2:.1f}" '
+            f'{landing_x:.1f},{(parent[2] + child[1]) / 2:.1f} {landing_x:.1f},{child[1] - 2:.1f}" '
             f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
         )
 
@@ -11146,12 +11168,44 @@ def _layout_flow_network(
     for node_id in node_ids:
         rows.setdefault(level[node_id], []).append(node_id)
     row_levels = sorted(rows)
+    # Position in `row_levels`, not the raw depth number itself: depth
+    # numbers can legitimately skip values with no node at all (e.g. no
+    # node ever lands at depth 2), in which case a "depth 0 -> depth 3"
+    # edge is still only crossing ONE populated row in between, not two -
+    # it's the count of real, populated rows an edge crosses that decides
+    # whether it's safe to draw as the normal two-point curve below.
+    row_index = {lv: i for i, lv in enumerate(row_levels)}
+    # A forward edge that skips over one or more populated rows in between
+    # (its target's row is 2+ positions deeper than its source's, e.g. a
+    # dependency straight from an early trigger to a late-stage job) can
+    # never safely use that adjacent-row curve: the curve's x only ever
+    # travels between the source and target's own x, but y-wise it must
+    # pass straight through every row level IN BETWEEN - rows that
+    # genuinely have nodes in them. A real, confirmed case: a GitHub
+    # Actions workflow diagram where `continue-on-error` connected
+    # straight to a late job, skipping 2 populated rows, and the resulting
+    # curve ran directly through two unrelated boxes' own text. These
+    # route through the row-gap clear bands and the margin rail instead -
+    # the exact same "never touches a node" mechanism genuine loop-backs
+    # already use below - drawn as a normal solid, undashed forward arrow
+    # rather than loop-back's dashed/muted one, since this IS a normal
+    # forward dependency, not a cycle.
+    skip_forward_pairs = {
+        (edge.source, edge.target)
+        for edge in edges
+        if edge.source in by_id
+        and edge.target in by_id
+        and edge.source != edge.target
+        and (edge.source, edge.target) not in back_edges
+        and row_index[level[edge.target]] - row_index[level[edge.source]] >= 2
+    }
 
     box_w = _FLOW_NETWORK_BOX_W
     gap_x = _FLOW_NETWORK_COL_GAP
     row_widths = {lv: len(rows[lv]) * box_w + (len(rows[lv]) - 1) * gap_x for lv in row_levels}
     max_row_width = max(row_widths.values(), default=0.0)
-    rail_margin = (_FLOW_NETWORK_RAIL_GAP + 36.0 * max(0, len(back_edges) - 1)) if back_edges else 0.0
+    special_edge_count = len(back_edges) + len(skip_forward_pairs)
+    rail_margin = (_FLOW_NETWORK_RAIL_GAP + 36.0 * max(0, special_edge_count - 1)) if special_edge_count else 0.0
     canvas_w = max(max_row_width + 2 * MARGIN + rail_margin, CANVAS_WIDTH)
 
     elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
@@ -11180,22 +11234,46 @@ def _layout_flow_network(
 
     bottom = y - _FLOW_NETWORK_ROW_GAP
     key_entries: list[tuple[str, str, str]] = []
+    # Every edge that lands on a given target - whether drawn by the plain
+    # curve below, the loop-back rail, or the skip-forward rail - shares
+    # ONE landing-point budget for that node, so 2+ of them never land
+    # within `duplicate_arrowhead_issues`' own tolerance of each other (a
+    # real, confirmed case: a late-stage job fed by both a normal upstream
+    # curve AND a separately-routed skip-forward edge, both landing dead
+    # center on its top edge). A node with only ONE real incoming edge
+    # keeps landing at its exact centre, unchanged from before - this only
+    # spreads things out once there is genuinely more than one to space.
+    landing_count: dict[str, int] = {}
+    for edge in edges:
+        if edge.source in positions and edge.target in positions and edge.source != edge.target:
+            landing_count[edge.target] = landing_count.get(edge.target, 0) + 1
+    landing_seen: dict[str, int] = {}
+
+    def _landing_x(target_id: str, base_cx: float) -> float:
+        total = landing_count.get(target_id, 1)
+        if total <= 1:
+            return base_cx
+        n = landing_seen.get(target_id, 0)
+        landing_seen[target_id] = n + 1
+        return base_cx + (n - (total - 1) / 2.0) * _DUPLICATE_LANDING_SPACING
+
     for edge in edges:
         if edge.source not in positions or edge.target not in positions or edge.source == edge.target:
             continue
-        if (edge.source, edge.target) in back_edges:
+        if (edge.source, edge.target) in back_edges or (edge.source, edge.target) in skip_forward_pairs:
             continue
         parent, child = positions[edge.source], positions[edge.target]
+        landing_x = _landing_x(edge.target, child[0])
         elements.append(
             f'<path d="M{parent[0]:.1f},{parent[2]:.1f} '
             f'C{parent[0]:.1f},{(parent[2] + child[1]) / 2:.1f} '
-            f'{child[0]:.1f},{(parent[2] + child[1]) / 2:.1f} {child[0]:.1f},{child[1] - 2:.1f}" '
+            f'{landing_x:.1f},{(parent[2] + child[1]) / 2:.1f} {landing_x:.1f},{child[1] - 2:.1f}" '
             f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
         )
         if edge.label.strip():
             key_entries.append(("", f"{by_id[edge.source].label} → {by_id[edge.target].label}", edge.label.strip()))
 
-    if back_edges:
+    if back_edges or skip_forward_pairs:
         # Every row's own top edge sits directly against the row_gap "clear
         # band" above it (no node from ANY row ever occupies that
         # strip) - routing a loop-back's own horizontal travel ONLY
@@ -11218,13 +11296,14 @@ def _layout_flow_network(
                 gap_above[lv] = (prev_bottom + row_top) / 2
         base_rail_x = canvas_w - MARGIN - 20.0
         elements.append(_arrow_marker("diagram-loopback-arrow", _LOOPBACK_COLOR))
-        # Diagram-correctness: 2+ loop-backs sharing the exact same source/
-        # target used to all exit/land at that one box's identical centre
-        # point (a "duplicate_arrowhead_side" defect, same rule
-        # `_DUPLICATE_LANDING_SPACING` already enforces for decision_tree) -
-        # spreading each one's own exit/landing x a little along its box's
-        # top edge keeps every arrow visibly distinct even when several
-        # share an endpoint.
+        # Diagram-correctness: 2+ loop-backs sharing the exact same source
+        # used to all EXIT that one box's identical centre point - spacing
+        # each one's own exit x out along its box's top edge keeps them
+        # visibly distinct even when several share a source. The matching
+        # LANDING-side spread (2+ edges, of any kind, converging on the
+        # same target) is handled once, above, by the shared `_landing_x` -
+        # every edge that lands anywhere in this function draws from that
+        # one budget, not a second, separate counter here.
         exit_offsets: dict[str, int] = {}
         back_edge_list = [
             edge for edge in edges
@@ -11235,10 +11314,8 @@ def _layout_flow_network(
             src, tgt = positions[edge.source], positions[edge.target]
             src_n = exit_offsets.get(edge.source, 0)
             exit_offsets[edge.source] = src_n + 1
-            tgt_n = exit_offsets.get(edge.target, 0)
-            exit_offsets[edge.target] = tgt_n + 1
             sx = src[0] + (src_n - 0.5) * _DUPLICATE_LANDING_SPACING
-            tx = tgt[0] + (tgt_n - 0.5) * _DUPLICATE_LANDING_SPACING
+            tx = _landing_x(edge.target, tgt[0])
             # A small per-edge stagger on top of the shared gap-band y (not
             # just on `rail_x` below) - two loop-backs whose source AND
             # target share the exact same two rows would otherwise travel
@@ -11260,12 +11337,59 @@ def _layout_flow_network(
                 edge.label.strip() or "Returns to an earlier stage.",
             ))
 
+        # Skip-forward edges (see `skip_forward_pairs`' own comment above)
+        # share this exact rail mechanism, continuing the same
+        # `exit_offsets` counter so a node with both a loop-back AND a
+        # skip-forward edge still gets two visibly distinct EXIT points
+        # (landing-side spacing is the shared `_landing_x` above, same as
+        # every other edge in this function). The only real difference
+        # from a loop-back: this travels forward (exits the source's
+        # BOTTOM, not its top, and the first clear band it uses is the one
+        # directly BELOW the source's own row, found via `row_index`
+        # rather than a raw depth-number lookup - gap_above is only ever
+        # keyed by depth numbers that genuinely have a row, so looking up
+        # "depth + 1" directly would KeyError whenever a depth number is
+        # unused), and it draws as a normal solid line with the ordinary
+        # forward arrowhead, since it's a real dependency, not a cycle.
+        skip_forward_list = [
+            edge for edge in edges
+            if (edge.source, edge.target) in skip_forward_pairs
+            and edge.source in positions and edge.target in positions
+        ]
+        for offset, edge in enumerate(skip_forward_list):
+            index = len(back_edge_list) + offset
+            src, tgt = positions[edge.source], positions[edge.target]
+            src_n = exit_offsets.get(edge.source, 0)
+            exit_offsets[edge.source] = src_n + 1
+            sx = src[0] + (src_n - 0.5) * _DUPLICATE_LANDING_SPACING
+            tx = _landing_x(edge.target, tgt[0])
+            next_row_lv = row_levels[row_index[level[edge.source]] + 1]
+            g1 = gap_above[next_row_lv] - index * 8.0
+            g2 = gap_above[level[edge.target]] - index * 8.0
+            rail_x = base_rail_x - index * 36.0
+            elements.append(
+                f'<path d="M{sx:.1f},{src[2]:.1f} L{sx:.1f},{g1:.1f} L{rail_x:.1f},{g1:.1f} '
+                f'L{rail_x:.1f},{g2:.1f} L{tx:.1f},{g2:.1f} L{tx:.1f},{tgt[1]:.1f}" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2" '
+                f'stroke-linejoin="round" marker-end="url(#diagram-arrow)"/>'
+            )
+            if edge.label.strip():
+                key_entries.append(
+                    ("", f"{by_id[edge.source].label} → {by_id[edge.target].label}", edge.label.strip())
+                )
+
     if key_entries:
         key_rows, key_h = _key_table_rows(key_entries, top=bottom + 28.0, width=canvas_w - 2 * MARGIN, theme=theme)
         elements.extend(key_rows)
         bottom += 28.0 + key_h
 
     return elements, canvas_w, (bottom - top)
+
+
+# How far apart (in radians, around a target node's own circle) two edges
+# landing on the same node get spread, when 2+ of them converge on it - see
+# `_layout_radial_flow`'s own `target_landing_total` comment.
+_RADIAL_FLOW_LANDING_ANGLE_STEP = 0.4
 
 
 def _layout_radial_flow(
@@ -11324,25 +11448,22 @@ def _layout_radial_flow(
         positions.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
 
     by_id = {n.id: i for i, n in enumerate(labelled)}
-    # Flower/pinwheel "petal" shapes behind the circles/arrows - same
-    # purely decorative, zero-risk-to-geometry technique
-    # `_layout_ring_process` uses for its own ring (see that function's own
-    # comment: no `diagram-box`/`diagram-icon` class, drawn first so
-    # everything else layers on top).
-    petal_svgs: list[str] = []
-    for index in range(count):
-        angle = 2 * math.pi * index / count - math.pi / 2
-        nx, ny = positions[index]
-        petal_fill, _petal_stroke = _cycling_palette(theme)[index % len(_cycling_palette(theme))]
-        mid_x, mid_y = (cx + nx) / 2, (cy + ny) / 2
-        petal_rx = radius * 0.62
-        petal_ry = max(max_node_radius * 0.78, 36.0)
-        angle_deg = math.degrees(angle)
-        petal_svgs.append(
-            f'<ellipse cx="{mid_x:.1f}" cy="{mid_y:.1f}" rx="{petal_rx:.1f}" ry="{petal_ry:.1f}" '
-            f'fill="{petal_fill}" opacity="0.7" transform="rotate({angle_deg:.1f} {mid_x:.1f} {mid_y:.1f})"/>'
-        )
-    elements: list[str] = petal_svgs + [_arrow_marker("diagram-arrow", theme.accent_color)]
+    # Real, confirmed design complaint: the old flower/pinwheel "petal"
+    # shapes (translucent, overlapping colour blobs behind every node) read
+    # as a dated, cluttered PowerPoint-2007-era look next to the clean,
+    # flat, generous-whitespace style real circular-process templates use
+    # (SlideModel/Venngage-style "N-step circular process" infographics: a
+    # single thin track ring, no overlapping fills). Replaced with ONE
+    # subtle, non-overlapping guide ring at the node radius - purely
+    # decorative and zero-risk-to-geometry exactly like the petals were (no
+    # `diagram-box`/`diagram-icon` class, drawn first so everything layers
+    # on top), but reads as a clean "steps on a track" composition instead
+    # of a busy flower.
+    track_ring_svg = (
+        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}" fill="none" '
+        f'stroke="{theme.border_color}" stroke-width="1.5" stroke-dasharray="3,6" opacity="0.6"/>'
+    )
+    elements: list[str] = [track_ring_svg, _arrow_marker("diagram-arrow", theme.accent_color)]
     key_entries: list[tuple[str, str, str]] = []
     node_sizing = [_circle_node_size(n.label, min_radius=node_radius, font_size=RING_LABEL_SIZE) for n in labelled]
     node_radii = [s[1] for s in node_sizing]
@@ -11355,6 +11476,24 @@ def _layout_radial_flow(
     # relationships. Tracking how many of this pair have already been
     # drawn lets each one fan out to its own concentric arc radius below.
     pair_seen: dict[tuple[int, int], int] = {}
+
+    # Second, DIFFERENT real bug this joins (only visible once the
+    # edge_crosses_node fix above actually started looking at these edges
+    # at all): several DISTINCT sources (not the same pair - `pair_seen`
+    # above only catches literal A<->B duplicates) converging on the same
+    # target can still each independently compute the identical landing
+    # point on that node's circle (a real, confirmed case: a 5-node ring
+    # where 4 different sources all fed node 2). Spreading every landing
+    # angle on a node with 2+ incoming edges keeps them visibly distinct,
+    # the same "only touch what's actually shared" rule `_landing_x` in
+    # `_layout_flow_network` already follows - a node with only one real
+    # incoming edge lands exactly where it always did, unchanged.
+    target_landing_total: dict[int, int] = {}
+    for edge in edges:
+        si, ti = by_id.get(edge.source), by_id.get(edge.target)
+        if si is not None and ti is not None and si != ti:
+            target_landing_total[ti] = target_landing_total.get(ti, 0) + 1
+    target_landing_seen: dict[int, int] = {}
 
     for edge in edges:
         si, ti = by_id.get(edge.source), by_id.get(edge.target)
@@ -11374,39 +11513,84 @@ def _layout_radial_flow(
         # between the ring's centre and its circumference depending how
         # many nodes it skips, so the bowed curve's own legs (not just its
         # peak) could sweep back in close to a skipped node partway along.
-        # Instead, follow the ring's own true circular shape: two control
+        # Instead, follow the ring's own true circular shape: control
         # points sat on a circle CONCENTRIC with the ring, at a constant
-        # radius comfortably outside every node's outer edge - every point
-        # along this arc stays that same safe distance from every other
-        # node for the WHOLE sweep, never just at one peak, so it can
-        # never dip back toward a skipped node no matter how many hops it
-        # spans - and for an adjacent (hop<=1) pair, cutting a small wedge
-        # from this same far-away arc reads as the gentle outward curve a
-        # textbook ring diagram uses, not a flat straight line.
+        # radius comfortably outside every node's outer edge.
+        #
+        # Second root-cause fix (only visible once diagram_render_qa's own
+        # `_walk_path` gained real cubic-bezier support - see its
+        # docstring, which is what let `edge_crosses_node` finally SEE
+        # these curves at all): a SINGLE cubic bezier is only a good
+        # approximation of a circular arc for a SMALL sweep angle - a real,
+        # confirmed case was a 4-node ring's opposite-corner (180 degree
+        # sweep) edge, whose one-piece "curve" cut a straight-ish chord
+        # clean through the ring's interior, landing almost on the ring's
+        # OWN centre at its midpoint - nowhere near the arc_radius circle
+        # its own control points sat on. Chaining one cubic segment PER
+        # ring-slot crossed (never more than one slot's worth of sweep per
+        # segment, plenty shallow for a cubic to track a true circle
+        # closely) fixes this for any hop length, any ring size - verified
+        # empirically against every hop/ring-size combination in this
+        # file's own TestRadialFlowStyle, not just asserted.
         angle_si = 2 * math.pi * si / count - math.pi / 2
         forward_steps = (ti - si) % count
-        if forward_steps <= count - forward_steps:
-            sweep = forward_steps * (2 * math.pi / count)
+        backward_steps = count - forward_steps
+        if forward_steps <= backward_steps:
+            hops, direction = forward_steps, 1
         else:
-            sweep = -(count - forward_steps) * (2 * math.pi / count)
+            hops, direction = backward_steps, -1
+        hops = max(hops, 1)
+        slot_sweep = direction * (2 * math.pi / count)
         # Duplicate pairs (bidirectional, or several edges into one shared
         # target) fan out to their own concentric arc radius so they read
         # as clearly separate relationships instead of one overlapping
         # stroke.
         arc_radius = radius + max_node_radius + 40.0 + 16.0 * parallel_index
-        angle_c1 = angle_si + sweep / 3
-        angle_c2 = angle_si + sweep * 2 / 3
-        ctrl1 = (cx + arc_radius * math.cos(angle_c1), cy + arc_radius * math.sin(angle_c1))
-        ctrl2 = (cx + arc_radius * math.cos(angle_c2), cy + arc_radius * math.sin(angle_c2))
-        d1x, d1y = ctrl1[0] - cx1, ctrl1[1] - cy1
-        dd1 = max(math.hypot(d1x, d1y), 1.0)
-        d2x, d2y = ctrl2[0] - cx2, ctrl2[1] - cy2
-        dd2 = max(math.hypot(d2x, d2y), 1.0)
-        x1, y1 = cx1 + (d1x / dd1) * r1, cy1 + (d1y / dd1) * r1
-        x2, y2 = cx2 + (d2x / dd2) * r2, cy2 + (d2y / dd2) * r2
+        path_cmds: list[str] = []
+        start_x = start_y = 0.0
+        for hop in range(hops):
+            angle_from = angle_si + hop * slot_sweep
+            angle_to = angle_si + (hop + 1) * slot_sweep
+            angle_c1 = angle_from + slot_sweep / 3
+            angle_c2 = angle_from + slot_sweep * 2 / 3
+            ctrl1 = (cx + arc_radius * math.cos(angle_c1), cy + arc_radius * math.sin(angle_c1))
+            ctrl2 = (cx + arc_radius * math.cos(angle_c2), cy + arc_radius * math.sin(angle_c2))
+            if hop == 0:
+                # Project from the SOURCE node's own centre toward this
+                # first segment's control point, landing exactly on that
+                # node's own circle boundary at the angle the curve
+                # actually leaves it from - same technique the single-
+                # segment version always used.
+                d1x, d1y = ctrl1[0] - cx1, ctrl1[1] - cy1
+                dd1 = max(math.hypot(d1x, d1y), 1.0)
+                seg_start_x, seg_start_y = cx1 + (d1x / dd1) * r1, cy1 + (d1y / dd1) * r1
+                start_x, start_y = seg_start_x, seg_start_y
+            else:
+                seg_start_x, seg_start_y = prev_end_x, prev_end_y
+            if hop == hops - 1:
+                # Mirror that same projection for the TARGET node, nudged
+                # by a per-edge landing angle whenever 2+ edges converge on
+                # it (see `target_landing_total`'s own comment above).
+                base_angle2 = math.atan2(ctrl2[1] - cy2, ctrl2[0] - cx2)
+                total_t = target_landing_total.get(ti, 1)
+                if total_t > 1:
+                    seen_t = target_landing_seen.get(ti, 0)
+                    target_landing_seen[ti] = seen_t + 1
+                    base_angle2 += (seen_t - (total_t - 1) / 2.0) * _RADIAL_FLOW_LANDING_ANGLE_STEP
+                seg_end_x = cx2 + r2 * math.cos(base_angle2)
+                seg_end_y = cy2 + r2 * math.sin(base_angle2)
+            else:
+                # An intermediate waypoint between two ring-slots: placed
+                # exactly ON the arc_radius circle, far outside every
+                # node's own outer edge - never mistakable for a node.
+                seg_end_x = cx + arc_radius * math.cos(angle_to)
+                seg_end_y = cy + arc_radius * math.sin(angle_to)
+            path_cmds.append(
+                f"C{ctrl1[0]:.1f},{ctrl1[1]:.1f} {ctrl2[0]:.1f},{ctrl2[1]:.1f} {seg_end_x:.1f},{seg_end_y:.1f} "
+            )
+            prev_end_x, prev_end_y = seg_end_x, seg_end_y
         elements.append(
-            f'<path d="M{x1:.1f},{y1:.1f} C{ctrl1[0]:.1f},{ctrl1[1]:.1f} '
-            f'{ctrl2[0]:.1f},{ctrl2[1]:.1f} {x2:.1f},{y2:.1f}" '
+            f'<path d="M{start_x:.1f},{start_y:.1f} {"".join(path_cmds)}" '
             f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
         )
         if edge.label.strip():
@@ -13454,16 +13638,30 @@ def _layout_wavy_journey_path(
         points.append((x, y))
 
     elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
-    if count > 1:
-        path_d = f"M{points[0][0]:.1f},{points[0][1]:.1f} "
-        for i in range(1, count):
-            x0, y0 = points[i - 1]
-            x1, y1 = points[i]
-            cx1, cy1 = x0 + step_x / 2, y0
-            cx2, cy2 = x1 - step_x / 2, y1
-            path_d += f"C{cx1:.1f},{cy1:.1f} {cx2:.1f},{cy2:.1f} {x1:.1f},{y1:.1f} "
-        marker = ' marker-end="url(#diagram-arrow)"' if count > 1 else ""
-        elements.append(f'<path d="{path_d}" fill="none" stroke="{theme.accent_color}" stroke-width="3"{marker}/>')
+    # Root-cause fix (real, confirmed defect, only visible once diagram_
+    # render_qa's own `_walk_path` gained real cubic-bezier support - see
+    # its docstring): this used to be ONE combined multi-segment path
+    # running M{node0 centre}...C...{node1 centre}...C...{node2 centre}...,
+    # which means the path's own drawn line passed directly through every
+    # node's exact centre by construction, not just skimmed its edge - a
+    # connector is only ever supposed to touch a node at its boundary, the
+    # same convention `_layout_hierarchy`/`_layout_flow_network`/
+    # `_layout_ring_process` already follow. Drawing one independent curve
+    # per hop, from each node's own right edge to the next node's left
+    # edge, keeps the exact same smooth S-curve look while never entering
+    # either circle.
+    for i in range(1, count):
+        x0, y0 = points[i - 1]
+        x1, y1 = points[i]
+        x0b, y0b = x0 + node_r, y0
+        x1b, y1b = x1 - node_r, y1
+        mid = (x1b - x0b) / 2
+        cx1, cy1 = x0b + mid, y0b
+        cx2, cy2 = x1b - mid, y1b
+        elements.append(
+            f'<path d="M{x0b:.1f},{y0b:.1f} C{cx1:.1f},{cy1:.1f} {cx2:.1f},{cy2:.1f} {x1b:.1f},{y1b:.1f}" '
+            f'fill="none" stroke="{theme.accent_color}" stroke-width="3" marker-end="url(#diagram-arrow)"/>'
+        )
 
     palette = _cycling_palette(theme)
     for index, node in enumerate(nodes):

@@ -903,6 +903,27 @@ def test_hierarchy_rows_are_centred_on_the_canvas_not_stuck_left():
         assert abs((left + right) / 2 - width / 2) < 1.0, f"row at y={y} is not centred"
 
 
+def test_hierarchy_a_shared_child_with_multiple_parents_never_has_overlapping_landings():
+    """A real, confirmed bug found during the flow_network/radial_flow audit:
+    when two parents both connect to the same child, their curves used to
+    both land at the child's exact centre-top point, reading as a single
+    ambiguous connection instead of two distinct ones (the same class of
+    "duplicate landing" bug already fixed for flow_network/radial_flow)."""
+    nodes = [
+        DiagramNode(id="root", label="CEO", level=0),
+        DiagramNode(id="a", label="VP A", level=1),
+        DiagramNode(id="b", label="VP B", level=1),
+        DiagramNode(id="shared", label="Shared lead", level=2),
+    ]
+    edges = [
+        DiagramEdge(source="root", target="a"), DiagramEdge(source="root", target="b"),
+        DiagramEdge(source="a", target="shared"), DiagramEdge(source="b", target="shared"),
+    ]
+    spec = DiagramSpec(kind="hierarchy", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="hierarchy") == []
+
+
 # ---------------------------------------------------------------------------
 # `_real_delegation_spec` is the EXACT structure a real API call produced
 # (captured directly, not hand-guessed) for "a manager's delegation decision
@@ -7729,6 +7750,89 @@ def test_smart_art_arrow_wheel_label_and_detail_never_shrink_below_a_legible_flo
     sizes = [float(m) for m in re.findall(r'font-size="([\d.]+)"', svg)]
     assert sizes, "expected at least one font-size in the rendered wedges"
     assert min(sizes) >= 13.0, f"a label/detail line rendered below the legible floor: {sorted(sizes)}"
+
+
+class TestFlowNetworkStyle:
+    """`flow_network`: nodes leveled into columns by real dependency depth,
+    joined by curved forward edges, with genuine loop-backs rerouted around
+    the margin. Covers two real, confirmed bugs only visible once
+    diagram_render_qa's own `_walk_path` gained real cubic-bezier support
+    (see its docstring): a forward edge that SKIPS one or more populated
+    rows used to draw as a plain two-point curve that ran straight through
+    whatever sat in between (the originally-reported case: a GitHub
+    Actions workflow diagram where `continue-on-error` connected straight
+    to a late job, cutting through two unrelated boxes' own text); and
+    several edges landing on the very same target node used to all land at
+    its exact centre, reading as one ambiguous connection."""
+
+    def _render(self, nodes: list[DiagramNode], edges: list[DiagramEdge]):
+        spec = DiagramSpec(kind="flow_network", title="Pipeline", nodes=nodes, edges=edges)
+        return render_diagram_svg(spec, TemplateTheme())
+
+    def test_an_edge_that_skips_populated_rows_never_crosses_them(self):
+        """The originally-reported shape: a trigger feeding a late-stage
+        job directly, skipping two populated rows (`evaluate` and
+        `outputs`) that a plain two-point curve would have cut straight
+        through."""
+        nodes = [
+            DiagramNode(id="event", label="Event (on)", detail="triggers workflow"),
+            DiagramNode(id="cerr", label="continue-on-error", detail="if ON: downstream runs anyway"),
+            DiagramNode(id="evaluate", label="Workflow evaluation", detail="decides which jobs run"),
+            DiagramNode(id="joba", label="Job A", detail="Step 1 Step 2 Step 3"),
+            DiagramNode(id="jobc", label="Job C", detail="Step 1 Step 2 Step 3"),
+            DiagramNode(id="outputs", label="Job outputs", detail="promote step outputs"),
+            DiagramNode(id="jobb", label="Job B", detail="Step 1 Step 2"),
+        ]
+        edges = [
+            DiagramEdge(source="event", target="evaluate"),
+            DiagramEdge(source="cerr", target="jobb"),  # skips 2 populated rows
+            DiagramEdge(source="evaluate", target="joba"),
+            DiagramEdge(source="evaluate", target="jobc"),
+            DiagramEdge(source="joba", target="outputs"),
+            DiagramEdge(source="jobc", target="outputs"),
+            DiagramEdge(source="outputs", target="jobb"),
+        ]
+        svg_bytes, w, h = self._render(nodes, edges)
+        assert w > 0 and h > 0
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+
+    def test_an_adjacent_row_edge_still_uses_the_plain_curve_not_the_rail(self):
+        """A one-row hop never needs the margin rail at all - confirmed by
+        the canvas staying at its un-widened width (no `rail_margin`
+        reserved), not just by the absence of QA issues."""
+        nodes = [DiagramNode(id="a", label="A"), DiagramNode(id="b", label="B")]
+        edges = [DiagramEdge(source="a", target="b")]
+        svg_bytes, w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        assert w == CANVAS_WIDTH
+
+    def test_several_edges_converging_on_the_same_target_never_land_at_the_identical_point(self):
+        nodes = [
+            DiagramNode(id="a", label="Source A"), DiagramNode(id="b", label="Source B"),
+            DiagramNode(id="c", label="Source C"), DiagramNode(id="target", label="Shared target"),
+        ]
+        edges = [
+            DiagramEdge(source="a", target="target"), DiagramEdge(source="b", target="target"),
+            DiagramEdge(source="c", target="target"),
+        ]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+
+    def test_a_skip_edge_and_a_loop_back_coexist_without_crossing_or_colliding(self):
+        """Both special-routing mechanisms (skip-forward and genuine loop-
+        back) share one rail-margin/offset budget - confirmed clean even
+        when both are present in the same diagram."""
+        nodes = [DiagramNode(id=f"n{i}", label=f"Stage {i}") for i in range(5)]
+        edges = [
+            DiagramEdge(source="n0", target="n1"),
+            DiagramEdge(source="n1", target="n2"),
+            DiagramEdge(source="n2", target="n3"),
+            DiagramEdge(source="n3", target="n4"),
+            DiagramEdge(source="n0", target="n3"),  # skip-forward
+            DiagramEdge(source="n4", target="n1"),  # genuine loop-back
+        ]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
 
 
 class TestRadialFlowStyle:
