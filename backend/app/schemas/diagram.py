@@ -771,7 +771,9 @@ class DiagramNode(BaseModel):
     gantt_start: float = 0.0
     gantt_duration: float = 1.0
     # smart_art/chevron_process/funnel/honeycomb/puzzle_pieces/
-    # architecture_diagram (leaf components only, never a "container") -
+    # architecture_diagram (leaf components only, never a "container")/
+    # flow_chart (only some of flow_chart's several rotating visual styles
+    # - step_cards, scurve - actually draw it; harmless on the others) -
     # optional small pictogram drawn inside this node's own shape, the same
     # "icon badge" look real presentation-software SmartArt uses (see
     # app.render.diagram_renderer._ICON_DRAWERS for the exact supported

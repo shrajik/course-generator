@@ -7838,17 +7838,22 @@ class TestFlowNetworkStyle:
 class TestRadialFlowStyle:
     """`radial_flow`: a numbered circle per node (grow-to-fit, same
     `_circle_node` helper `cycle`'s own ring style uses) around a
-    decorative centre hub, with petal wedges behind them, evenly spaced on
-    a ring and joined by DIRECTED arrows - every edge (adjacent or not)
-    bows along a circle concentric with the ring, a real, confirmed UI/UX
-    fix for the old plain-rectangle-boxes-and-straight-lines look reading
-    as visually flat next to `cycle`'s own richer style. Covers the real,
-    confirmed bug classes reported: a non-adjacent chord's control point
-    landing almost on top of the very node it was meant to curve around
-    (fixed by following the ring's own circular shape at a constant safe
-    radius instead of a fixed bow-from-midpoint), and two edges sharing
-    the same pair of nodes - a mutual/bidirectional relationship -
-    rendering as one overlapping stroke instead of two distinct ones."""
+    decorative centre hub, with a single subtle guide ring behind them
+    (not the dated, overlapping "petal" blobs an earlier version used),
+    evenly spaced on a ring and joined by DIRECTED arrows - every edge
+    (adjacent or not) bows along a circle concentric with the ring, a
+    real, confirmed UI/UX fix for the old plain-rectangle-boxes-and-
+    straight-lines look reading as visually flat next to `cycle`'s own
+    richer style. Covers the real, confirmed bug classes reported: a
+    non-adjacent chord's control point landing almost on top of the very
+    node it was meant to curve around (fixed by following the ring's own
+    circular shape at a constant safe radius instead of a fixed
+    bow-from-midpoint), two edges sharing the same pair of nodes - a
+    mutual/bidirectional relationship - rendering as one overlapping
+    stroke instead of two distinct ones, and every edge (even a plain
+    adjacent one with nothing to clear) getting the same large outward
+    bow as a genuine multi-hop skip edge, reading as uniformly busy
+    regardless of actual content."""
 
     def _render(self, count: int, edges: list[tuple[int, int]]):
         nodes = [DiagramNode(id=str(i), label=f"Stage {i}", detail=f"Detail text for stage {i}") for i in range(count)]
@@ -7909,6 +7914,44 @@ class TestRadialFlowStyle:
         svg_bytes, _w, _h = self._render(8, [(i, (i + 1) % 8) for i in range(8)])
         issues = validate_rendered_svg(svg_bytes, kind="radial_flow")
         assert not any(i.kind == "text_too_small_after_scaling" for i in issues)
+
+    def test_an_adjacent_edge_bows_noticeably_tighter_than_a_skip_edge(self):
+        """Real, confirmed UI/UX complaint: giving every edge the same big
+        outward bow regardless of hop length made even a plain, directly-
+        adjacent A->B connection look like a long, loopy sweep, so the
+        whole diagram read as uniformly busy no matter how simple its
+        content actually was. A hop=1 edge has no intermediate node to
+        clear, so it should curve only a little; a hop>=2 "skip" edge
+        still needs the larger clearance to safely pass every node in
+        between - the two should read as visibly, measurably distinct,
+        not identical."""
+        count = 6
+
+        def _max_path_x_offset(edges: list[tuple[int, int]]) -> float:
+            svg_bytes, width, _h = self._render(count, edges)
+            text = svg_bytes.decode("utf-8")
+            cx = width / 2
+            # Edge arcs are the ONLY <path> elements this kind draws (the
+            # guide ring is a <circle>, the key table below uses no path
+            # commands at all), so isolating to path `d` strings specifically
+            # - rather than every coordinate anywhere in the SVG, which
+            # picks up unrelated noise like the legend/key table below and
+            # makes two genuinely different arc geometries read as
+            # identical - measures exactly the thing this test is about.
+            # Exclude the arrowhead marker's own path (a tiny, fixed
+            # "M0,0 L10,5 L0,10 z" shape defined once regardless of edge
+            # geometry - its small coordinates would otherwise dominate
+            # this measurement) by keeping only paths built from cubic
+            # curves, which is exclusively how this kind draws an edge.
+            path_ds = [d for d in re.findall(r'<path d="([^"]+)"', text) if "C" in d]
+            xs = [float(x) for d in path_ds for x in re.findall(r'[MLC]?([\d.]+),[\d.]+', d)]
+            return max(abs(x - cx) for x in xs)
+
+        adjacent_only_offset = _max_path_x_offset([(i, (i + 1) % count) for i in range(count)])
+        with_one_skip_offset = _max_path_x_offset(
+            [(i, (i + 1) % count) for i in range(count) if (i, (i + 1) % count) != (0, 1)] + [(0, 2)]
+        )
+        assert with_one_skip_offset > adjacent_only_offset
 
 
 class TestChainStyle:

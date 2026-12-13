@@ -912,14 +912,17 @@ chain_links/flower_petal/hourglass_diagram/org_chart:
   document says this" or "what resources exist on this topic" - a reading
   list belongs in the course's own Sources section, never as a concept_map
   or any other diagram kind.
-- For smart_art/chevron_process/funnel/honeycomb/puzzle_pieces/radial_mindmap/ranked_bars specifically,
+- For smart_art/chevron_process/funnel/honeycomb/puzzle_pieces/radial_mindmap/ranked_bars/flow_chart specifically,
   optionally set a node's `icon` to ONE of these exact keywords when it
   genuinely fits that node's own concept - a small pictogram badge draws
   next to the label (inside the circle, above the label, for
-  radial_mindmap; beside the label, for ranked_bars): person, people,
-  gear, lock, shield, chart, chart_line, idea, check, warning, clock,
-  target, arrow, document, database, cloud, globe, mail, search, flag,
-  star, money, calendar, link. Leave `icon`
+  radial_mindmap; beside the label, for ranked_bars; inside each step's
+  own header circle, for whichever of flow_chart's several visual styles
+  happens to draw one - you cannot pick which style a flow_chart renders
+  as, so set `icon` whenever a node has a genuine real-world fit
+  regardless): person, people, gear, lock, shield, chart, chart_line,
+  idea, check, warning, clock, target, arrow, document, database, cloud,
+  globe, mail, search, flag, star, money, calendar, link. Leave `icon`
   blank rather than forcing a poor match - a blank icon still draws a
   normal numbered badge (or, for radial_mindmap/ranked_bars, simply no
   icon) instead, never a broken or missing one. Never invent a keyword
@@ -1010,7 +1013,7 @@ _DISPATCH_END_MARKER = "For `flow_chart`/`process` specifically:"
 _FLOWCHART_MINIBLOCK_END_MARKER = "\nRules for flow_chart/process/cycle/concept_map/"
 _UNIVERSAL_START_MARKER = "- Base every label and detail only on the brief below."
 _UNIVERSAL_END_MARKER = (
-    "- For smart_art/chevron_process/funnel/honeycomb/puzzle_pieces/radial_mindmap/ranked_bars specifically,"
+    "- For smart_art/chevron_process/funnel/honeycomb/puzzle_pieces/radial_mindmap/ranked_bars/flow_chart specifically,"
 )
 
 _HEADER_RE = re.compile(

@@ -1781,9 +1781,19 @@ def _layout_smart_art_pipes(
         ring_cx = MARGIN + _PIPE_RING_OUTER_R
         parts.append(f'<circle cx="{ring_cx:.1f}" cy="{row_cy:.1f}" r="{_PIPE_RING_OUTER_R:.1f}" fill="{stroke}"/>')
         parts.append(f'<circle cx="{ring_cx:.1f}" cy="{row_cy:.1f}" r="{_PIPE_RING_INNER_R:.1f}" fill="{theme.surface_color}"/>')
-        icon_cx = MARGIN + 2 * _PIPE_RING_OUTER_R - _PIPE_ICON_R * 0.4
+        # Real, confirmed design complaint: the badge used to sit centred
+        # ~70% INSIDE the ring (only a sliver poking past its edge), which
+        # read as a confusing "bite taken out of the ring" blob rather than
+        # two distinct shapes. Centring the badge exactly ON the ring's own
+        # boundary (half in, half out) plus a crisp surface-colour stroke
+        # around it is the familiar "notification badge on an avatar"
+        # convention - reads as two clearly separate, intentional shapes.
+        icon_cx = ring_cx + _PIPE_RING_OUTER_R
         icon_svg = _draw_icon(node.icon, cx=icon_cx, cy=row_cy, r=_PIPE_ICON_R * 0.62, color="#ffffff")
-        parts.append(f'<circle cx="{icon_cx:.1f}" cy="{row_cy:.1f}" r="{_PIPE_ICON_R:.1f}" fill="{stroke}" filter="url(#{_SHADOW_FILTER_ID})"/>')
+        parts.append(
+            f'<circle cx="{icon_cx:.1f}" cy="{row_cy:.1f}" r="{_PIPE_ICON_R:.1f}" fill="{stroke}" '
+            f'stroke="{theme.surface_color}" stroke-width="3" filter="url(#{_SHADOW_FILTER_ID})"/>'
+        )
         if icon_svg:
             parts.append(icon_svg)
         else:
@@ -2248,7 +2258,23 @@ _ARROW_WHEEL_TEXT_FRAC = 0.34
 # ordinary content; the shrink loop still only ever engages further as a
 # safety net for unusually long text, never as the normal path.
 _ARROW_WHEEL_TEXT_HALF_W = 80.0
-_ARROW_WHEEL_TEXT_HALF_H = 60.0
+# Real, confirmed quality bug: 60.0 reserved only a 50px-tall detail box,
+# which truncated an entirely ordinary one-sentence detail to "…". Raising
+# this is bounded by a DIFFERENT, tighter constraint than how much radial
+# room a wedge has, though: this file's own TestSmartArtArrowWheelStyle
+# geometry test checks the icon/text (dx, dy) box-overlap directly, and at
+# a DIAGONAL wedge angle (worst case: count=4's wedges, each centred at
+# exactly 45 deg) the icon and text centres' real x/y separation shrinks to
+# only ~0.71x their straight-line radial distance on EACH axis - the global
+# minimum over all angles. That diagonal case cannot tolerate this constant
+# going above ~70 before it starts to overlap the icon; 69 keeps a small,
+# deliberate margin below that ceiling (re-verified by that same test, not
+# just computed here). Paired with `label_h`'s own new, smaller fixed
+# height below (freeing real room for `detail` instead of over-reserving
+# for a label that's always short), this comfortably fits 3 full lines of
+# an ordinary one-sentence detail at this kind's own 13.75 floor -
+# verified by direct render, not just computed.
+_ARROW_WHEEL_TEXT_HALF_H = 69.0
 
 
 def _layout_smart_art_arrow_wheel(
@@ -2355,7 +2381,25 @@ def _layout_smart_art_arrow_wheel(
         # model-generated label/detail text actually is.
         has_detail = bool(node.detail.strip())
         zone_top = text_y - _ARROW_WHEEL_TEXT_HALF_H
-        label_h = 64.0 if has_detail else _ARROW_WHEEL_TEXT_HALF_H * 2
+        # Real, confirmed quality bug: a flat 64 here reserved far more
+        # than a label (always short, 2-6 words per the brief) ever
+        # genuinely needs, starving the detail box below it and truncating
+        # an entirely ordinary one-sentence detail to "…". Measuring the
+        # label's REAL wrapped line count first (same "measure, don't
+        # guess" rule `_layout_process_step_cards`'s own `card_text_h`
+        # already follows) lets the common one-line label (most labels,
+        # being short) give even more of this zone to `detail` than a
+        # flat worst-case reservation could - 40 still comfortably fits one
+        # line at full size, 50 a 2-line label down to this kind's own
+        # 13.75 floor (`_fit_boxed_text` only ever shrinks as far as the
+        # label actually needs).
+        label_needs_two_lines = (
+            has_detail
+            and len(_wrap(node.label, font_size=label_size, width=safe_text_w, max_lines=1000, bold=True)) > 1
+        )
+        label_h = (
+            (50.0 if label_needs_two_lines else 40.0) if has_detail else _ARROW_WHEEL_TEXT_HALF_H * 2
+        )
         # A higher floor than most boxed-text calls in this module use -
         # real, confirmed complaint: the default 9.5-11px floor let long,
         # ordinary-length detail sentences shrink to a genuinely hard-to-
@@ -6260,18 +6304,25 @@ def _layout_process_step_cards(
             parts.append(f'<path class="diagram-icon" d="{header_path}" fill="{header_fill}"/>')
             header_cy = card_top + header_h / 2
             icon_cx = card_left + card_w * 0.38
-            parts.append(f'<circle cx="{icon_cx:.1f}" cy="{header_cy:.1f}" r="{_STEP_CARD_ICON_R:.1f}" fill="{theme.surface_color}"/>')
+            # Real, confirmed quality bug: this drew an empty white circle
+            # with nothing inside it on EVERY card, since the writer prompt
+            # never told the model `icon` applied to flow_chart at all - a
+            # permanent, pointless decorative hole in every step_cards
+            # diagram ever generated. DIAGRAM_SYSTEM now does tell it to set
+            # `icon` for flow_chart (see DiagramNode.icon's own field
+            # comment), so only draw the circle+icon together when one is
+            # actually present - an untitled blank circle looks unfinished,
+            # while simply not drawing it is a normal, clean header.
             icon_svg = _draw_icon(node.icon, cx=icon_cx, cy=header_cy, r=_STEP_CARD_ICON_R * 0.62, color=stroke)
             if icon_svg:
+                parts.append(f'<circle cx="{icon_cx:.1f}" cy="{header_cy:.1f}" r="{_STEP_CARD_ICON_R:.1f}" fill="{theme.surface_color}"/>')
                 parts.append(icon_svg)
-            # No digit fallback here (unlike `_icon_badge`'s own merged
-            # icon/number circle) - this style already shows the step
-            # number in its own dedicated corner badge below, so repeating
-            # it inside the icon circle when `node.icon` is blank or
-            # unrecognised (the common case: DiagramSpec.icon's own field
-            # comment documents it as "ignored" for flow_chart, so real
-            # content rarely sets it) would show the same digit TWICE on
-            # one card - confirmed via a real render before this fix.
+            # No digit fallback here even when there's no real icon (unlike
+            # `_icon_badge`'s own merged icon/number circle) - this style
+            # already shows the step number in its own dedicated corner
+            # badge below, so repeating it here would show the same digit
+            # TWICE on one card - confirmed via a real render before this
+            # fix.
             num_cx = card_left + card_w - _STEP_CARD_NUM_R - 10.0
             num_cy = card_top + _STEP_CARD_NUM_R + 10.0
             parts.append(f'<circle cx="{num_cx:.1f}" cy="{num_cy:.1f}" r="{_STEP_CARD_NUM_R:.1f}" fill="{theme.surface_color}"/>')
@@ -6649,9 +6700,12 @@ def _layout_process_scurve(
         )
         icon_cx = card_x + _SCURVE_PAD_X + _SCURVE_ICON_R
         icon_cy = y + _SCURVE_PAD_X + _SCURVE_ICON_R
-        parts.append(f'<circle cx="{icon_cx:.1f}" cy="{icon_cy:.1f}" r="{_SCURVE_ICON_R:.1f}" fill="{theme.surface_color}"/>')
+        # Real, confirmed quality bug (same fix as `_layout_process_step_
+        # cards` above): only draw the circle+icon together when one is
+        # actually present, not an empty decorative circle on every card.
         icon_svg = _draw_icon(node.icon, cx=icon_cx, cy=icon_cy, r=_SCURVE_ICON_R * 0.62, color=stroke)
         if icon_svg:
+            parts.append(f'<circle cx="{icon_cx:.1f}" cy="{icon_cy:.1f}" r="{_SCURVE_ICON_R:.1f}" fill="{theme.surface_color}"/>')
             parts.append(icon_svg)
         # No digit fallback here - see the identical fix+comment in
         # `_layout_process_step_cards` above (same bug: this style already
@@ -11545,7 +11599,25 @@ def _layout_radial_flow(
         # target) fan out to their own concentric arc radius so they read
         # as clearly separate relationships instead of one overlapping
         # stroke.
-        arc_radius = radius + max_node_radius + 40.0 + 16.0 * parallel_index
+        #
+        # Real, confirmed design complaint (researched against how real
+        # circular/network diagrams route edges - directed-graph layouts
+        # universally keep an adjacent, single-hop connection as a short,
+        # gentle curve, reserving a big, visibly distinct sweep for the
+        # genuinely longer-range connections that have to clear nodes in
+        # between): giving EVERY edge, including a plain adjacent A->B
+        # connection with nothing between them to clear, the SAME large
+        # outward bow as a multi-hop skip-edge made the whole diagram read
+        # as uniformly "loopy"/busy regardless of how simple its content
+        # actually was - there was no visual distinction between "these two
+        # are directly connected" and "this connection skips over several
+        # others". A hop=1 edge needs only enough clearance to read as a
+        # deliberate curve, not to clear any intermediate node (there is
+        # none), so it gets a small, tight margin; hop>=2 keeps the larger
+        # margin this kind's own multi-segment arc-tracking already relies
+        # on being safely outside every node it must clear.
+        arc_margin = 18.0 if hops == 1 else 40.0
+        arc_radius = radius + max_node_radius + arc_margin + 16.0 * parallel_index
         path_cmds: list[str] = []
         start_x = start_y = 0.0
         for hop in range(hops):
