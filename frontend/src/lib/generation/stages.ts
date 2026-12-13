@@ -234,12 +234,26 @@ export function deriveStages(detail: CourseDetail | null): GenerationView {
 
   // --- review -------------------------------------------------------------
   const reviewedCount = chapters.filter((chapter) => chapter.reviewed).length;
+  // Root-cause fix (real, confirmed report: a course that genuinely had
+  // review running - the backend's own logs showed the reviewer and
+  // plagiarism-check calls firing - still showed NOTHING as "in progress"
+  // for several minutes). The backend never actually sets `course.status`
+  // to "reviewing" at all (write-then-review happens inline, per chapter,
+  // all still under `status === "writing"` - see CourseService._generate_
+  // chapter) - so the old `reviewedCount > 0` condition meant this stage
+  // only lit up once the FIRST chapter's review had fully FINISHED, not
+  // when it started. A written-but-not-yet-reviewed chapter, while the run
+  // is still live, is real, not fabricated: review for that exact chapter
+  // runs immediately after its own write, the same chapter
+  // `activeChapterLabel` below already correctly names - this just makes
+  // the stage's own "active" flag agree with it instead of lagging behind.
   const reviewing = ratioStage(
     "reviewing",
     "Reviewing Content",
     reviewedCount,
     total,
-    status === "reviewing" || (status === "writing" && reviewedCount > 0),
+    status === "reviewing" ||
+      (status === "writing" && chapters.some((chapter) => chapter.written && !chapter.reviewed)),
   );
   reviewing.stage.chapterIds = chapters.filter((chapter) => chapter.reviewed).map((c) => c.chapter_id);
   if (reviewing.stage.status === "active") {

@@ -111,24 +111,31 @@ class ReviewerAgent:
                 chapter_title=chapter.title,
                 template=template,
             )
-            review = await self.ai.structured(
-                schema=ChapterReview,
-                system=prompts.REVIEWER_SYSTEM,
-                user=prompts.reviewer_user(
-                    blueprint,
-                    chapter,
-                    template,
-                    payload,
-                    course_input=course_input,
-                    continuity=continuity,
-                    limit=self.settings.reviewer_context_chars,
-                    memory=memory.render(),
-                    research=research,
-                ),
-                model=self.settings.reviewer_model,
-                purpose=f"reviewer:{chapter.id}",
-                phase="reviewer",
-            )
+            # Root-cause fix (see `reviewer_concurrency`'s own docstring in
+            # app.core.config): a real adaptive limiter now backs `phase=
+            # "reviewer"`, so a 429 here genuinely reduces how many chapters'
+            # reviews run at once, the same real throttling `writer`/
+            # `research`/`plagiarism_web_check` already get.
+            limiter = get_limiter("reviewer", self.settings.concurrency_for("reviewer"))
+            async with limiter.slot():
+                review = await self.ai.structured(
+                    schema=ChapterReview,
+                    system=prompts.REVIEWER_SYSTEM,
+                    user=prompts.reviewer_user(
+                        blueprint,
+                        chapter,
+                        template,
+                        payload,
+                        course_input=course_input,
+                        continuity=continuity,
+                        limit=self.settings.reviewer_context_chars,
+                        memory=memory.render(),
+                        research=research,
+                    ),
+                    model=self.settings.reviewer_model,
+                    purpose=f"reviewer:{chapter.id}",
+                    phase="reviewer",
+                )
             review.reviewed_at = utc_now_iso()
         except Exception as exc:  # noqa: BLE001 - the reviewer call itself (memory
             # context, the model call, or a malformed structured response) must
@@ -222,14 +229,16 @@ class ReviewerAgent:
         summaries: list[tuple[str, str, str]],
     ) -> ContinuityReport:
         """One call over the whole course after the chapters are written."""
-        report = await self.ai.structured(
-            schema=ContinuityReport,
-            system=prompts.CONTINUITY_SYSTEM,
-            user=prompts.continuity_user(blueprint, summaries),
-            model=self.settings.reviewer_model,
-            purpose="continuity",
-            phase="reviewer",
-        )
+        limiter = get_limiter("reviewer", self.settings.concurrency_for("reviewer"))
+        async with limiter.slot():
+            report = await self.ai.structured(
+                schema=ContinuityReport,
+                system=prompts.CONTINUITY_SYSTEM,
+                user=prompts.continuity_user(blueprint, summaries),
+                model=self.settings.reviewer_model,
+                purpose="continuity",
+                phase="reviewer",
+            )
         report.reviewed_at = utc_now_iso()
         log.info(
             "Continuity pass: approved=%s issues=%s", report.approved, len(report.issues)

@@ -456,6 +456,20 @@ class Settings(BaseSettings):
     max_concurrency: int = Field(default=6, ge=1, le=32)
     research_concurrency: int = Field(default=0, ge=0, le=32)
     writer_concurrency: int = Field(default=0, ge=0, le=32)
+    #  Root-cause fix (real, confirmed production slowdown): the reviewer's own
+    #  main AI call used to pass `phase="reviewer"` to `AIClient.structured`
+    #  purely as a rate-limit-throttle key, but no limiter was ever registered
+    #  under that name - `note_rate_limit("reviewer")` was a silent no-op (see
+    #  its own `if limiter is not None` guard), so a 429 during review NEVER
+    #  reduced how many chapters' reviews ran concurrently, unlike every other
+    #  AI-heavy phase (writer/research/plagiarism_web_check), which all shrink
+    #  for real. Review is also where this session's NEW plagiarism_web_check
+    #  and its own research[fast] grounding calls add real extra load on the
+    #  SAME shared provider quota - with no adaptive throttle at all, repeated
+    #  429s piled up instead of the system backing off, which is what made a
+    #  3-chapter course's review phase visibly crawl. See reviewer.py's own
+    #  `get_limiter("reviewer", ...)` call for where this is now actually used.
+    reviewer_concurrency: int = Field(default=0, ge=0, le=32)
     #  Default raised from 2 - benchmarked (scripts/benchmark_generation.py)
     #  to meaningfully cut wall-clock image-generation time without
     #  tripping provider rate limits any more often than before
@@ -686,6 +700,7 @@ class Settings(BaseSettings):
         override = {
             "research": self.research_concurrency,
             "writer": self.writer_concurrency,
+            "reviewer": self.reviewer_concurrency,
             "image": self.image_concurrency,
             "code_execution": self.code_execution_concurrency,
             "visual_review": self.visual_review_concurrency,

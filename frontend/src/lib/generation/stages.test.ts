@@ -170,3 +170,37 @@ test("Building Document falls back to the generic label when no sub-stage counte
   const document = view.stages.find((s) => s.id === "document");
   assert.equal(document!.detail, "Assembling your final document");
 });
+
+// --- "Reviewing Content" shows active the moment review has started, not ---
+// --- only once it has finished (root-cause fix, see stages.ts' comment) ---
+
+test("Reviewing Content is active once every chapter is written but review hasn't finished any of them yet", () => {
+  // The real, confirmed shape this guards: the backend never sets
+  // course.status to "reviewing" (write-then-review happens inline per
+  // chapter, still under status "writing") - so all 3 chapters being
+  // written with 0 reviewed, while still running, must still surface
+  // "Reviewing Content" as the active stage, not leave nothing active at all.
+  const chapters = [
+    { chapter_id: "c1", title: "Chapter One", researched: false, written: true, reviewed: false },
+    { chapter_id: "c2", title: "Chapter Two", researched: false, written: true, reviewed: false },
+    { chapter_id: "c3", title: "Chapter Three", researched: false, written: true, reviewed: false },
+  ];
+  const view = deriveStages(
+    detail("writing", { chapters, run: { state: "running", eta_seconds: null } }),
+  );
+  const reviewing = view.stages.find((s) => s.id === "reviewing");
+  assert.equal(reviewing!.status, "active");
+  assert.equal(view.currentLabel, "Reviewing Content");
+  assert.equal(view.currentDetail, "Chapter 1: Chapter One");
+});
+
+test("Reviewing Content stays pending while chapters are still being written (none written yet)", () => {
+  const chapters = [
+    { chapter_id: "c1", title: "Chapter One", researched: false, written: false, reviewed: false },
+  ];
+  const view = deriveStages(
+    detail("writing", { chapters, run: { state: "running", eta_seconds: null } }),
+  );
+  const reviewing = view.stages.find((s) => s.id === "reviewing");
+  assert.equal(reviewing!.status, "pending");
+});

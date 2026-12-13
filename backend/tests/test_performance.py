@@ -416,3 +416,38 @@ async def test_per_phase_concurrency_falls_back_to_the_global_limit():
     settings.research_concurrency = 2
     assert settings.concurrency_for("writer") == 5
     assert settings.concurrency_for("research") == 2
+
+
+async def test_reviewer_phase_has_its_own_dedicated_concurrency_setting():
+    # Root-cause regression guard: "reviewer" used to be missing from
+    # concurrency_for's dispatch dict entirely, so a 429 raised during
+    # review (phase="reviewer" in reviewer.py) fell through to the global
+    # max_concurrency setting instead of its own dial, same class of bug as
+    # the no-registered-limiter case below.
+    settings = get_settings()
+    settings.max_concurrency = 5
+    settings.reviewer_concurrency = 3
+    assert settings.concurrency_for("reviewer") == 3
+    settings.reviewer_concurrency = 0
+    assert settings.concurrency_for("reviewer") == 5
+
+
+async def test_rate_limit_on_a_phase_with_no_registered_limiter_is_a_silent_noop():
+    # This is exactly the bug that made review-phase 429s never throttle
+    # anything: note_rate_limit(name) only reduces a limiter that was
+    # already registered via get_limiter(name, ...) at least once. Calling
+    # it for a name nobody ever registered must not raise - but it also
+    # must not do anything, which is why every AI-heavy phase (reviewer
+    # included, see reviewer.py's own get_limiter("reviewer", ...) call)
+    # has to register its limiter before any call that can 429.
+    concurrency.reset_limiters()
+    await concurrency.note_rate_limit("nobody_registered_this_phase")
+    assert "nobody_registered_this_phase" not in concurrency._limiters
+
+
+async def test_rate_limit_on_the_reviewer_phase_actually_throttles_once_registered():
+    concurrency.reset_limiters()
+    limiter = concurrency.get_limiter("reviewer", 4)
+    assert limiter.effective_limit == 4
+    await concurrency.note_rate_limit("reviewer")
+    assert limiter.effective_limit == 2
