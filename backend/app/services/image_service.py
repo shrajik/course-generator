@@ -868,7 +868,7 @@ STRICT NO-TEXT RULE
 - Zero text anywhere in the image, on any part of the scene - no words, numbers, equations or writing-like symbols of any kind. Shape, position, grouping and color must carry every distinction a label would. Image models routinely hallucinate garbled text even when told not to, and this risk is measurably worse when a prompt NAMES an object that would normally carry writing - even paired with "no text" on it - so every element below is described only by its shape/form, never by a category of object that typically displays writing.
 
 STYLE
-- Flat vector or clean semi-realistic illustration, bright professional colors, the concept's own components as the focal subject, soft-gradient background, high contrast, landscape 16:9, nothing cropped.
+- Flat vector or clean semi-realistic illustration, bright professional colors, the concept's own components as the focal subject, soft-gradient background, high contrast, landscape 16:9, nothing cropped. Colors must be bold and saturated, never pale, washed-out or desaturated - a dull image is a failure here just as much as an inaccurate one. Any label/callout text must be a dark, high-contrast color against its own background, never pale or low-contrast.
 
 ANY TOPIC - substitute the topic's own real parts, never leave these generic
 - Technical: real components connected as they relate (a function wrapped by a decorator, a client/server exchange) as nodes/arrows/layered boxes.
@@ -902,14 +902,29 @@ TEXTBOOK_ILLUSTRATION_GUIDANCE = (
     "gradient behind the subject. If the composition uses multiple panels "
     "(see below), each panel may use its own distinct pale pastel tint "
     "(e.g. pale blue, pale lavender, pale mint) to tell them apart, still "
-    "flat and solid, never a gradient within a single panel.\n"
+    "flat and solid, never a gradient within a single panel. The pale "
+    "background tint is for the BACKGROUND ONLY, never for the subject "
+    "itself - a real, confirmed complaint: a whole illustration (apparatus, "
+    "icons and all) came back in the same washed-out pale tones as its own "
+    "background, reading as dull/lifeless instead of a crisp, confident "
+    "textbook figure. The SUBJECT (the apparatus, its components, any "
+    "icons) must use bold, saturated, fully-opaque colors with real "
+    "contrast against that pale background - rich blues, oranges, greens, "
+    "reds etc. at full strength, not a lightened/desaturated version of "
+    "them - so the subject visually pops off the page rather than blending "
+    "into it.\n"
     "LABELS: default to small rounded callout-box labels (short pill-shaped "
     "boxes with a thin leader line connecting each one to the exact part/"
     "vector/direction it names) rather than text floating loosely on the "
     "picture - the real subject stays the focal illustration, the callouts "
     "are a light annotation layer on top of it. Label each distinct part "
     "ONCE, at its clearest instance - never repeat the same label on every "
-    "occurrence of a repeated element.\n"
+    "occurrence of a repeated element. Every label's own text must render "
+    "in a dark, high-contrast color (near-black or dark navy/charcoal) on "
+    "a light pill background (white or very pale tint) - never pale/light "
+    "gray text, never low-contrast text-on-pill combinations of any kind; "
+    "a label a reader has to squint at has failed regardless of how "
+    "accurate its wording is.\n"
     "MULTI-PANEL COMPOSITIONS: when the brief covers several closely related "
     "sub-concepts that build on each other (e.g. a field around a source, "
     "then the effect that field produces, then the governing law - or a "

@@ -195,11 +195,22 @@ export function FlowchartEditor({
     setSaving(true);
     setSaveError(null);
     try {
-      await updateDiagramSpec(documentId, blockId, spec);
-      const hadLocalEdits = editor.dirty;
-      if (!hadLocalEdits) {
+      const response = await updateDiagramSpec(documentId, blockId, spec);
+      // Real, confirmed bug (same class already fixed once for the AI-edit
+      // path in CourseEditor): with unsaved local edits elsewhere on the
+      // page, this used to skip reconciling entirely, so a successfully
+      // re-rendered diagram - new path/width/height/spec, confirmed
+      // persisted server-side - stayed invisible until a manual reload
+      // (this is what made "Extra large" text size look like a no-op).
+      // `replaceBlock` adopts just this one block from the save response
+      // itself (no extra fetch needed), leaving every other unsaved edit
+      // on the page untouched, mirroring the no-local-edits `reconcile`
+      // path below for the one block that actually changed.
+      if (!editor.dirty) {
         const authoritative = await getDocument(documentId);
         editor.reconcile(authoritative);
+      } else {
+        editor.replaceBlock(blockId, response.block);
       }
       onClose();
     } catch (caught) {

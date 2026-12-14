@@ -11,7 +11,7 @@ from app.schemas.document import Block, BlockLayout, BlockMeta, CourseDocument, 
 from app.services.diagram_diversity import balance_diagram_kinds
 
 
-def _diagram_block(block_id: str, *, kind: str, path: str | None = None) -> Block:
+def _diagram_block(block_id: str, *, kind: str, path: str | None = None, chapter_id: str = "ch1") -> Block:
     content = {
         "kind": "diagram", "diagram_kind": kind, "purpose": f"Explains {kind} content",
         "width": 880, "height": 400,
@@ -22,7 +22,7 @@ def _diagram_block(block_id: str, *, kind: str, path: str | None = None) -> Bloc
     return Block(
         id=block_id, type=BlockType.IMAGE, content=content,
         layout=BlockLayout(x=64, y=100, width=666, height=300),
-        meta=BlockMeta(chapter_id="ch1"),
+        meta=BlockMeta(chapter_id=chapter_id),
     )
 
 
@@ -60,20 +60,42 @@ async def test_fewer_than_the_minimum_diagram_blocks_is_a_zero_call_noop():
 
 
 async def test_no_kind_over_the_overuse_threshold_is_a_zero_call_noop():
-    # 3 of flow_chart (at the threshold, not over it) + 2 distinct others -
-    # 5 total blocks (clears MIN_DIAGRAM_BLOCKS) but nothing is overused.
+    # 3 of flow_chart (at the course-wide threshold, not over it), spread
+    # one per chapter so the per-chapter check never trips either - 5 total
+    # blocks (clears MIN_DIAGRAM_BLOCKS) but nothing is overused in either
+    # scope.
     blocks = [
-        _diagram_block("b0", kind="flow_chart"),
-        _diagram_block("b1", kind="flow_chart"),
-        _diagram_block("b2", kind="flow_chart"),
-        _diagram_block("b3", kind="pyramid"),
-        _diagram_block("b4", kind="timeline"),
+        _diagram_block("b0", kind="flow_chart", chapter_id="ch1"),
+        _diagram_block("b1", kind="flow_chart", chapter_id="ch2"),
+        _diagram_block("b2", kind="flow_chart", chapter_id="ch3"),
+        _diagram_block("b3", kind="pyramid", chapter_id="ch1"),
+        _diagram_block("b4", kind="timeline", chapter_id="ch2"),
     ]
     document = _document(blocks)
     ai = _StubAI()
     notes = await balance_diagram_kinds(document, ai=ai)
     assert notes == []
     assert ai.calls == 0
+
+
+async def test_a_kind_clustered_within_one_chapter_is_flagged_even_under_the_course_wide_threshold():
+    """Real, confirmed gap: a kind repeated within ONE chapter read as
+    highly repetitive to a reader paging through it, even when the
+    course-wide total for that kind sat at or under `_OVERUSE_THRESHOLD`
+    because the rest of the course leaned on other kinds. 3 flow_charts
+    clustered in a single chapter (course-wide total also 3, at the old
+    threshold) must now trigger the diversity pass."""
+    blocks = [
+        _diagram_block("b0", kind="flow_chart", chapter_id="ch1"),
+        _diagram_block("b1", kind="flow_chart", chapter_id="ch1"),
+        _diagram_block("b2", kind="flow_chart", chapter_id="ch1"),
+        _diagram_block("b3", kind="pyramid", chapter_id="ch2"),
+        _diagram_block("b4", kind="timeline", chapter_id="ch2"),
+    ]
+    document = _document(blocks)
+    ai = _StubAI()
+    notes = await balance_diagram_kinds(document, ai=ai)
+    assert ai.calls == 1
 
 
 async def test_an_overused_kind_triggers_exactly_one_batched_call():

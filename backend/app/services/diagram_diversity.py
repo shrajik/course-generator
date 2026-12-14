@@ -51,6 +51,18 @@ _MAX_REASSIGNMENTS = 6
 # completely normal, not the "keeps generating the same type" problem this
 # module exists for.
 _MIN_DIAGRAM_BLOCKS = 4
+# Real, confirmed gap: the course-wide _OVERUSE_THRESHOLD alone let a kind
+# clustered inside ONE chapter slip through untouched whenever the course's
+# OTHER chapters barely used it - e.g. 5 flow_charts packed into a single
+# 20-page chapter of a 46-page, 3-chapter course (course-wide total just
+# over threshold, or even under it if the rest of the course leaned on
+# other kinds) read as highly repetitive to a reader paging through that
+# one chapter, even though the whole-course count alone looked fine. A
+# reader experiences repetition page-to-page within a chapter, not
+# averaged across the whole course - so a kind that repeats beyond this
+# (lower) threshold inside a single chapter is now flagged too, on top of
+# (not instead of) the course-wide check above.
+_CHAPTER_OVERUSE_THRESHOLD = 2
 
 _BRIEF_CHAR_CAP = 220
 
@@ -135,10 +147,16 @@ async def balance_diagram_kinds(
         return []
 
     counts: dict[str, int] = {}
+    chapter_counts: dict[tuple[str, str], int] = {}
     for block in blocks:
         kind = str(block.content.get("diagram_kind") or "").strip()
         counts[kind] = counts.get(kind, 0) + 1
+        chapter_id = (block.meta.chapter_id or "").strip()
+        if chapter_id:
+            key = (chapter_id, kind)
+            chapter_counts[key] = chapter_counts.get(key, 0) + 1
     overused = {kind for kind, n in counts.items() if n > _OVERUSE_THRESHOLD}
+    overused |= {kind for (_chapter_id, kind), n in chapter_counts.items() if n > _CHAPTER_OVERUSE_THRESHOLD}
     if not overused:
         return []  # zero AI calls - nothing is actually overused, per MIN_DIAGRAM_BLOCKS's own docstring
 

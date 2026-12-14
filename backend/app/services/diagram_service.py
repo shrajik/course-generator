@@ -2100,10 +2100,10 @@ def _usability_gap_feedback(spec: DiagramSpec) -> str | None:
                 "distinct lane values across the nodes."
             )
     elif kind == "venn":
-        if not (2 <= len(labelled) <= 3):
+        if not (2 <= len(labelled) <= 4):
             return (
-                f"A venn diagram only reads cleanly with 2 or 3 overlapping circles - this has "
-                f"{len(labelled)} labelled nodes; consolidate or expand to exactly 2 or 3."
+                f"A venn diagram only reads cleanly with 2 to 4 overlapping circles - this has "
+                f"{len(labelled)} labelled nodes; consolidate or expand to between 2 and 4."
             )
     elif kind == "iceberg":
         if not (any(n.level == 0 for n in spec.nodes) and any(n.level >= 1 for n in spec.nodes)):

@@ -2465,6 +2465,267 @@ def _layout_smart_art_arrow_wheel(
     return elements, content_h
 
 
+_FAN_WHEEL_HUB_R = 90.0
+_FAN_WHEEL_OUTER_R = 370.0  # the wide, full-sweep band's own outer edge - everything beyond this is the pointed tip alone
+_FAN_WHEEL_TIP_R = 425.0  # canvas-constrained like `_ARROW_WHEEL_OUTER_R` - CANVAS_WIDTH/2 less a hair of margin
+_FAN_WHEEL_TIP_FRACTION = 0.60  # same convention as `_PINWHEEL_TIP_FRACTION`: skews the point toward the sweep's end so it reads as pointing in the rotational direction
+_FAN_WHEEL_LABEL_SIZE = 20.0
+_FAN_WHEEL_DETAIL_SIZE = 15.5
+_FAN_WHEEL_ICON_R = 19.0
+_FAN_WHEEL_BADGE_R = 23.0
+# `_FAN_WHEEL_TEXT_HALF_W`/`_HALF_H` match `_ARROW_WHEEL_TEXT_HALF_W`/
+# `_HALF_H` exactly (both kinds' text zones hold the same label+detail
+# shape, so there's no reason for one to be stingier than the other) - only
+# the FRACTIONS differ, re-derived for this style's own, SMALLER content
+# band (`hub_r` to `outer_r` only; everything beyond `outer_r` is the
+# narrow pointed tip, unusable for text - exactly the "spiky tip, narrow
+# waist" problem `arrow_wheel`'s own docstring already rejected). Verified
+# by direct render + Playwright screenshot at n=4 - the worst case: a 90-
+# degree sweep centres the label/icon/hub triple on an exact 45-degree
+# diagonal, where a box's CORNER, not its flat edge, is what actually
+# comes closest to a neighbouring circle. An earlier, smaller text zone
+# (66/54) cleared the hub here but was too cramped to hold even this
+# kind's own ordinary one-line "short supporting phrase" detail without
+# truncating - these fractions push both zones further from `hub_r`
+# instead of shrinking the box arrow_wheel's own content already needs.
+_FAN_WHEEL_ICON_FRAC = 0.87
+_FAN_WHEEL_TEXT_FRAC = 0.42
+_FAN_WHEEL_TEXT_HALF_W = 80.0
+_FAN_WHEEL_TEXT_HALF_H = 69.0
+
+
+def _layout_smart_art_fan_wheel(
+    nodes: list[DiagramNode], *, theme: TemplateTheme, top: float,
+) -> tuple[list[str], float]:
+    """A ring of bold, pointed pinwheel "blade" wedges (`_pinwheel_wedge_
+    path` - the exact same curved-chevron shape `pinwheel` already draws),
+    but with each item's number, icon AND label/detail baked in SELF-
+    CONTAINED inside its own blade - no external caption column or leader
+    line at all, unlike `pinwheel`. A real, confirmed distinct-design
+    request (a specific reference image of exactly this look: a four-blade
+    teal/purple/magenta/blue pinwheel, a number badge riding each blade's
+    own pointed tip, an icon inside the blade body, plain white hub reading
+    "N STEPS").
+
+    `_layout_smart_art_arrow_wheel`'s own docstring explains why THAT style
+    deliberately uses a flat pie slice instead of this pointed blade: a
+    previous attempt put the number/icon/text trio inside the blade's own
+    narrow pointed tip, where the shrinking width left far too little room.
+    This style sidesteps that exact problem instead of repeating it: icon
+    and text sit in the WIDE band between `_FAN_WHEEL_HUB_R` and
+    `_FAN_WHEEL_OUTER_R`, which spans the wedge's FULL sweep angle (`_
+    pinwheel_wedge_path` only narrows to a point OUTSIDE `outer_r`) - so
+    that zone gets exactly the same full-width chord room `arrow_wheel`'s
+    own text zone does. Only the number badge - a small, fixed-radius
+    circle floating on top of the artwork, not text that needs to fit
+    inside the blade's own true edges - sits out in the pointed-tip region,
+    at the tip's own skewed angle (`_FAN_WHEEL_TIP_FRACTION`), exactly
+    where `pinwheel`'s own badge already floats between its `outer_r` and
+    `tip_r`."""
+    count = len(nodes)
+    if count == 0:
+        return [], 0.0
+
+    label_size = _scaled_font_size(_FAN_WHEEL_LABEL_SIZE)
+    detail_size = _scaled_font_size(_FAN_WHEEL_DETAIL_SIZE)
+    cx = CANVAS_WIDTH / 2
+    cy = top + _FAN_WHEEL_TIP_R + 30.0
+    sweep = 360.0 / count
+    span = _FAN_WHEEL_OUTER_R - _FAN_WHEEL_HUB_R
+    half_sweep = math.radians(min(sweep, 170.0) / 2)
+    text_r = _FAN_WHEEL_HUB_R + span * _FAN_WHEEL_TEXT_FRAC
+    chord_half_w = text_r * math.sin(half_sweep) * 0.92
+    safe_text_w = 2 * min(_FAN_WHEEL_TEXT_HALF_W, chord_half_w)
+    elements: list[str] = []
+
+    for index, node in enumerate(nodes):
+        start, end = index * sweep, (index + 1) * sweep
+        mid_deg = start + sweep / 2
+        tip_deg = start + sweep * _FAN_WHEEL_TIP_FRACTION
+        fill, stroke = _cycling_color_bold(node, theme, index)
+        label_color, detail_color = _readable_text_colors(fill, theme)
+        path = _pinwheel_wedge_path(cx, cy, _FAN_WHEEL_HUB_R, _FAN_WHEEL_OUTER_R, _FAN_WHEEL_TIP_R, start, end)
+        tooltip = node.label.strip()
+        if node.detail.strip():
+            tooltip = f"{tooltip} — {node.detail.strip()}" if tooltip else node.detail.strip()
+        title_tag = f"<title>{escape(tooltip)}</title>" if tooltip else ""
+        # Bare decoration, no `diagram-box` class - same reasoning as
+        # `arrow_wheel`'s own wedges (every blade shares the wheel's own
+        # centre point by construction): the real hit-box is the icon/
+        # label/detail group below instead.
+        parts = [title_tag, f'<path d="{path}" fill="{fill}" stroke="{theme.surface_color}" stroke-width="2"/>']
+
+        badge_r = (_FAN_WHEEL_OUTER_R + _FAN_WHEEL_TIP_R) / 2
+        icon_r = _FAN_WHEEL_HUB_R + span * _FAN_WHEEL_ICON_FRAC
+        badge_x, badge_y = _polar(cx, cy, badge_r, tip_deg)
+        icon_x, icon_y = _polar(cx, cy, icon_r, mid_deg)
+        text_x, text_y = _polar(cx, cy, text_r, mid_deg)
+
+        parts.append(
+            f'<circle cx="{badge_x:.1f}" cy="{badge_y:.1f}" r="{_FAN_WHEEL_BADGE_R:.1f}" '
+            f'fill="{theme.surface_color}"/>'
+        )
+        parts.append(
+            f'<text x="{badge_x:.1f}" y="{badge_y + 9.0:.1f}" font-size="26" font-weight="800" '
+            f'fill="{stroke}" text-anchor="middle" '
+            f'font-family="{escape(theme.font_family)}">{index + 1:02d}</text>'
+        )
+        icon_svg = _draw_icon(node.icon, cx=icon_x, cy=icon_y, r=_FAN_WHEEL_ICON_R, color=label_color)
+        if icon_svg:
+            parts.append(icon_svg)
+
+        has_detail = bool(node.detail.strip())
+        zone_top = text_y - _FAN_WHEEL_TEXT_HALF_H
+        label_needs_two_lines = (
+            has_detail
+            and len(_wrap(node.label, font_size=label_size, width=safe_text_w, max_lines=1000, bold=True)) > 1
+        )
+        label_h = (
+            (50.0 if label_needs_two_lines else 40.0) if has_detail else _FAN_WHEEL_TEXT_HALF_H * 2
+        )
+        label_svg = _fit_boxed_text(
+            text_x, zone_top + label_h / 2, node.label, width=safe_text_w, height=label_h,
+            color=label_color, theme=theme, base_size=label_size, min_size=13.75, weight=700,
+        )
+        parts.append(label_svg)
+        if has_detail:
+            detail_top = zone_top + label_h + 6.0
+            detail_h = (zone_top + _FAN_WHEEL_TEXT_HALF_H * 2) - detail_top
+            parts.append(
+                _fit_boxed_text(
+                    text_x, detail_top + detail_h / 2, node.detail, width=safe_text_w, height=detail_h,
+                    color=detail_color, theme=theme, base_size=detail_size, min_size=13.75, weight=500,
+                )
+            )
+        elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+
+    hub_lines = [f"{count}", "STEPS"]
+    hub_svg = (
+        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{_FAN_WHEEL_HUB_R:.1f}" fill="{theme.surface_color}" '
+        f'stroke="{theme.border_color}" stroke-width="2" filter="url(#{_SHADOW_FILTER_ID})"/>'
+    )
+    hub_text, _ = _text(
+        cx, cy - 6.0, hub_lines[:1], font_size=32.0, weight=800,
+        color=theme.text_color, font_family=theme.font_family,
+    )
+    hub_sub, _ = _text(
+        cx, cy + 24.0, hub_lines[1:], font_size=15.0, weight=700,
+        color=theme.muted_color, font_family=theme.font_family,
+    )
+    elements.append(hub_svg)
+    elements.append(hub_text)
+    elements.append(hub_sub)
+
+    content_h = 2 * _FAN_WHEEL_TIP_R + 60.0
+    return elements, content_h
+
+
+_SEGMENT_WHEEL_HUB_R = 90.0
+_SEGMENT_WHEEL_OUTER_R = 425.0
+_SEGMENT_WHEEL_LABEL_SIZE = 20.0
+_SEGMENT_WHEEL_DETAIL_SIZE = 15.5
+_SEGMENT_WHEEL_ICON_R = 21.0
+_SEGMENT_WHEEL_ICON_FRAC = 0.82
+_SEGMENT_WHEEL_TEXT_FRAC = 0.40
+_SEGMENT_WHEEL_TEXT_HALF_W = 86.0
+_SEGMENT_WHEEL_TEXT_HALF_H = 72.0
+
+
+def _layout_smart_art_segment_wheel(
+    nodes: list[DiagramNode], *, theme: TemplateTheme, top: float,
+) -> tuple[list[str], float]:
+    """A real, confirmed distinct-design request (a specific reference
+    image of a plain, UNNUMBERED "honeycomb" category wheel: solid-colour
+    pie wedges meeting a quiet plain hub, each wedge carrying only an icon
+    and its label/detail - no per-item step number anywhere). Reuses
+    `arrow_wheel`'s own already-verified wedge/measure-first-text geometry
+    (`_donut_wedge_path`, the same "stack along the wedge's own radial
+    centreline" placement, the same label/detail two-box `_fit_boxed_text`
+    split) almost exactly - the ONE real difference is `arrow_wheel`'s own
+    numbered badge circle is gone entirely (this style is for a set of
+    CATEGORIES/CAPABILITIES with no inherent order, unlike arrow_wheel's
+    numbered STEPS), freeing that radial band for a bigger icon and a
+    taller text zone, and the hub stays a plain, unlabelled circle rather
+    than carrying a count - the same "wheel"/"pinwheel" use case
+    (`_smart_art_eligible_styles` groups all three for exactly that
+    reason), just with the label/detail baked INSIDE each wedge instead of
+    an external leader-line caption column."""
+    count = len(nodes)
+    if count == 0:
+        return [], 0.0
+
+    label_size = _scaled_font_size(_SEGMENT_WHEEL_LABEL_SIZE)
+    detail_size = _scaled_font_size(_SEGMENT_WHEEL_DETAIL_SIZE)
+    cx = CANVAS_WIDTH / 2
+    cy = top + _SEGMENT_WHEEL_OUTER_R + 30.0
+    sweep = 360.0 / count
+    span = _SEGMENT_WHEEL_OUTER_R - _SEGMENT_WHEEL_HUB_R
+    half_sweep = math.radians(min(sweep, 170.0) / 2)
+    text_r = _SEGMENT_WHEEL_HUB_R + span * _SEGMENT_WHEEL_TEXT_FRAC
+    chord_half_w = text_r * math.sin(half_sweep) * 0.92
+    safe_text_w = 2 * min(_SEGMENT_WHEEL_TEXT_HALF_W, chord_half_w)
+    elements: list[str] = []
+
+    for index, node in enumerate(nodes):
+        start, end = index * sweep, (index + 1) * sweep
+        mid_deg = start + sweep / 2
+        fill, stroke = _cycling_color_bold(node, theme, index)
+        label_color, detail_color = _readable_text_colors(fill, theme)
+        path = _donut_wedge_path(cx, cy, _SEGMENT_WHEEL_HUB_R, _SEGMENT_WHEEL_OUTER_R, start, end)
+        tooltip = node.label.strip()
+        if node.detail.strip():
+            tooltip = f"{tooltip} — {node.detail.strip()}" if tooltip else node.detail.strip()
+        title_tag = f"<title>{escape(tooltip)}</title>" if tooltip else ""
+        # Bare decoration, no `diagram-box` class - every wedge SHARES the
+        # wheel's own centre point by construction (same reason
+        # `arrow_wheel`/`pinwheel`/`wheel` leave their own wedges unclassed
+        # too), so the overlap-geometry scan never false-positives on
+        # wedges that legitimately meet at the hub. Each item's real
+        # hit-box is its own icon/label/detail group below instead.
+        parts = [title_tag, f'<path d="{path}" fill="{fill}" stroke="{theme.surface_color}" stroke-width="2"/>']
+
+        icon_r = _SEGMENT_WHEEL_HUB_R + span * _SEGMENT_WHEEL_ICON_FRAC
+        icon_x, icon_y = _polar(cx, cy, icon_r, mid_deg)
+        text_x, text_y = _polar(cx, cy, text_r, mid_deg)
+
+        icon_svg = _draw_icon(node.icon, cx=icon_x, cy=icon_y, r=_SEGMENT_WHEEL_ICON_R, color=label_color)
+        if icon_svg:
+            parts.append(icon_svg)
+
+        has_detail = bool(node.detail.strip())
+        zone_top = text_y - _SEGMENT_WHEEL_TEXT_HALF_H
+        label_needs_two_lines = (
+            has_detail
+            and len(_wrap(node.label, font_size=label_size, width=safe_text_w, max_lines=1000, bold=True)) > 1
+        )
+        label_h = (
+            (50.0 if label_needs_two_lines else 40.0) if has_detail else _SEGMENT_WHEEL_TEXT_HALF_H * 2
+        )
+        label_svg = _fit_boxed_text(
+            text_x, zone_top + label_h / 2, node.label, width=safe_text_w, height=label_h,
+            color=label_color, theme=theme, base_size=label_size, min_size=13.75, weight=700,
+        )
+        parts.append(label_svg)
+        if has_detail:
+            detail_top = zone_top + label_h + 6.0
+            detail_h = (zone_top + _SEGMENT_WHEEL_TEXT_HALF_H * 2) - detail_top
+            parts.append(
+                _fit_boxed_text(
+                    text_x, detail_top + detail_h / 2, node.detail, width=safe_text_w, height=detail_h,
+                    color=detail_color, theme=theme, base_size=detail_size, min_size=13.75, weight=500,
+                )
+            )
+        elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+
+    elements.append(
+        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{_SEGMENT_WHEEL_HUB_R:.1f}" fill="{theme.surface_color}" '
+        f'stroke="{theme.border_color}" stroke-width="2" filter="url(#{_SHADOW_FILTER_ID})"/>'
+    )
+
+    content_h = 2 * _SEGMENT_WHEEL_OUTER_R + 60.0
+    return elements, content_h
+
+
 _TARGET_BULLSEYE_R = 70.0
 _TARGET_RING_STEP = 18.0
 _TARGET_CAPTION_GAP = 50.0
@@ -2618,18 +2879,22 @@ def _smart_art_eligible_styles(node_count: int) -> list[str]:
     rather than two independently maintained copies of this eligibility
     rule risking drift. Fewer than 4 items always stays ["list"] alone -
     every alt style reads as sparse that sparse. "cluster"'s own
-    overlapping-circle "flower" and "arrow_wheel"'s full icon/label/detail
-    trio packed inside each wedge both only read cleanly up to 6 items;
-    "pinwheel"'s own shorter external caption holds up to 8 before its
-    blades thin into slivers (confirmed by direct visual inspection) - the
-    same "reads as clutter before it reads as broken" judgement call
-    `wavy_journey_path`/`flower_petal`'s own node caps already make."""
+    overlapping-circle "flower", "arrow_wheel"'s, "segment_wheel"'s and
+    "fan_wheel"'s own full icon/label/detail trio packed inside each wedge
+    all only read cleanly up to 6 items; "pinwheel"'s own shorter external
+    caption holds
+    up to 8 before its blades thin into slivers (confirmed by direct
+    visual inspection) - the same "reads as clutter before it reads as
+    broken" judgement call `wavy_journey_path`/`flower_petal`'s own node
+    caps already make."""
     if node_count < 4:
         return ["list"]
     styles = ["list", "grid", "stems", "circles", "pipes", "wheel", "target"]
     if node_count <= 6:
         styles.append("cluster")
         styles.append("arrow_wheel")
+        styles.append("segment_wheel")
+        styles.append("fan_wheel")
     if node_count <= 8:
         styles.append("pinwheel")
     return styles
@@ -2641,8 +2906,10 @@ def _smart_art_style(spec_key: str, *, node_count: int, override: str = "") -> s
     (`_layout_smart_art_circles`), "pipes" (`_layout_smart_art_pipes`),
     "wheel" (`_layout_smart_art_wheel`), "target" (`_layout_smart_art_
     target`), "cluster" (`_layout_smart_art_cluster`), "pinwheel"
-    (`_layout_smart_art_pinwheel`) or "arrow_wheel" (`_layout_smart_art_
-    arrow_wheel`) for a `smart_art` diagram. `override` (course-level
+    (`_layout_smart_art_pinwheel`), "arrow_wheel" (`_layout_smart_art_
+    arrow_wheel`), "segment_wheel" (`_layout_smart_art_segment_wheel`) or
+    "fan_wheel" (`_layout_smart_art_fan_wheel`) for a `smart_art` diagram.
+    `override` (course-level
     style-diversity fix - see app.services.diagram_style_diversity's own
     module docstring): when it names one of THIS node count's own eligible
     styles (`_smart_art_eligible_styles`), it wins outright - the course-
@@ -5388,9 +5655,23 @@ def _layout_concept_wheel(
                 # growing per-pair offset gives later attempts real
                 # alternatives, not just a further nudge along the same
                 # two sides.
+                # Real, confirmed bug: the base offset was a flat constant,
+                # sized only for a short one-line label. A wrapped 2-3 line
+                # label's own half-height routinely exceeds that flat
+                # offset, so its pill swings right back onto the very
+                # spoke it was meant to clear (confirmed in a live course:
+                # "refraction at each curved surface causes ray bending"
+                # sat directly on its spoke's arrow). Flooring the offset
+                # at this label's OWN measured half-height plus a fixed
+                # clearance margin guarantees the near edge of the pill
+                # never reaches the line, for any label length.
+                min_offset = label_half_h + 10.0
                 for attempt in range(10):
                     side = base_side if attempt % 2 == 0 else -base_side
-                    offset = _CONCEPT_MAP_SPOKE_OFFSET_BASE + (attempt // 2) * _CONCEPT_MAP_SPOKE_OFFSET_STEP
+                    offset = max(
+                        _CONCEPT_MAP_SPOKE_OFFSET_BASE + (attempt // 2) * _CONCEPT_MAP_SPOKE_OFFSET_STEP,
+                        min_offset,
+                    )
                     mid = (raw_mid[0] + perp[0] * offset * side, raw_mid[1] + perp[1] * offset * side)
                     if not _label_collides(mid, label_half_w, label_half_h) and _label_clears_circles(
                         mid, edge.label, CONCEPT_MAP_SPOKE_LABEL_MAX_WIDTH,
@@ -10095,6 +10376,7 @@ _VENN_SET_COLORS = [
     ("#bfdbfe", "#1d4ed8", 0.55),  # blue
     ("#fde68a", "#b45309", 0.55),  # amber
     ("#bbf7d0", "#16a34a", 0.55),  # green
+    ("#e9d5ff", "#7e22ce", 0.55),  # purple - the 4-circle "flower" layout's 4th set
 ]
 _VENN_LABEL_SIZE = 19.0  # diagram-correctness audit: raised from <19 to clear this module's own >=14px post-scale readability target (raw >=18.5 - see LABEL_SIZE's docstring)
 _VENN_RADIUS = 150.0
@@ -10103,8 +10385,8 @@ _VENN_RADIUS = 150.0
 def _layout_venn(
     nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
 ) -> tuple[list[str], float]:
-    """2 or 3 overlapping circles (DiagramSpec.is_usable() rejects any
-    other count for this kind - Venn geometry only reads cleanly at 2-3
+    """2, 3 or 4 overlapping circles (DiagramSpec.is_usable() rejects any
+    other count for this kind - Venn geometry only reads cleanly up to 4
     sets). Each circle gets only its own short set name, pulled toward its
     own non-overlapping outer edge - never the WHY (what's unique to a set,
     or what two sets share): a lens-shaped overlap region has no reliable
@@ -10113,7 +10395,19 @@ def _layout_venn(
     its own full explanation - the Key table below carries it instead: one
     row per set (`node.detail` - what's unique to it) plus one row per edge
     whose both ends are real node ids and whose `label` is set (what the
-    two sets share)."""
+    two sets share).
+
+    4 sets (a real, confirmed distinct-design request - a specific
+    reference image of exactly this look) draw a symmetric four-petal
+    "flower": NW/NE/SW/SE circles all close enough together to overlap
+    their immediate neighbours generously near a shared centre, unlike the
+    strict pairwise/triple-overlap geometry a textbook 4-set Venn would
+    need (which requires ellipses, not circles, to show all 16 regions
+    correctly) - this kind has never claimed to be a logically complete
+    Venn diagram at 3 sets either (see the Key table's own role above);
+    4 sets extends that same "overlap reads as relatedness, the Key table
+    carries the actual logic" approach one set further, not a sudden jump
+    to formal set-theory correctness."""
     count = len(nodes)
     if count < 2:
         return [], 0.0
@@ -10123,7 +10417,7 @@ def _layout_venn(
         cy = top + r
         centers = [(cx - r * 0.55, cy), (cx + r * 0.55, cy)]
         bottom = cy + r
-    else:
+    elif count == 3:
         cy = top + r * 1.52
         centers = [
             (cx, cy - r * 0.52),
@@ -10131,6 +10425,22 @@ def _layout_venn(
             (cx + r * 0.45, cy + r * 0.26),
         ]
         bottom = cy + r * 1.26
+    else:
+        # `offset` (not `r`, which would make adjacent circles coincide)
+        # is tuned so every pair of ADJACENT circles overlaps generously,
+        # matching the reference's dense shared centre - and chosen so
+        # this falls back to the same "topmost circle's own top edge lands
+        # exactly at `top`" placement rule the 2/3-circle cases above
+        # already use.
+        offset = r * 0.6
+        cy = top + r + offset
+        centers = [
+            (cx - offset, cy - offset),
+            (cx + offset, cy - offset),
+            (cx - offset, cy + offset),
+            (cx + offset, cy + offset),
+        ]
+        bottom = cy + offset + r
 
     elements: list[str] = []
     key_entries: list[tuple[str, str, str]] = []
@@ -12947,6 +13257,9 @@ def _layout_chain_links(
 
 
 _PETAL_LABEL_SIZE = 19.0  # diagram-correctness audit: raised from <19 to clear this module's own >=14px post-scale readability target (raw >=18.5 - see LABEL_SIZE's docstring)
+_PETAL_DETAIL_SIZE = 16.0
+_PETAL_LABEL_WIDTH = 190.0
+_PETAL_ICON_R = 19.0
 
 
 def _layout_flower_petal(
@@ -12968,7 +13281,21 @@ def _layout_flower_petal(
     bounding boxes being the same rectangle before rotation). Every other
     layout in this module draws directly in absolute coordinates for
     exactly this reason; this rewrite brings flower_petal into line with
-    that same rule instead of adding a new exemption for it."""
+    that same rule instead of adding a new exemption for it.
+
+    Each petal also carries its own white pictogram (via `_draw_icon`,
+    which already draws under `class="diagram-icon"` in LOCAL coordinates
+    - exempt from the same geometry scan by the convention that class name
+    already establishes, so this is not a repeat of the bug above) and,
+    below its heading, a short wrapped description when `node.detail` is
+    set - the reference "petal" infographic layout this was matched
+    against always pairs a coloured heading with a body sentence, never a
+    bare one-word label. The heading/description block's own real wrapped
+    height is measured PER NODE up front (never a flat guess) so the hub's
+    vertical placement reserves exactly the room the tallest node's own
+    block needs below the flower - too little clips the longest
+    description, too much reads as `excessive_whitespace` on a diagram
+    whose nodes have no detail at all."""
     count = len(nodes)
     if count == 0:
         return [], 0.0
@@ -12976,15 +13303,72 @@ def _layout_flower_petal(
     petal_len = 150.0
     petal_w = 86.0
     cx = CANVAS_WIDTH / 2
+    heading_size = _scaled_font_size(_PETAL_LABEL_SIZE)
+    detail_size = _scaled_font_size(_PETAL_DETAIL_SIZE)
+    label_gap = 8.0
+
+    label_blocks: list[tuple[list[str], list[str]]] = []
+    max_label_h = 0.0
+    for node in nodes:
+        heading_lines = _wrap(node.label, font_size=heading_size, width=_PETAL_LABEL_WIDTH, max_lines=2, bold=True)
+        heading_h = heading_size * LINE_HEIGHT * len(heading_lines)
+        detail_lines: list[str] = []
+        block_h = heading_h
+        if node.detail.strip():
+            detail_lines = _wrap(node.detail, font_size=detail_size, width=_PETAL_LABEL_WIDTH, max_lines=4, bold=False)
+            if detail_lines:
+                block_h += label_gap + detail_size * LINE_HEIGHT * len(detail_lines)
+        label_blocks.append((heading_lines, detail_lines))
+        max_label_h = max(max_label_h, block_h)
+
+    # Real, confirmed bug: for an EVEN petal count (6 is the only one in
+    # this style's supported 5-7 range), two petals always land at the
+    # exact same height - e.g. at count=6, the upper-left and upper-right
+    # petals both have identical `uy`, so their label blocks sit on
+    # exactly the same horizontal band with no vertical offset to hide
+    # even a small overrun of `_PETAL_LABEL_WIDTH` (text-width estimation
+    # is approximate, not exact glyph metrics - see this module's other
+    # `_wrap` callers). A label_r chosen only from the petal geometry (hub
+    # + petal length) left that pair's real horizontal gap only a hair
+    # wider than two full-width label blocks placed centre-to-centre,
+    # which read as merged text the instant either block rendered even
+    # slightly wider than its nominal width. Rather than narrow the text
+    # (which would read as inconsistently cramped only for that one pair),
+    # push every label out to whatever radius makes the WORST such
+    # same-height pair's real gap comfortably exceed two full label blocks
+    # plus a visible margin - symmetric, so the flower still reads as one
+    # consistent ring of captions, just a touch further from the hub.
+    thetas = [math.radians(i * 360.0 / count) for i in range(count)]
+    min_gap_at_r1 = min(
+        (
+            abs(math.cos(thetas[i]) - math.cos(thetas[j])) * 1.0
+            for i in range(count)
+            for j in range(count)
+            if i != j and abs(math.sin(thetas[i]) - math.sin(thetas[j])) * (hub_r + petal_len + 36.0) < max_label_h + 20.0
+        ),
+        default=10.0,  # no at-risk pair at all (e.g. every odd count in this style's range) - leaves label_r untouched
+    )
+    required_full_gap = _PETAL_LABEL_WIDTH + 70.0  # two full-width blocks plus a clearly visible margin either side
+    label_r = hub_r + petal_len + 36.0
+    if min_gap_at_r1 * label_r < required_full_gap:
+        label_r = required_full_gap / min_gap_at_r1
+
     cy = top + hub_r + petal_len + 30.0
-    palette = _cycling_palette(theme)
     elements: list[str] = []
     for index, node in enumerate(nodes):
         angle_deg = index * 360.0 / count
         theta = math.radians(angle_deg)
         ux, uy = math.cos(theta), math.sin(theta)  # along the petal's own axis
         px, py = -math.sin(theta), math.cos(theta)  # perpendicular to it
-        fill, stroke = palette[index % len(palette)]
+        # Real, confirmed "looks dull" complaint: `_cycling_palette` hands
+        # back a PALE pastel tint (meant for a soft background wedge, e.g.
+        # `wheel`'s own leader-line style) - fine for a thin ring segment,
+        # but a whole petal filled that pale read as washed-out next to the
+        # bold, saturated fills `segment_wheel`/`cluster` already use for
+        # their own solid shapes. `_cycling_color_bold` gives the SAME
+        # already-validated solid hue those kinds draw, with a darker
+        # shade of it for the border - never a new, unvetted colour.
+        fill, stroke = _cycling_color_bold(node, theme, index)
         tip_x, tip_y = cx + petal_len * ux, cy + petal_len * uy
         bulge = petal_w / 2
         c1 = (cx + 0.35 * petal_len * ux + bulge * px, cy + 0.35 * petal_len * uy + bulge * py)
@@ -13004,20 +13388,33 @@ def _layout_flower_petal(
             f'<g class="diagram-node" tabindex="0" role="group">{title}'
             f'<path class="diagram-box" d="{path}" fill="{fill}" stroke="{stroke}" stroke-width="2.5"/></g>'
         )
-        label_r = hub_r + petal_len + 14.0
-        lx = cx + label_r * ux
-        ly = cy + label_r * uy
+        # Centred partway out along the petal's own axis (never past where
+        # the bulge has already narrowed back toward the tip) so the icon
+        # sits inside the coloured petal body, not poking past its edge.
         elements.append(
-            _anchored_label(
-                lx, ly, node.label, width=130.0, color=theme.text_color, theme=theme,
-                size=_PETAL_LABEL_SIZE, weight=700, max_lines=2, anchor="middle",
+            _draw_icon(
+                node.icon, cx=cx + petal_len * 0.5 * ux, cy=cy + petal_len * 0.5 * uy,
+                r=_PETAL_ICON_R, color="#ffffff",
             )
         )
+        lx = cx + label_r * ux
+        ly = cy + label_r * uy
+        heading_lines, detail_lines = label_blocks[index]
+        heading_svg, heading_h = _text(
+            lx, ly, heading_lines, font_size=heading_size, weight=700, color=stroke, font_family=theme.font_family,
+        )
+        elements.append(heading_svg)
+        if detail_lines:
+            detail_svg, _ = _text(
+                lx, ly + heading_h + label_gap, detail_lines, font_size=detail_size, weight=400,
+                color=theme.muted_color, font_family=theme.font_family,
+            )
+            elements.append(detail_svg)
     elements.append(
         f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{hub_r:.1f}" fill="{theme.accent_soft}" '
         f'stroke="{theme.accent_color}" stroke-width="2.5"/>'
     )
-    bottom = cy + hub_r + petal_len + 40.0
+    bottom = cy + label_r + 8.0 + max_label_h
     return elements, bottom - top
 
 
@@ -17306,6 +17703,10 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
             elements, content_h = _layout_smart_art_pinwheel(spec.nodes, theme=theme, top=top)
         elif smart_art_style == "arrow_wheel":
             elements, content_h = _layout_smart_art_arrow_wheel(spec.nodes, theme=theme, top=top)
+        elif smart_art_style == "segment_wheel":
+            elements, content_h = _layout_smart_art_segment_wheel(spec.nodes, theme=theme, top=top)
+        elif smart_art_style == "fan_wheel":
+            elements, content_h = _layout_smart_art_fan_wheel(spec.nodes, theme=theme, top=top)
         else:
             elements, content_h = _layout_vertical(
                 spec.nodes, spec.edges, theme=theme, connected=False, top=top, icon_badge=True,

@@ -1589,9 +1589,14 @@ class DiagramSpec(BaseModel):
             lanes = {n.lane.strip() for n in self.nodes if n.lane.strip()}
             return bool(self.edges) and len(lanes) >= 2
         if kind == "venn":
-            # Venn geometry only reads cleanly at 2 or 3 overlapping circles -
-            # the generic 2..9 node-count check above is too permissive here.
-            return 2 <= len(labelled) <= 3
+            # Venn geometry only reads cleanly at 2-4 overlapping circles -
+            # the generic 2..9 node-count check above is too permissive
+            # here. 4 (a symmetric four-petal "flower" - see
+            # `_layout_venn`'s own docstring) is the ceiling: a real,
+            # confirmed distinct-design request, not an attempt at a
+            # logically complete 5+ set Venn, which circles alone cannot
+            # draw correctly.
+            return 2 <= len(labelled) <= 4
         if kind == "iceberg":
             # The whole point is a visible/hidden split - at least one node
             # above the waterline (level 0) and at least one below it

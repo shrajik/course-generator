@@ -1150,9 +1150,9 @@ How to produce blocks:
     precise relationship between the centre and its parts; a mind map's
     branches don't need a relationship label, just the branching structure
     itself.
-  * `diagram_kind: venn` when the content is specifically about what two
-    or three things SHARE versus what's unique to each (overlapping
-    categories).
+  * `diagram_kind: venn` when the content is specifically about what two,
+    three or four things SHARE versus what's unique to each (overlapping
+    categories) - at 4, a symmetric four-circle "flower" overlap.
   * `diagram_kind: chevron_process` for a SHORT linear sequence (3-6
     steps, no decisions/branches) that reads better as a horizontal strip
     than a tall column (a short onboarding flow, a product-launch phase
@@ -1617,6 +1617,18 @@ CHAPTER RESEARCH (your only source of facts):
 {research_text}
 ---
 {revision}{memory_block}
+FINAL CHECK before you write - real, confirmed gap: this chapter's own
+diagram/comparison rules above are easy to apply to every PROCESS this
+chapter describes while still leaving its actual APPARATUS unseen. Before
+picking kinds, list every distinct physical apparatus/device/experimental
+setup/mechanism this chapter names (a bench, a sensor, a lens mount, a
+titration setup, an engine, a cell, a circuit board - whatever this
+chapter's own subject actually is). Each one needs its own `image_kind:
+illustration` + `illustration_style: "textbook"` labelled picture of the
+THING ITSELF, in addition to (never instead of) any flow_chart/diagram of
+its process or any comparison table about it - a flow_chart showing the
+STEPS of using a bench is not a substitute for a picture of the bench.
+
 Write this chapter now.
 """
 

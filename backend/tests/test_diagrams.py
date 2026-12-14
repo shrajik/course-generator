@@ -2846,11 +2846,11 @@ def test_usability_gap_feedback_flags_a_venn_with_the_wrong_node_count():
     from app.services.diagram_service import _usability_gap_feedback
 
     spec = DiagramSpec(
-        kind="venn", nodes=[DiagramNode(id=f"n{i}", label=f"Set {i}") for i in range(4)],
+        kind="venn", nodes=[DiagramNode(id=f"n{i}", label=f"Set {i}") for i in range(5)],
     )
     issue = _usability_gap_feedback(spec)
     assert issue is not None
-    assert "2 or 3" in issue
+    assert "2 to 4" in issue
 
 
 def test_usability_gap_feedback_flags_an_iceberg_with_no_hidden_level():
@@ -3530,6 +3530,54 @@ def test_spoke_label_line_never_passes_through_its_own_pill():
     assert distance > 10.0, "the label pill must sit measurably off the raw spoke midpoint, not on top of it"
 
 
+def test_a_long_wrapped_spoke_label_fully_clears_its_own_spoke_line():
+    """Real, confirmed bug: the spoke-label offset used to be a FLAT
+    constant (22.0), sized only for a short one-line label's half-height.
+    A label long enough to wrap to 2-3 lines has a half-height that can
+    exceed that flat offset, so its pill swings right back onto the very
+    line it was meant to clear - confirmed in a live generated course
+    ("refraction at each curved surface causes ray bending" rendered
+    sitting directly on its own spoke's arrow). A single isolated satellite
+    (no other node/label nearby) is used deliberately: with nothing else to
+    collide against, the retry loop would otherwise exit on attempt 0 at
+    the old flat offset regardless of this label's real height - exactly
+    the case that let the bug through undetected before."""
+    nodes = [
+        DiagramNode(id="focal", label="Refraction and first-order lens behavior", level=0),
+        DiagramNode(id="sat", label="Convex lens", level=1),
+    ]
+    long_label = "refraction at each curved surface causes ray bending"
+    edges = [DiagramEdge(source="focal", target="sat", label=long_label)]
+    spec = DiagramSpec(kind="concept_map", nodes=nodes, edges=edges)
+    svg_bytes, _, _ = render_diagram_svg(spec, TemplateTheme())
+    svg_text = svg_bytes.decode("utf-8")
+
+    line_match = re.search(r'<line x1="([\d.]+)" y1="([\d.]+)" x2="([\d.]+)" y2="([\d.]+)"', svg_text)
+    assert line_match, "expected a straight spoke <line>"
+    x1, y1, x2, y2 = (float(v) for v in line_match.groups())
+
+    label_rect = _rects_by_class(svg_text, "diagram-edge-label")[0]
+    rx, ry, rw, rh = label_rect
+    pill_centre = (rx + rw / 2, ry + rh / 2)
+    half_h = rh / 2
+
+    def _dist_point_to_segment(p, a, b):
+        px, py = p
+        ax, ay = a
+        bx, by = b
+        dx, dy = bx - ax, by - ay
+        length_sq = dx * dx + dy * dy
+        t = 0.0 if length_sq == 0 else max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length_sq))
+        cx, cy = ax + t * dx, ay + t * dy
+        return ((px - cx) ** 2 + (py - cy) ** 2) ** 0.5
+
+    clearance = _dist_point_to_segment(pill_centre, (x1, y1), (x2, y2))
+    assert clearance >= half_h, (
+        f"label pill (half-height {half_h:.1f}) sits only {clearance:.1f}px from its own spoke line - "
+        "the arrow passes through the text"
+    )
+
+
 def test_several_nearby_convergent_labels_never_overlap_each_other_or_nodes():
     """Several satellite-to-satellite edges converging on the same two hubs
     with genuinely long labels each - the exact dense-wheel shape that
@@ -3677,9 +3725,14 @@ def test_fix_a_seam_pair_bias_leaves_no_same_side_collision_odd_or_even(satellit
     Verified with a REAL geometry check (independently re-parsing the
     rendered SVG's own rect/circle coordinates, not validate_rendered_
     svg's own internal logic, and never a line-count or string
-    assertion), and confirmed Fix A resolves this WITHOUT any canvas
-    growth (moderately verbose but not pathological labels - the
-    regime Fix A alone should fully handle by construction)."""
+    assertion). Canvas growth is NOT asserted against here: once the
+    spoke-label offset was floored at the label's own measured half-
+    height (the separate fix that keeps a long label off its own spoke
+    line), denser counts with this phrase set legitimately need Fix B's
+    canvas-growth safety net at 7-8 satellites - confirmed harmless
+    (zero collisions, zero QA issues at either canvas width) by the two
+    geometry/QA assertions below, which are what this test actually
+    guards."""
     phrases = [
         "limits how strongly the neighbouring",
         "shapes the eventual outcome once",
@@ -3698,7 +3751,7 @@ def test_fix_a_seam_pair_bias_leaves_no_same_side_collision_odd_or_even(satellit
     spec = DiagramSpec(kind="concept_map", nodes=nodes, edges=edges)
     svg_bytes, canvas_w, _ = render_diagram_svg(spec, TemplateTheme())
     assert "…" not in svg_bytes.decode("utf-8")
-    assert canvas_w == CANVAS_WIDTH, "Fix A alone should resolve this without any canvas growth"
+    assert canvas_w >= CANVAS_WIDTH
     assert _real_geometry_collisions(svg_bytes) == []
     assert validate_rendered_svg(svg_bytes, kind="concept_map") == []
 
@@ -6607,7 +6660,7 @@ def test_radial_mindmap_draws_an_icon_badge_inside_a_node_with_an_icon_set():
     assert validate_rendered_svg(svg_bytes, kind="radial_mindmap") == []
 
 
-def test_venn_is_usable_only_at_2_or_3_sets():
+def test_venn_is_usable_only_at_2_to_4_sets():
     assert not DiagramSpec(kind="venn", nodes=[DiagramNode(id="a", label="Only one")]).is_usable()
     assert DiagramSpec(
         kind="venn", nodes=[DiagramNode(id="a", label="A"), DiagramNode(id="b", label="B")]
@@ -6616,9 +6669,16 @@ def test_venn_is_usable_only_at_2_or_3_sets():
         kind="venn",
         nodes=[DiagramNode(id="a", label="A"), DiagramNode(id="b", label="B"), DiagramNode(id="c", label="C")],
     ).is_usable()
-    assert not DiagramSpec(
+    # 4 sets: the new symmetric "flower" layout (see `_layout_venn`'s own
+    # docstring) - a real, confirmed distinct-design request, not a
+    # logically complete 4-set Venn (circles alone cannot draw one).
+    assert DiagramSpec(
         kind="venn",
         nodes=[DiagramNode(id=f"n{i}", label=f"Set {i}") for i in range(4)],
+    ).is_usable()
+    assert not DiagramSpec(
+        kind="venn",
+        nodes=[DiagramNode(id=f"n{i}", label=f"Set {i}") for i in range(5)],
     ).is_usable()
 
 
@@ -6657,6 +6717,49 @@ def test_venn_never_truncates_a_long_set_label_with_an_ellipsis():
     )
     svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
     assert "…" not in svg_bytes.decode("utf-8")
+
+
+def test_venn_four_sets_draws_a_symmetric_flower_with_no_qa_issues():
+    """A real, confirmed distinct-design request (a specific reference
+    image of a 4-circle "flower" overlap venn, not the usual 2-3 sets).
+    `_layout_venn` now draws a symmetric NW/NE/SW/SE arrangement at
+    count==4, reusing its own already-proven hub-based label placement and
+    Key-table explanation machinery unchanged. Must draw exactly 4 circles,
+    carry a 4th distinct colour (`_VENN_SET_COLORS` previously only had
+    3), and render fully clean - no truncation, no overlap, no QA issue of
+    any kind - with real long-ish set names and both a single-set detail
+    and a shared-pair edge label."""
+    nodes = [
+        DiagramNode(id="a", label="Speed", detail="Fast iteration and quick releases to users."),
+        DiagramNode(id="b", label="Quality", detail="Few defects and solid automated test coverage."),
+        DiagramNode(id="c", label="Cost", detail="Efficient use of the available budget and staff."),
+        DiagramNode(id="d", label="Scope", detail="The real breadth of features actually delivered."),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="b", label="Both need a disciplined delivery process"),
+        DiagramEdge(source="c", target="d", label="Both get negotiated at project kickoff"),
+    ]
+    spec = DiagramSpec(kind="venn", title="Project Trade-offs", nodes=nodes, edges=edges)
+    assert spec.is_usable()
+    svg_bytes, w, h = render_diagram_svg(spec, TemplateTheme())
+    assert w > 0 and h > 0
+    root = ET.fromstring(svg_bytes)
+    circles = [
+        el for el in root.iter()
+        if _local_name(el.tag) == "circle" and "diagram-box" in (el.get("class") or "").split()
+    ]
+    assert len(circles) == 4
+    fills = {el.get("fill") for el in circles}
+    assert len(fills) == 4  # a genuinely distinct colour per set, not a repeat
+    issues = validate_rendered_svg(svg_bytes, kind="venn")
+    assert issues == [], f"issues={issues}"
+    text = svg_bytes.decode("utf-8")
+    assert "…" not in text
+    for node in nodes:
+        assert node.label in text
+        assert node.detail in text
+    for edge in edges:
+        assert edge.label in text
 
 
 def test_chevron_process_draws_a_chevron_per_node_and_never_truncates():
@@ -7172,10 +7275,10 @@ def test_flow_chart_scurve_big_number_never_overlaps_wrapped_text():
 
 def test_smart_art_style_rotation_covers_list_and_grid_and_is_deterministic():
     """Diagram-variety fix: a smart_art diagram with enough items (>=4) now
-    picks between the original single-column list and 9 alt styles (grid,
-    stems, circles, pipes, wheel, target, cluster, pinwheel, arrow_wheel),
-    deterministically per diagram (never fewer than 4, where an alt style
-    would read as sparse)."""
+    picks between the original single-column list and 11 alt styles (grid,
+    stems, circles, pipes, wheel, target, cluster, pinwheel, arrow_wheel,
+    segment_wheel, fan_wheel), deterministically per diagram (never fewer
+    than 4, where an alt style would read as sparse)."""
     from app.render.diagram_renderer import _smart_art_style
 
     def key_for(count: int, title: str) -> str:
@@ -7187,6 +7290,7 @@ def test_smart_art_style_rotation_covers_list_and_grid_and_is_deterministic():
         seen_styles.add(_smart_art_style(key_for(6, f"Smart art probe {i}"), node_count=6))
     assert seen_styles == {
         "list", "grid", "stems", "circles", "pipes", "wheel", "target", "cluster", "pinwheel", "arrow_wheel",
+        "segment_wheel", "fan_wheel",
     }
 
     for i in range(10):
@@ -7207,15 +7311,24 @@ def test_smart_art_style_rotation_covers_list_and_grid_and_is_deterministic():
 
 
 def test_smart_art_grid_style_renders_cleanly_with_no_qa_issues():
-    from app.render.diagram_renderer import _smart_art_style
+    from app.render.diagram_renderer import _smart_art_eligible_styles, _smart_art_style
 
+    # The break count is the ACTUAL number of eligible styles at this node
+    # count (never a hardcoded number) - a real, confirmed flakiness bug:
+    # a flat "9" stopped this loop the moment any 9 DISTINCT styles had
+    # been seen, which (once a 10th style - "segment_wheel" - joined the
+    # eligible list here) could stop having coincidentally skipped "pipes"
+    # entirely, long before genuinely exhausting every possible output.
+    # Waiting for the real total count is what actually guarantees (by
+    # pigeonhole, not luck) every eligible style gets seen at least once.
+    total_styles = len(_smart_art_eligible_styles(6))
     titles_by_style: dict[str, str] = {}
     for i in range(200):
         nodes = [DiagramNode(id=f"n{i}", label=f"Item {i}") for i in range(6)]
         title = f"Grid probe {i}"
         key = title + "|" + "|".join(n.label for n in nodes)
         titles_by_style.setdefault(_smart_art_style(key, node_count=6), title)
-        if len(titles_by_style) == 9:
+        if len(titles_by_style) == total_styles:
             break
     assert "grid" in titles_by_style
     assert "stems" in titles_by_style
@@ -7645,6 +7758,185 @@ def test_smart_art_arrow_wheel_style_renders_cleanly_with_no_qa_issues():
         for i in range(100):
             title = f"Arrow wheel ceiling probe {count}-{i}"
             assert _smart_art_style(key_for(title, nodes), node_count=count) != "arrow_wheel"
+
+
+def test_smart_art_segment_wheel_style_renders_cleanly_with_no_qa_issues():
+    """`segment_wheel`: a real, confirmed distinct-design request (a
+    reference image of a plain, UNNUMBERED "honeycomb" category wheel) -
+    the same clean pie-slice wedge geometry `arrow_wheel` already uses
+    (`_donut_wedge_path`, the same measure-first label/detail split), with
+    the per-item number badge removed entirely and a plain unlabelled hub
+    (this style is for CATEGORIES with no inherent order, unlike
+    arrow_wheel's numbered STEPS). Must render legible, non-overlapping
+    SVG at every node count this style can be picked for (4-6, same
+    ceiling as "cluster"/"arrow_wheel"), with an icon, a long unbroken
+    word, and with/without detail text - and must never show a step
+    number or "STEPS" anywhere, the one real behavioural difference from
+    arrow_wheel this test exists to pin down."""
+    from app.render.diagram_renderer import _smart_art_style
+
+    def key_for(title: str, nodes: list[DiagramNode]) -> str:
+        return title + "|" + "|".join(n.label for n in nodes)
+
+    for count in (4, 5, 6):
+        for icon, detail in (
+            ("", ""),
+            ("idea", "A short supporting phrase here."),
+            ("", "Supercalifragilisticexpialidocious word with no spaces at all here."),
+        ):
+            nodes = [
+                DiagramNode(id=f"n{i}", label=f"Lorem ipsum heading {i}", detail=detail, icon=icon)
+                for i in range(count)
+            ]
+            title = None
+            for i in range(200):
+                probe_title = f"Segment wheel probe {count}-{icon}-{i}"
+                if _smart_art_style(key_for(probe_title, nodes), node_count=count) == "segment_wheel":
+                    title = probe_title
+                    break
+            assert title is not None, f"count={count} icon={icon!r}"
+
+            spec = DiagramSpec(kind="smart_art", title=title, nodes=nodes)
+            svg_bytes, width, height = render_diagram_svg(spec, TemplateTheme())
+            assert width > 0 and height > 0
+            issues = validate_rendered_svg(svg_bytes, kind="smart_art")
+            if "Supercalifragilistic" in detail:
+                issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
+            assert issues == [], f"count={count} icon={icon!r} issues={issues}"
+            text = svg_bytes.decode("utf-8")
+            for node in nodes:
+                assert node.label in text
+            # The one real behavioural difference from arrow_wheel: no
+            # per-item step number badge, no hub count/"STEPS" caption at
+            # all. Checked as arrow_wheel's own exact badge text markup
+            # (">NN</text>", bare text content, no tspan) rather than a
+            # raw substring search - a raw search would false-positive on
+            # an ordinary coordinate value like "440.02" elsewhere in the
+            # same SVG.
+            assert "STEPS" not in text
+            for i in range(count):
+                assert f">{i + 1:02d}</text>" not in text
+
+    # Past 6 items, "segment_wheel" must never be picked (shares its own
+    # count ceiling with "cluster"/"arrow_wheel" - see `_smart_art_style`'s
+    # own docstring).
+    for count in (7, 9, 12):
+        nodes = [DiagramNode(id=f"n{i}", label=f"Item {i}") for i in range(count)]
+        for i in range(100):
+            title = f"Segment wheel ceiling probe {count}-{i}"
+            assert _smart_art_style(key_for(title, nodes), node_count=count) != "segment_wheel"
+
+
+def test_smart_art_fan_wheel_style_renders_cleanly_with_no_qa_issues():
+    """`fan_wheel`: a real, confirmed distinct-design request (a specific
+    reference image of a four-blade teal/purple/magenta/blue PINWHEEL -
+    pointed `_pinwheel_wedge_path` blades, the same shape `pinwheel` draws
+    - with a number badge riding each blade's own pointed tip, an icon and
+    label/detail baked in self-contained INSIDE the blade, unlike
+    `pinwheel`'s own external leader-line captions). Must render legible,
+    non-overlapping SVG at every node count this style can be picked for
+    (4-6, same ceiling as "cluster"/"arrow_wheel"/"segment_wheel"), with an
+    icon, a long unbroken word, and with/without detail text."""
+    from app.render.diagram_renderer import _smart_art_style
+
+    def key_for(title: str, nodes: list[DiagramNode]) -> str:
+        return title + "|" + "|".join(n.label for n in nodes)
+
+    for count in (4, 5, 6):
+        for icon, detail in (
+            ("", ""),
+            ("idea", "A short supporting phrase here."),
+            ("", "Supercalifragilisticexpialidocious word with no spaces at all here."),
+        ):
+            nodes = [
+                DiagramNode(id=f"n{i}", label=f"Lorem ipsum heading {i}", detail=detail, icon=icon)
+                for i in range(count)
+            ]
+            title = None
+            for i in range(200):
+                probe_title = f"Fan wheel probe {count}-{icon}-{i}"
+                if _smart_art_style(key_for(probe_title, nodes), node_count=count) == "fan_wheel":
+                    title = probe_title
+                    break
+            assert title is not None, f"count={count} icon={icon!r}"
+
+            spec = DiagramSpec(kind="smart_art", title=title, nodes=nodes)
+            svg_bytes, width, height = render_diagram_svg(spec, TemplateTheme())
+            assert width > 0 and height > 0
+            issues = validate_rendered_svg(svg_bytes, kind="smart_art")
+            if "Supercalifragilistic" in detail:
+                issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
+            assert issues == [], f"count={count} icon={icon!r} issues={issues}"
+            text = svg_bytes.decode("utf-8")
+            for node in nodes:
+                assert node.label in text
+            assert f"{count}" in text  # the hub's own "N STEPS" count
+            assert "STEPS" in text
+
+    # Past 6 items, "fan_wheel" must never be picked (shares its own count
+    # ceiling with "cluster"/"arrow_wheel"/"segment_wheel" - see
+    # `_smart_art_style`'s own docstring).
+    for count in (7, 9, 12):
+        nodes = [DiagramNode(id=f"n{i}", label=f"Item {i}") for i in range(count)]
+        for i in range(100):
+            title = f"Fan wheel ceiling probe {count}-{i}"
+            assert _smart_art_style(key_for(title, nodes), node_count=count) != "fan_wheel"
+
+
+def test_smart_art_fan_wheel_label_and_icon_never_overlap_the_hub_or_each_other():
+    """Same real geometry bug class `test_smart_art_arrow_wheel_label_and_
+    icon_never_overlap_the_hub_or_each_other` already guards against,
+    reproduced once for real here during development: at n=4 (whose 4
+    blades sit at an exact 45-degree diagonal, the worst case for a text
+    box's own CORNER distance to the hub), the first version of this
+    style's label/detail zone visibly overlapped the hub circle even
+    though `validate_rendered_svg` reported zero issues (it has no notion
+    of the bare, unclassed hub `<circle>` at all). Verified here directly
+    against the real rendered geometry, never only via the QA scan."""
+    import math
+
+    from app.render.diagram_renderer import (
+        _FAN_WHEEL_HUB_R,
+        _FAN_WHEEL_ICON_FRAC,
+        _FAN_WHEEL_ICON_R,
+        _FAN_WHEEL_OUTER_R,
+        _FAN_WHEEL_TEXT_FRAC,
+        _FAN_WHEEL_TEXT_HALF_H,
+        _FAN_WHEEL_TEXT_HALF_W,
+        _layout_smart_art_fan_wheel,
+        _polar,
+    )
+
+    for count in (4, 5, 6):
+        nodes = [
+            DiagramNode(id=f"n{i}", label=f"Heading {i}", detail="Supporting detail text here", icon="idea")
+            for i in range(count)
+        ]
+        elements, _content_h = _layout_smart_art_fan_wheel(nodes, theme=TemplateTheme(), top=20.0)
+        svg = "".join(elements)
+        cx_match = re.search(r'<circle cx="([\d.]+)" cy="([\d.]+)" r="' + f"{_FAN_WHEEL_HUB_R:.1f}", svg)
+        assert cx_match is not None
+        hub_cx, hub_cy = float(cx_match.group(1)), float(cx_match.group(2))
+
+        sweep = 360.0 / count
+        for index in range(count):
+            mid_deg = index * sweep + sweep / 2
+            span = _FAN_WHEEL_OUTER_R - _FAN_WHEEL_HUB_R
+            icon_r = _FAN_WHEEL_HUB_R + span * _FAN_WHEEL_ICON_FRAC
+            text_r = _FAN_WHEEL_HUB_R + span * _FAN_WHEEL_TEXT_FRAC
+            icon_x, icon_y = _polar(hub_cx, hub_cy, icon_r, mid_deg)
+            text_x, text_y = _polar(hub_cx, hub_cy, text_r, mid_deg)
+
+            dx, dy = abs(icon_x - text_x), abs(icon_y - text_y)
+            clear_x = dx > (_FAN_WHEEL_ICON_R + _FAN_WHEEL_TEXT_HALF_W)
+            clear_y = dy > (_FAN_WHEEL_ICON_R + _FAN_WHEEL_TEXT_HALF_H)
+            assert clear_x or clear_y, f"count={count} index={index} icon/text overlap: dx={dx} dy={dy}"
+
+            rel_x, rel_y = text_x - hub_cx, text_y - hub_cy
+            nearest_x = max(rel_x - _FAN_WHEEL_TEXT_HALF_W, min(0.0, rel_x + _FAN_WHEEL_TEXT_HALF_W))
+            nearest_y = max(rel_y - _FAN_WHEEL_TEXT_HALF_H, min(0.0, rel_y + _FAN_WHEEL_TEXT_HALF_H))
+            dist = math.hypot(nearest_x, nearest_y)
+            assert dist > _FAN_WHEEL_HUB_R, f"count={count} index={index} text zone overlaps hub: dist={dist}"
 
 
 def test_smart_art_arrow_wheel_label_and_icon_never_overlap_the_hub_or_each_other():
@@ -9895,11 +10187,88 @@ def test_flower_petal_draws_one_petal_path_per_node_around_a_hub():
     ]
     assert len(petals) == 5
     # Every petal path is drawn directly in absolute coordinates (M/C/Z
-    # only) - no nested `transform`, the real bug an earlier rotated-
-    # ellipse version of this kind hit (see _layout_flower_petal's own
-    # docstring) and the regression this specifically guards against.
-    assert "transform" not in svg.decode("utf-8")
+    # only) - no nested `transform` on the petal shape ITSELF, the real bug
+    # an earlier rotated-ellipse version of this kind hit (see
+    # _layout_flower_petal's own docstring) and the regression this
+    # specifically guards against. (A node's own icon legitimately carries
+    # `transform` in its own local coordinate space under the exempt
+    # `diagram-icon` class - this checks only the petal `diagram-box` path
+    # elements already isolated above, not the whole document.)
+    assert all(petal.get("transform") is None for petal in petals)
     assert validate_rendered_svg(svg, kind="flower_petal") == []
+
+
+def test_flower_petal_draws_icon_and_wrapped_description_per_petal_with_no_qa_issues():
+    """Real, confirmed design-match gap: a reference "petal" infographic
+    always pairs each petal with a pictogram AND a short body sentence
+    below its heading, never a bare one-word label - this kind used to
+    draw neither. `_layout_flower_petal` now also centres `node.icon`
+    inside each petal and, when `node.detail` is set, wraps it below the
+    heading - with the heading/description block's own real height
+    measured PER NODE up front (never a flat guess) so the hub's vertical
+    placement reserves exactly the room the tallest node's own block
+    needs. Must render legible, non-overlapping, non-truncated SVG at
+    every node count this kind allows (5-7), with real sentence-length
+    detail text, and must stay backward compatible (no icon/no detail
+    still renders cleanly, same as before this change)."""
+    icons = ["idea", "growth", "team", "speed", "shield", "research", "target"]
+    details = [
+        "Clear long-term direction keeps every decision pointed the same way.",
+        "Shipping consistently beats planning perfectly every single time.",
+        "Shared goals and honest feedback keep the whole group aligned.",
+        "Responding fast to new information outweighs rigid long plans.",
+        "People do their best work when they feel safe to speak up front.",
+        "Every mistake is a genuine chance to improve the next attempt.",
+        "Taking responsibility for outcomes, not just assigned tasks.",
+    ]
+    for count in (5, 6, 7):
+        nodes = [
+            DiagramNode(id=f"n{i}", label=f"Value {i}", detail=details[i], icon=icons[i])
+            for i in range(count)
+        ]
+        spec = DiagramSpec(kind="flower_petal", title="Core values", nodes=nodes)
+        svg, w, h = render_diagram_svg(spec, TemplateTheme())
+        assert w > 0 and h > 0
+        issues = validate_rendered_svg(svg, kind="flower_petal")
+        assert issues == [], f"count={count} issues={issues}"
+        text = svg.decode("utf-8")
+        assert "diagram-icon" in text
+        for node in nodes:
+            assert node.label in text
+
+    # Backward compatible: no icon, no detail still renders cleanly (the
+    # original, pre-enhancement shape of this kind's own usage).
+    nodes = [DiagramNode(id=f"n{i}", label=f"Value {i}") for i in range(5)]
+    spec = DiagramSpec(kind="flower_petal", title="Core values", nodes=nodes)
+    svg, w, h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg, kind="flower_petal") == []
+
+
+def test_flower_petal_uses_bold_saturated_fills_not_pale_pastel_tints():
+    """Real, confirmed "looks dull" complaint: petals used to fill with
+    `_cycling_palette`'s own PALE tint (`_WHEEL_SEGMENT_COLORS`'s fill
+    half, e.g. "#bfdbfe" - meant for a thin background wedge, not a whole
+    petal). Petals now use `_cycling_color_bold`'s already-validated solid
+    hue (the SAME bold colour `segment_wheel`/`cluster` already draw as a
+    solid shape fill) instead - this pins that down by checking the first
+    petal's own fill is one of that bold set, never one of the pale set."""
+    from app.render.diagram_renderer import _WHEEL_SEGMENT_COLORS
+
+    pale_fills = {fill.lower() for fill, _stroke in _WHEEL_SEGMENT_COLORS}
+    bold_fills = {stroke.lower() for _fill, stroke in _WHEEL_SEGMENT_COLORS}
+    nodes = [DiagramNode(id=f"n{i}", label=f"Value {i}") for i in range(5)]
+    spec = DiagramSpec(kind="flower_petal", title="Core values", nodes=nodes)
+    svg, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    root = ET.fromstring(svg)
+    petals = [
+        el for el in root.iter()
+        if _local_name(el.tag) == "path" and "diagram-box" in (el.get("class") or "").split()
+    ]
+    assert len(petals) == 5
+    for petal in petals:
+        fill = (petal.get("fill") or "").lower()
+        assert fill not in pale_fills, f"petal fill {fill!r} is a pale pastel tint, not bold"
+        assert fill in bold_fills, f"petal fill {fill!r} is not one of the validated bold hues"
 
 
 def test_hourglass_diagram_splits_nodes_into_two_opposing_halves():

@@ -34,12 +34,17 @@ _FLOW_TITLE_A = "Procedure 3"
 _FLOW_TITLE_B = "Procedure 4"
 
 # Two real titles whose own smart_art `_smart_art_style` hash, with a
-# fixed set of 5 labels, both naturally land on "pipes" - same brute-force
-# guarantee (10 eligible styles at node_count=5, found well within 10
-# tries).
+# fixed set of 5 labels, both naturally land on "arrow_wheel" - same
+# brute-force guarantee (12 eligible styles at node_count=5, found well
+# within 12 tries). Re-found after adding the new "fan_wheel" style shifted
+# every title's own hash-modulo pick (the eligible-styles list it divides
+# against grew from 11 to 12 items) - the previous pair ("Concepts 0"/
+# "Concepts 6", both "pinwheel") no longer collide post-change, confirmed
+# by _assert_fixtures_still_collide below, which exists for exactly this
+# "this file's own fixtures silently went stale" scenario.
 _SMART_ART_LABELS = ["A", "B", "C", "D", "E"]
 _SMART_ART_TITLE_A = "Concepts 0"
-_SMART_ART_TITLE_B = "Concepts 3"
+_SMART_ART_TITLE_B = "Concepts 4"
 
 
 def _assert_fixtures_still_collide() -> None:
@@ -54,8 +59,8 @@ def _assert_fixtures_still_collide() -> None:
     assert _flow_chart_style(key_b, allow_standard_only=False) == "step_cards"
     key_a2 = _SMART_ART_TITLE_A + "|" + "|".join(_SMART_ART_LABELS)
     key_b2 = _SMART_ART_TITLE_B + "|" + "|".join(_SMART_ART_LABELS)
-    assert _smart_art_style(key_a2, node_count=5) == "pipes"
-    assert _smart_art_style(key_b2, node_count=5) == "pipes"
+    assert _smart_art_style(key_a2, node_count=5) == "arrow_wheel"
+    assert _smart_art_style(key_b2, node_count=5) == "arrow_wheel"
 
 
 def _linear_flow_spec(title: str) -> DiagramSpec:
@@ -220,7 +225,7 @@ def test_apply_style_diversity_reassigns_a_colliding_second_smart_art():
     changed = _apply_style_diversity("course_sa", spec_b)
     assert changed is True
     assert spec_b.style_override != ""
-    assert spec_b.style_override != "pipes"
+    assert spec_b.style_override != "arrow_wheel"
     key_b = spec_b.title + "|" + "|".join(n.label for n in spec_b.nodes)
     rendered_style = _smart_art_style(key_b, node_count=len(spec_b.nodes), override=spec_b.style_override)
     assert rendered_style == spec_b.style_override
