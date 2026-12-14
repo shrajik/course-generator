@@ -13768,15 +13768,68 @@ def _layout_architecture_diagram(
             else:
                 size = (_ARCH_EMPTY_CONTAINER_W, _ARCH_EMPTY_CONTAINER_H)
         else:
-            _, height = _node_block(node, x=0.0, y=0.0, width=_ARCH_LEAF_WIDTH, theme=theme, icon_badge=True)
-            size = (_ARCH_LEAF_WIDTH, height)
+            # Real, confirmed bug: `_node_block` wraps its label/detail at a
+            # FIXED inner width (here, `_ARCH_LEAF_WIDTH` minus the icon
+            # badge's own reserved space) with no shrink-to-fit or width-
+            # growth fallback the way `_fit_boxed_text` callers elsewhere in
+            # this module have - unlike those, a leaf here drew its text via
+            # `_node_block`'s own raw `_wrap` + `_text`, so a single word
+            # that alone doesn't fit this fixed width forced a mid-word
+            # break ("Developer" -> "Develope"/"r" - confirmed on a leaf
+            # with an icon, whose reserved badge space narrows the already-
+            # fixed width further). This kind's own leaf width ISN'T a fixed
+            # layout constraint the way a chevron/staircase bar's height is
+            # - `_pack_grid` already sizes everything from each leaf's own
+            # (width, height), so growing one leaf's width here is exactly
+            # as safe as `_layout_chevron_diagonal`/`_layout_value_chain`
+            # growing their own box width for the same reason.
+            normalized_icon = node.icon.strip().lower().replace(" ", "_").replace("-", "_")
+            has_icon = bool(_ICON_DRAWERS.get(normalized_icon))
+            reserved_w = (2 * _ICON_BADGE_RADIUS + 14.0) if has_icon else 0.0
+            label_size = _scaled_font_size(LABEL_SIZE)
+            detail_size = _scaled_font_size(DETAIL_SIZE)
+            longest_label_word = max((len(w) for w in node.label.split()), default=0)
+            longest_detail_word = max((len(w) for w in node.detail.split()), default=0)
+            needed_inner_w = max(
+                longest_label_word * label_size * _BOLD_RATIO,
+                longest_detail_word * detail_size * _SANS_RATIO,
+            )
+            leaf_w = max(_ARCH_LEAF_WIDTH, needed_inner_w + 2 * BOX_PADDING + reserved_w + 6.0)
+            _, height = _node_block(node, x=0.0, y=0.0, width=leaf_w, theme=theme, icon_badge=True)
+            size = (leaf_w, height)
         if node.id:
             size_cache[node.id] = size
         return size
 
     elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
     leaf_boxes: dict[str, tuple[float, float, float, float]] = {}  # id -> (cx, cy, w, h)
+    # Container header strips - see `place`'s own comment where these are
+    # populated for the full reasoning. Kept separate from `leaf_boxes`
+    # (never a real edge source/target, and deliberately given WEAKER
+    # "never literally cross" protection rather than the full clearance
+    # margin a real sibling leaf gets).
+    header_boxes: dict[str, tuple[float, float, float, float]] = {}
     label_by_id = {n.id: n.label for n in nodes if n.id}
+    parent_of: dict[str, str] = {
+        n.id: n.parent_id.strip() for n in nodes if n.id and n.parent_id.strip() and n.parent_id.strip() in by_id
+    }
+
+    def _relevant_headers(ids: tuple[str, ...]) -> list[tuple[float, float, float, float]]:
+        """Real, confirmed bug this scoping fixes: treating EVERY
+        container's header as an obstacle for EVERY edge (not just the ones
+        actually entering/leaving it) made an unrelated edge merely passing
+        near an ancestor container's title on its way to a deeply-nested
+        grandchild ("registry -> pods", nested two levels inside
+        "Kubernetes Cluster" -> "Production Namespace") get needlessly
+        rerouted - and the resulting detour, with no reason to avoid its
+        OWN source/target boxes the way a real third-party obstacle would,
+        meandered inside its own source's box before properly exiting (a
+        worse, newly-introduced `edge_crosses_node` defect). An edge only
+        ever needs to avoid the header of the container it is DIRECTLY
+        entering or leaving (its own immediate parent) - never an ancestor
+        several levels up that it merely transits near."""
+        parent_ids = {parent_of[i] for i in ids if i in parent_of and parent_of[i] in header_boxes}
+        return [header_boxes[pid] for pid in parent_ids]
     # Diagram-correctness audit: an edge label used to be drawn directly on
     # or beside its own connector - a real, confirmed complaint (several
     # short annotation labels crowding a cross-container connection read as
@@ -13808,14 +13861,81 @@ def _layout_architecture_diagram(
             elements.append(
                 f'<rect class="diagram-container" x="{origin_x:.1f}" y="{origin_y:.1f}" '
                 f'width="{width:.1f}" height="{height:.1f}" rx="12" fill="{fill}" '
-                f'stroke="{stroke}" stroke-width="2" stroke-dasharray="6 4"/>'
+                f'stroke="{stroke}" stroke-width="1.5"/>'
+            )
+            # UI/UX polish: a real, confirmed visual complaint - a plain
+            # dashed outline with a small same-colour text label in the
+            # corner read as "very basic" next to real reference
+            # architecture diagrams, which mark each zone with a solid,
+            # saturated title BAR (not just an outline) a reader's eye
+            # lands on immediately. Two plain `<rect>`s - one full-height
+            # `rx`-rounded rect for the header's own top corners, a second,
+            # square (rx=0) rect painted over just its bottom half to square
+            # off the two corners that would otherwise round where the bar
+            # meets the body beneath it - give the same "title bar sitting
+            # on a card" look real diagramming tools use, in the
+            # container's own root hue with white text. Deliberately never
+            # a `<path>` here: `diagram_render_qa._edge_segments` walks
+            # EVERY `<path>` as a possible connector regardless of class (it
+            # has no "this is decoration" exemption the way `diagram-icon`
+            # groups do for `<line>`/`<path>`) - a path this wide, spanning
+            # every leaf below it, was read as an edge "running along" each
+            # one's own top border, a real, confirmed false-positive storm
+            # this plain-rect construction can never trigger.
+            header_w, header_h = width, _ARCH_HEADER_H
+            hx, hy = origin_x, origin_y
+            # Real, confirmed complaint: a nested container's header sitting
+            # immediately below its own parent's - the common case right
+            # after a parent's header strip, with its first child starting
+            # right there - used to paint the EXACT same solid colour as the
+            # parent's own header, the two bars touching with no visible
+            # seam, reading as one confusing double-height bar rather than
+            # two distinct, nested zones. A depth-based darkening (the same
+            # "progressively richer per level" idea the body fill already
+            # uses, just shade instead of tint) keeps every level clearly
+            # the SAME hue family while making each nesting level visually
+            # distinct from the one around it.
+            header_fill = _shade(stroke, toward_black=0.15 * min(depth, 3)) if depth > 0 else stroke
+            elements.append(
+                f'<rect x="{hx:.1f}" y="{hy:.1f}" width="{header_w:.1f}" height="{header_h:.1f}" '
+                f'rx="12" fill="{header_fill}"/>'
+            )
+            elements.append(
+                f'<rect x="{hx:.1f}" y="{hy + header_h / 2:.1f}" width="{header_w:.1f}" '
+                f'height="{header_h / 2:.1f}" fill="{header_fill}"/>'
             )
             label_svg, _ = _text(
                 origin_x + _ARCH_PAD * 0.6, origin_y + _ARCH_HEADER_H * 0.68,
                 [node.label.strip() or node.id], font_size=_scaled_font_size(_ARCH_LABEL_SIZE),
-                weight=700, color=stroke, font_family=theme.font_family, anchor="start",
+                weight=700, color="#ffffff", font_family=theme.font_family, anchor="start",
             )
             elements.append(label_svg)
+            # Real, confirmed bug: an incoming edge landing on a container's
+            # own FIRST child (sitting almost directly below, only
+            # `_ARCH_PAD` + this header strip apart) routinely approaches
+            # from roughly straight above - and since a container's own
+            # rect is deliberately NOT an obstacle (edges must cross freely
+            # in and out of it), nothing ever stopped that approach path
+            # running straight through the container's own TITLE TEXT
+            # (confirmed: "CI/CD Pipeline"'s header label and the Developer
+            # -> Git Repository edge shared both the same x AND y range at
+            # the text's own draw position). Registered in `header_boxes`
+            # (a SEPARATE dict from `leaf_boxes`, not inflated by
+            # `_ARCH_EDGE_BORDER_CLEARANCE` in `_grid_route`'s own blocking
+            # check the way a real leaf obstacle is - a real, confirmed
+            # second bug found fixing the first: a header sits only
+            # `_ARCH_PAD` (18px) from its own first child, so inflating its
+            # blocked zone by the full clearance margin swallowed that
+            # child's own entry point entirely, making `_grid_route` report
+            # no path exists and silently fall back to the very crossing
+            # line this exists to avoid). A header only needs to never be
+            # LITERALLY crossed, not given the same breathing room a real
+            # sibling leaf needs - `_polyline_crosses_other_leaf`'s own
+            # strict (uninflated) interior check already guarantees that.
+            if node.id:
+                header_boxes[node.id] = (
+                    origin_x + width / 2, origin_y + _ARCH_HEADER_H / 2, width, _ARCH_HEADER_H,
+                )
             if node.id and node.id in grid_cache:
                 positions, kids = grid_cache[node.id]
                 for (rel_x, rel_y), kid in zip(positions, kids):
@@ -13870,15 +13990,24 @@ def _layout_architecture_diagram(
             by_source.setdefault(edge.source, []).append(idx)
             by_target.setdefault(edge.target, []).append(idx)
 
-    def _point_in_any_leaf(x: float, y: float, exclude: tuple[str, ...]) -> bool:
+    def _point_in_any_leaf(
+        x: float, y: float, exclude: tuple[str, ...],
+        relevant_headers: list[tuple[float, float, float, float]] = (),
+    ) -> bool:
         for node_id, (bcx, bcy, bw, bh) in leaf_boxes.items():
             if node_id in exclude:
                 continue
             if bcx - bw / 2 < x < bcx + bw / 2 and bcy - bh / 2 < y < bcy + bh / 2:
                 return True
+        for bcx, bcy, bw, bh in relevant_headers:
+            if bcx - bw / 2 < x < bcx + bw / 2 and bcy - bh / 2 < y < bcy + bh / 2:
+                return True
         return False
 
-    def _polyline_crosses_other_leaf(points: list[tuple[float, float]], exclude: tuple[str, ...]) -> bool:
+    def _polyline_crosses_other_leaf(
+        points: list[tuple[float, float]], exclude: tuple[str, ...],
+        relevant_headers: list[tuple[float, float, float, float]] = (),
+    ) -> bool:
         """20-sample probe per segment - cheap and reliable at this
         module's own box sizes (every leaf is at least ~55px tall/190px
         wide, far bigger than the resulting ~5% sampling gap could ever
@@ -13886,7 +14015,7 @@ def _layout_architecture_diagram(
         for (x1, y1), (x2, y2) in zip(points, points[1:]):
             for step in range(21):
                 t = step / 20.0
-                if _point_in_any_leaf(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, exclude):
+                if _point_in_any_leaf(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, exclude, relevant_headers):
                     return True
         return False
 
@@ -14031,7 +14160,9 @@ def _layout_architecture_diagram(
         _try_bus(target_id, remaining, hub_is_source=False)
 
     def _grid_route(
-        x1: float, y1: float, x2: float, y2: float, obstacles: list[tuple[float, float, float, float]]
+        x1: float, y1: float, x2: float, y2: float, obstacles: list[tuple[float, float, float, float]],
+        strict_obstacles: list[tuple[float, float, float, float]] | None = None,
+        own_boxes: list[tuple[float, float, float, float]] | None = None,
     ) -> list[tuple[float, float]] | None:
         """An orthogonal (Manhattan) path from (x1, y1) to (x2, y2) that
         clears every box in `obstacles`, found by BFS over a grid whose
@@ -14071,6 +14202,7 @@ def _layout_architecture_diagram(
         this layout is `_ARCH_GAP` - gives BOTH sides of any gap routing
         actually uses the same safe clearance, with real headroom on each."""
         margin = _ARCH_GAP / 2.0
+        strict = strict_obstacles or []
         xs_set = {x1, x2}
         ys_set = {y1, y2}
         for bcx, bcy, bw, bh in obstacles:
@@ -14078,11 +14210,71 @@ def _layout_architecture_diagram(
             xs_set.add(bcx + bw / 2 + margin)
             ys_set.add(bcy - bh / 2 - margin)
             ys_set.add(bcy + bh / 2 + margin)
+        for bcx, bcy, bw, bh in strict:
+            # No margin for a strict (header) obstacle - see this
+            # function's own `strict_obstacles` parameter docstring below:
+            # it only ever needs to never be literally entered, never the
+            # same breathing room a real sibling leaf gets.
+            xs_set.add(bcx - bw / 2)
+            xs_set.add(bcx + bw / 2)
+            ys_set.add(bcy - bh / 2)
+            ys_set.add(bcy + bh / 2)
+        # Real, confirmed bug: a candidate generated for some OTHER, nearby
+        # obstacle can coincidentally fall inside the edge's OWN source or
+        # target box (never itself an obstacle here, since the path must be
+        # free to start/end there) - the BFS, having no reason to avoid its
+        # own connected box, could then take an early hop that technically
+        # satisfies every `_blocked_point` check yet still lands strictly
+        # inside that box, reading as the arrow dipping back into its own
+        # source/target once rendered (a real, confirmed case: routing
+        # around a header pushed a path's very first hop 4px sideways,
+        # still inside the source leaf, before properly heading out).
+        # Dropping any such candidate - except x1/x2/y1/y2 themselves,
+        # the one point each box legitimately touches - removes the
+        # pointless waypoint without blocking anything: every other
+        # obstacle that candidate also helps route around still has its
+        # OWN edge-derived candidates in the set regardless.
+        for bcx, bcy, bw, bh in own_boxes or []:
+            bx0, bx1 = bcx - bw / 2, bcx + bw / 2
+            by0, by1 = bcy - bh / 2, bcy + bh / 2
+            xs_set = {x for x in xs_set if x in (x1, x2) or not (bx0 < x < bx1)}
+            ys_set = {y for y in ys_set if y in (y1, y2) or not (by0 < y < by1)}
         xs = sorted(xs_set)
         ys = sorted(ys_set)
 
+        # Real, confirmed bug this margin split above doesn't fix on its
+        # own: a candidate line is only ever checked for safety against the
+        # ONE obstacle it was generated from - nothing stops it coincidentally
+        # landing too close to a COMPLETELY DIFFERENT, unrelated obstacle
+        # elsewhere on the canvas (confirmed: a candidate placed `margin`
+        # right of node A's edge happened to fall only 10.3px from node B's
+        # edge, tripping diagram_render_qa's own clearance check against B,
+        # even though the route was never near A at all in that region).
+        # `_blocked_point` below used to test the obstacle's own TRUE
+        # rectangle only, so the BFS had no way to know this - inflating the
+        # blocked zone by `_ARCH_EDGE_BORDER_CLEARANCE` here makes the BFS
+        # itself refuse to traverse within unsafe distance of ANY obstacle,
+        # not just the one a candidate happened to be generated from,
+        # exactly diagram_render_qa's own geometry.
+        #
+        # `strict_obstacles` (a container's own header strip) deliberately
+        # gets NO such inflation here - a real, confirmed second bug found
+        # fixing the first: a header sits only `_ARCH_PAD` from its own
+        # FIRST child, so inflating its blocked zone the same way swallowed
+        # that child's own entry point entirely, making this function
+        # report no path exists and the caller silently fall back to the
+        # very crossing line this whole fix exists to avoid. A header only
+        # ever needs to never be literally entered (still guaranteed below,
+        # at its true, uninflated rectangle), not the generous clearance a
+        # real sibling leaf needs.
         def _blocked_point(x: float, y: float) -> bool:
             for bcx, bcy, bw, bh in obstacles:
+                if (
+                    bcx - bw / 2 - _ARCH_EDGE_BORDER_CLEARANCE < x < bcx + bw / 2 + _ARCH_EDGE_BORDER_CLEARANCE
+                    and bcy - bh / 2 - _ARCH_EDGE_BORDER_CLEARANCE < y < bcy + bh / 2 + _ARCH_EDGE_BORDER_CLEARANCE
+                ):
+                    return True
+            for bcx, bcy, bw, bh in strict:
                 if bcx - bw / 2 < x < bcx + bw / 2 and bcy - bh / 2 < y < bcy + bh / 2:
                     return True
             return False
@@ -14129,32 +14321,91 @@ def _layout_architecture_diagram(
                 simplified.append(point)
         return simplified
 
+    def _arch_orthogonal_path(
+        source: tuple[float, float, float, float], target: tuple[float, float, float, float],
+    ) -> list[tuple[float, float]]:
+        """A clean, right-angle-only connector between `source` and
+        `target` - never a single diagonal line, which is this function's
+        entire reason to exist. UI/UX polish, a real, confirmed complaint:
+        every real reference architecture diagram (AWS/GCP/Azure's own
+        conventions, this module's own research for this kind originally)
+        draws connectors as straight horizontal/vertical runs with clean
+        right-angle bends, never diagonals cutting across the page - a
+        diagonal line is also far more likely to cross a THIRD, unrelated
+        edge at a confusing angle (two diagonals crossing reads as visual
+        "spaghetti"), where two orthogonal runs sharing a lane at least
+        read as deliberately parallel. Exits/enters whichever SIDE faces
+        the other box (bottom/top when the vertical separation dominates,
+        left/right when the horizontal separation does) - a straight line
+        when the two already share an axis, a single clean Z-bend
+        (3 segments, bending at the midpoint of whichever axis isn't
+        shared) otherwise."""
+        sx, sy, sw, sh = source
+        tx, ty, tw, th = target
+        dx, dy = tx - sx, ty - sy
+        if abs(dx) < 1.0 and abs(dy) < 1.0:
+            return [(sx, sy), (tx, ty)]
+        if abs(dy) >= abs(dx):
+            exit_y = sy + sh / 2 if dy > 0 else sy - sh / 2
+            entry_y = ty - th / 2 if dy > 0 else ty + th / 2
+            if abs(sx - tx) < 1.0:
+                return [(sx, exit_y), (tx, entry_y)]
+            mid_y = (exit_y + entry_y) / 2
+            return [(sx, exit_y), (sx, mid_y), (tx, mid_y), (tx, entry_y)]
+        exit_x = sx + sw / 2 if dx > 0 else sx - sw / 2
+        entry_x = tx - tw / 2 if dx > 0 else tx + tw / 2
+        if abs(sy - ty) < 1.0:
+            return [(exit_x, sy), (entry_x, ty)]
+        mid_x = (exit_x + entry_x) / 2
+        return [(exit_x, sy), (mid_x, sy), (mid_x, ty), (entry_x, ty)]
+
     def _route_edge(
         source: tuple[float, float, float, float], target: tuple[float, float, float, float],
         exclude: tuple[str, ...],
     ) -> list[tuple[float, float]]:
         """The points of a path from `source` to `target` that clears every
-        OTHER leaf box: a direct line when nothing is in the way (the
-        common case - most cross-container links), else the grid-routed
-        orthogonal detour above. A direct line that merely HUGS an
+        OTHER leaf box: a clean orthogonal elbow when nothing is in the way
+        (the common case - most cross-container links), else the grid-
+        routed orthogonal detour above. An elbow that merely HUGS an
         unrelated leaf's border (see `_polyline_hugs_other_leaf_border`'s
         own docstring) is rejected the same as one that actually crosses
         one - both read as "this arrow touches that box" to a reader, even
         though only one of them is a literal interior crossing. Falls back
-        to the direct line unverified only if `_grid_route` itself reports
-        no path exists at all (should not happen in practice - the grid
+        to the elbow unverified only if `_grid_route` itself reports no
+        path exists at all (should not happen in practice - the grid
         always has a route around any finite set of rectangular obstacles -
         but never leave an edge undrawn over it)."""
+        elbow = _arch_orthogonal_path(source, target)
+        relevant_headers = _relevant_headers(exclude)
+        if (
+            not _polyline_crosses_other_leaf(elbow, exclude, relevant_headers)
+            and not _polyline_hugs_other_leaf_border(elbow, exclude)
+        ):
+            return elbow
+        # Real, confirmed bug: feeding `_grid_route` the SAME fixed-side
+        # entry/exit points the elbow attempt used (always a specific side
+        # - e.g. "enter the target's own LEFT edge" - chosen purely from the
+        # two boxes' own relative centres) breaks once the grid router
+        # actually has to approach from a DIFFERENT direction to clear a
+        # real obstacle in between - the BFS, told its goal is a point on
+        # the target's left edge while the only clear approach is from the
+        # left (i.e. through the box, not around it), produced a path that
+        # swept straight across the target's own interior on its way to
+        # that fixed point (confirmed: "Container Registry" -> "App Pods",
+        # routed around a header, arrived at a goal pinned to App Pods' own
+        # right edge while approaching from its left, crossing clean through
+        # it). `_arch_rect_exit_point`'s direction-based point - ON whatever
+        # side actually faces the OTHER box along the straight line between
+        # them - has no such fixed assumption, so it is what the grid
+        # router (which, unlike the elbow attempt, already handles any
+        # approach angle) is given instead.
         sx, sy, sw, sh = source
         tx, ty, tw, th = target
         x1, y1 = _arch_rect_exit_point(sx, sy, sw, sh, tx, ty)
         x2, y2 = _arch_rect_exit_point(tx, ty, tw, th, sx, sy)
-        direct = [(x1, y1), (x2, y2)]
-        if not _polyline_crosses_other_leaf(direct, exclude) and not _polyline_hugs_other_leaf_border(direct, exclude):
-            return direct
         obstacles = [b for nid, b in leaf_boxes.items() if nid not in exclude]
-        routed = _grid_route(x1, y1, x2, y2, obstacles)
-        return routed if routed is not None else direct
+        routed = _grid_route(x1, y1, x2, y2, obstacles, relevant_headers, [source, target])
+        return routed if routed is not None else elbow
 
     for idx, edge in enumerate(edges):
         if idx in drawn:

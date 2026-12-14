@@ -10614,6 +10614,176 @@ def test_architecture_diagram_routed_edges_stay_genuinely_clear_of_other_boxes()
     assert validate_rendered_svg(svg, kind="architecture_diagram") == []
 
 
+def test_architecture_diagram_leaf_never_force_breaks_a_word_mid_letter():
+    """Real, confirmed bug (found while verifying the fix above with fresh
+    demo content): a leaf's fixed `_ARCH_LEAF_WIDTH`, narrowed further by an
+    icon badge's own reserved space, left too little room for a single long
+    word - "Developer" (with an icon) broke mid-word into "Develope"/"r".
+    Unlike chevron_process/staircase_process/value_chain (all protected by
+    `_fit_boxed_text`'s own shrink-before-break guarantee), an
+    architecture_diagram leaf draws via `_node_block`'s raw `_wrap` +
+    `_text` with no such fallback - this kind's own leaf width genuinely
+    needed to grow, the same real fix as every other fixed-width box in
+    this module that can safely grow its own width."""
+    nodes = [
+        DiagramNode(id="dev", label="Developer", icon="user"),
+        DiagramNode(id="ci", label="CI/CD Pipeline", shape_role="container"),
+        DiagramNode(id="repo", label="Git Repository", parent_id="ci"),
+    ]
+    edges = [DiagramEdge(source="dev", target="repo")]
+    spec = DiagramSpec(kind="architecture_diagram", title="t", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg.decode("utf-8")
+    assert validate_rendered_svg(svg, kind="architecture_diagram") == []
+    assert "Developer" in text
+    assert ">Develope<" not in text
+
+
+def test_architecture_diagram_routed_edge_clears_every_box_not_just_its_own_obstacle():
+    """Real, confirmed bug: `_grid_route`'s candidate coordinates were only
+    ever checked for safety against the ONE obstacle each was generated
+    from - nothing stopped a candidate placed a safe margin from node A's
+    edge coincidentally landing well within diagram_render_qa's own
+    clearance of a completely unrelated node B elsewhere on the canvas
+    (confirmed: a route detouring near a widened "Developer" leaf picked a
+    candidate only 10.3px from "Ingress Controller", a box it was never
+    actually routing around). Inflating `_blocked_point`'s own check by
+    `_ARCH_EDGE_BORDER_CLEARANCE` makes the BFS refuse to traverse near ANY
+    obstacle, not just the one that spawned a given candidate."""
+    nodes = [
+        DiagramNode(id="dev", label="Developer", icon="user"),
+        DiagramNode(id="ci", label="CI/CD Pipeline", shape_role="container"),
+        DiagramNode(id="repo", label="Git Repository", detail="Source code + manifests", parent_id="ci"),
+        DiagramNode(id="build", label="Build & Test", detail="Compile, unit tests, lint", parent_id="ci"),
+        DiagramNode(id="registry", label="Container Registry", detail="Stores built images", parent_id="ci"),
+        DiagramNode(id="k8s", label="Kubernetes Cluster", shape_role="container"),
+        DiagramNode(id="prod_ns", label="Production Namespace", shape_role="container", parent_id="k8s"),
+        DiagramNode(id="pods", label="App Pods", detail="Running containers", parent_id="prod_ns"),
+        DiagramNode(id="svc", label="Service", detail="Internal load balancing", parent_id="prod_ns"),
+        DiagramNode(id="ingress", label="Ingress Controller", detail="Routes external traffic", parent_id="k8s"),
+        DiagramNode(id="monitor", label="Monitoring Stack", detail="Prometheus + Grafana"),
+    ]
+    edges = [
+        DiagramEdge(source="dev", target="repo", label="pushes code"),
+        DiagramEdge(source="repo", target="build"),
+        DiagramEdge(source="build", target="registry", label="pushes image"),
+        DiagramEdge(source="registry", target="pods", label="deploys"),
+        DiagramEdge(source="pods", target="svc"),
+        DiagramEdge(source="svc", target="ingress"),
+        DiagramEdge(source="pods", target="monitor", label="emits metrics"),
+    ]
+    spec = DiagramSpec(kind="architecture_diagram", title="CI/CD Pipeline to Kubernetes Deployment", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    assert validate_rendered_svg(svg, kind="architecture_diagram") == []
+
+
+def test_architecture_diagram_edge_never_crosses_a_containers_own_header_text():
+    """Real, confirmed bug: an incoming edge landing on a container's own
+    FIRST child sits almost directly below that container's own TITLE TEXT
+    (only `_ARCH_PAD` + the header strip apart) - a straight line from a
+    source positioned above the container ran directly through the
+    container's own header label ("Developer" -> "Git Repository" shared
+    both the same x AND y range as "CI/CD Pipeline"'s own title at the
+    text's exact draw position). `diagram_render_qa` has no notion of a
+    container's title text at all (it is never a node, never checked by any
+    existing crossing/overlap rule) - so this is checked directly against
+    the header's own known draw geometry (`_ARCH_HEADER_H` tall, spanning
+    the container's own width, starting at the container's own top edge),
+    not via `validate_rendered_svg`."""
+    nodes = [
+        DiagramNode(id="dev", label="Developer", icon="user"),
+        DiagramNode(id="ci", label="CI/CD Pipeline", shape_role="container"),
+        DiagramNode(id="repo", label="Git Repository", parent_id="ci"),
+        DiagramNode(id="build", label="Build & Test", parent_id="ci"),
+    ]
+    edges = [DiagramEdge(source="dev", target="repo"), DiagramEdge(source="repo", target="build")]
+    spec = DiagramSpec(kind="architecture_diagram", title="t", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg.decode("utf-8")
+    assert validate_rendered_svg(svg, kind="architecture_diagram") == []
+
+    container_m = re.search(r'<rect class="diagram-container" x="([\d.]+)" y="([\d.]+)" width="([\d.]+)"', text)
+    assert container_m is not None
+    cx0, cy0, cw = (float(g) for g in container_m.groups())
+    header_y0, header_y1 = cy0, cy0 + 30.0  # _ARCH_HEADER_H
+    header_x0, header_x1 = cx0, cx0 + cw
+
+    def _segments_cross_header(svg_text: str) -> bool:
+        for m in re.finditer(r'<line x1="([\d.]+)" y1="([\d.]+)" x2="([\d.]+)" y2="([\d.]+)"[^>]*marker-end', svg_text):
+            x1, y1, x2, y2 = (float(g) for g in m.groups())
+            for step in range(21):
+                t = step / 20.0
+                x, y = x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
+                if header_x0 < x < header_x1 and header_y0 < y < header_y1:
+                    return True
+        for m in re.finditer(r'<path d="([^"]+)"[^>]*marker-end', svg_text):
+            points = [(float(a), float(b)) for a, b in re.findall(r'[ML]([\d.]+),([\d.]+)', m.group(1))]
+            for (x1, y1), (x2, y2) in zip(points, points[1:]):
+                for step in range(21):
+                    t = step / 20.0
+                    x, y = x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
+                    if header_x0 < x < header_x1 and header_y0 < y < header_y1:
+                        return True
+        return False
+
+    assert not _segments_cross_header(text)
+
+
+def test_architecture_diagram_connectors_are_always_right_angled_never_diagonal():
+    """UI/UX polish, a real, confirmed complaint: every real reference
+    architecture diagram draws connectors as clean horizontal/vertical runs
+    with right-angle bends, never a single diagonal line cutting across the
+    page - `_arch_orthogonal_path` is this kind's one and only way to
+    produce a connector now, so no single-segment line should ever be
+    genuinely diagonal (a tiny floating-point slope from rounding is fine;
+    a real diagonal run is not)."""
+    spec = _architecture_spec()
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg.decode("utf-8")
+    for m in re.finditer(r'<line x1="([\d.]+)" y1="([\d.]+)" x2="([\d.]+)" y2="([\d.]+)"[^>]*marker-end', text):
+        x1, y1, x2, y2 = (float(g) for g in m.groups())
+        assert abs(x1 - x2) < 1.0 or abs(y1 - y2) < 1.0, f"diagonal connector: ({x1},{y1})->({x2},{y2})"
+
+
+def test_architecture_diagram_grid_route_fallback_never_cuts_through_its_own_target():
+    """Real, confirmed bug: when the simple orthogonal elbow attempt
+    (`_arch_orthogonal_path`) gets rejected for crossing something and
+    `_route_edge` falls back to the full grid router, the fallback used to
+    be given the SAME fixed-side entry/exit points the elbow picked (e.g.
+    "always enter the target's own LEFT edge") - which broke the moment the
+    grid router actually had to approach from a different direction to
+    clear a real obstacle, producing a path that swept straight through the
+    target's own interior on its way to that fixed point (confirmed on
+    "Container Registry" -> "App Pods", routed around a header, arriving at
+    a goal pinned to App Pods' own right edge while approaching from its
+    left). The fallback is given `_arch_rect_exit_point`'s direction-based
+    point instead (on whatever side actually faces the other box), which
+    has no such fixed-side assumption."""
+    nodes = [
+        DiagramNode(id="dev", label="Developer", icon="user"),
+        DiagramNode(id="ci", label="CI/CD Pipeline", shape_role="container"),
+        DiagramNode(id="repo", label="Git Repository", parent_id="ci"),
+        DiagramNode(id="build", label="Build & Test", parent_id="ci"),
+        DiagramNode(id="registry", label="Container Registry", parent_id="ci"),
+        DiagramNode(id="k8s", label="Kubernetes Cluster", shape_role="container"),
+        DiagramNode(id="prod_ns", label="Production Namespace", shape_role="container", parent_id="k8s"),
+        DiagramNode(id="pods", label="App Pods", parent_id="prod_ns"),
+        DiagramNode(id="svc", label="Service", parent_id="prod_ns"),
+        DiagramNode(id="ingress", label="Ingress Controller", parent_id="k8s"),
+    ]
+    edges = [
+        DiagramEdge(source="dev", target="repo"),
+        DiagramEdge(source="repo", target="build"),
+        DiagramEdge(source="build", target="registry"),
+        DiagramEdge(source="registry", target="pods"),
+        DiagramEdge(source="pods", target="svc"),
+        DiagramEdge(source="svc", target="ingress"),
+    ]
+    spec = DiagramSpec(kind="architecture_diagram", title="t", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    assert validate_rendered_svg(svg, kind="architecture_diagram") == []
+
+
 def test_architecture_diagram_respects_the_higher_node_ceiling():
     assert max_nodes_for("architecture_diagram") > max_nodes_for("concept_map")
 
