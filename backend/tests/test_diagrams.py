@@ -10571,6 +10571,49 @@ def test_architecture_diagram_edge_between_far_apart_leaves_is_still_crossing_fr
     assert not any(i.kind in _ARCH_CRITICAL_KINDS for i in issues)
 
 
+def test_architecture_diagram_routed_edges_stay_genuinely_clear_of_other_boxes():
+    """Real, confirmed bug (production course, "Profile Service: bulkhead
+    pools, cache, queue & rate limiting"): `_grid_route`'s own obstacle
+    clearance margin used to be 4.0px - well INSIDE diagram_render_qa's own
+    `_BORDER_CLEARANCE` (12.0px) threshold for "this edge reads as hugging
+    an unrelated node's border" - so a detour routed around several
+    sibling leaves (a return arrow from Cache back to Auth Service, passing
+    near Preferences Service) ran right along that box's edge for 190px,
+    which reads as the arrow crossing the box at normal viewing scale
+    regardless of what the crossing-only check says. This is the one
+    architecture_diagram test that asserts truly zero issues (not just the
+    critical subset _ARCH_CRITICAL_KINDS above filters to) specifically to
+    catch this "technically not inside the box, but running along its
+    border" case those critical-only checks structurally can't see."""
+    nodes = [
+        DiagramNode(id="gw", label="API Gateway", shape_role="container"),
+        DiagramNode(id="gw_fwd", label="Gateway (forwarder)", detail="Validates and forwards requests", parent_id="gw"),
+        DiagramNode(id="rate", label="Rate limiter", detail="Limits request rate", parent_id="gw"),
+        DiagramNode(id="queue", label="Request queue", detail="Buffers incoming requests", parent_id="gw"),
+        DiagramNode(id="profile_svc", label="Profile Service", shape_role="container"),
+        DiagramNode(id="profile_api", label="Profile API", detail="Service endpoint / request handler", parent_id="profile_svc"),
+        DiagramNode(id="bulkhead", label="Bulkhead (thread pools)", shape_role="container", parent_id="profile_svc"),
+        DiagramNode(id="auth_pool", label="Auth pool", detail="Threads for Auth calls", parent_id="bulkhead"),
+        DiagramNode(id="pref_pool", label="Preferences pool", detail="Threads for Preferences calls", parent_id="bulkhead"),
+        DiagramNode(id="auth_svc", label="Auth Service", detail="External authentication service"),
+        DiagramNode(id="pref_svc", label="Preferences Service", detail="Stores user preferences"),
+        DiagramNode(id="cache", label="Cache", detail="Between Profile and Preferences"),
+    ]
+    edges = [
+        DiagramEdge(source="gw_fwd", target="profile_api"),
+        DiagramEdge(source="auth_pool", target="auth_svc"),
+        DiagramEdge(source="pref_pool", target="pref_svc"),
+        DiagramEdge(source="pref_svc", target="cache"),
+        DiagramEdge(source="cache", target="auth_svc"),
+    ]
+    spec = DiagramSpec(
+        kind="architecture_diagram", title="Profile Service: bulkhead pools, cache, queue & rate limiting",
+        nodes=nodes, edges=edges,
+    )
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    assert validate_rendered_svg(svg, kind="architecture_diagram") == []
+
+
 def test_architecture_diagram_respects_the_higher_node_ceiling():
     assert max_nodes_for("architecture_diagram") > max_nodes_for("concept_map")
 

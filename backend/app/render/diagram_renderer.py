@@ -13625,6 +13625,12 @@ _ARCH_MAX_ROW_WIDTH = 640.0
 _ARCH_EMPTY_CONTAINER_W = 220.0
 _ARCH_EMPTY_CONTAINER_H = 110.0
 _ARCH_LABEL_SIZE = 19.0  # diagram-correctness audit: raised from <19 to clear this module's own >=14px post-scale readability target (raw >=18.5 - see LABEL_SIZE's docstring)
+# Mirrors diagram_render_qa.border_collinear_issues's own _BORDER_CLEARANCE/
+# _BORDER_OVERLAP_MIN exactly - see _polyline_hugs_other_leaf_border's own
+# docstring for why the renderer needs the identical geometry, not just a
+# "close enough" approximation.
+_ARCH_EDGE_BORDER_CLEARANCE = 12.0
+_ARCH_EDGE_BORDER_OVERLAP_MIN = 4.0
 
 
 def _pack_grid(
@@ -13884,6 +13890,43 @@ def _layout_architecture_diagram(
                     return True
         return False
 
+    def _polyline_hugs_other_leaf_border(points: list[tuple[float, float]], exclude: tuple[str, ...]) -> bool:
+        """Real, confirmed bug (production course, "Profile Service:
+        bulkhead pools, cache, queue & rate limiting"): a direct line
+        between two leaves this grid packs into neat rows/columns often
+        comes out perfectly VERTICAL or HORIZONTAL by construction - and
+        `_polyline_crosses_other_leaf` above only rejects a line that
+        actually enters a box's interior, so a line that happens to run
+        axis-aligned RIGHT ALONG a third, unrelated box's edge (never
+        technically inside it) sailed straight through this check even
+        though it reads as touching that box at normal viewing scale -
+        exactly `diagram_render_qa.border_collinear_issues`'s own
+        complaint, mirrored here so `_route_edge` can avoid producing it in
+        the first place rather than only being caught after the fact.
+        Same geometry and the same clearance QA itself uses, so a path
+        this accepts can never trip that check."""
+        for (x1, y1), (x2, y2) in zip(points, points[1:]):
+            vertical = abs(x1 - x2) < 0.5 and abs(y1 - y2) >= 0.5
+            horizontal = abs(y1 - y2) < 0.5 and abs(x1 - x2) >= 0.5
+            if not (vertical or horizontal):
+                continue
+            seg_x0, seg_x1 = min(x1, x2), max(x1, x2)
+            seg_y0, seg_y1 = min(y1, y2), max(y1, y2)
+            for node_id, (bcx, bcy, bw, bh) in leaf_boxes.items():
+                if node_id in exclude:
+                    continue
+                bx0, bx1 = bcx - bw / 2, bcx + bw / 2
+                by0, by1 = bcy - bh / 2, bcy + bh / 2
+                if vertical:
+                    dist = min(abs(x1 - bx0), abs(x1 - bx1))
+                    overlap = min(seg_y1, by1) - max(seg_y0, by0)
+                else:
+                    dist = min(abs(y1 - by0), abs(y1 - by1))
+                    overlap = min(seg_x1, bx1) - max(seg_x0, bx0)
+                if dist < _ARCH_EDGE_BORDER_CLEARANCE and overlap > _ARCH_EDGE_BORDER_OVERLAP_MIN:
+                    return True
+        return False
+
     def _try_bus(hub_id: str, member_idxs: list[int], *, hub_is_source: bool) -> bool:
         if len(member_idxs) < 2:
             return False
@@ -13926,16 +13969,20 @@ def _layout_architecture_diagram(
         # falls through to the per-edge grid router below instead of
         # silently shipping a crossing.
         xs = [hcx] + [b[0] for _, b in members]
-        if _polyline_crosses_other_leaf([(hcx, hub_edge_y), (hcx, bus_y)], (hub_id,)):
+        trunk = [(hcx, hub_edge_y), (hcx, bus_y)]
+        if _polyline_crosses_other_leaf(trunk, (hub_id,)) or _polyline_hugs_other_leaf_border(trunk, (hub_id,)):
             return False
-        if max(xs) > min(xs) and _polyline_crosses_other_leaf(
-            [(min(xs), bus_y), (max(xs), bus_y)], (hub_id,)
-        ):
-            return False
+        if max(xs) > min(xs):
+            span = [(min(xs), bus_y), (max(xs), bus_y)]
+            if _polyline_crosses_other_leaf(span, (hub_id,)) or _polyline_hugs_other_leaf_border(span, (hub_id,)):
+                return False
         for idx, b in members:
             mcx, m_edge_y = b[0], member_edge_y(b)
             target_id = edges[idx].target if hub_is_source else edges[idx].source
-            if _polyline_crosses_other_leaf([(mcx, bus_y), (mcx, m_edge_y)], (hub_id, target_id)):
+            drop = [(mcx, bus_y), (mcx, m_edge_y)]
+            if _polyline_crosses_other_leaf(drop, (hub_id, target_id)) or _polyline_hugs_other_leaf_border(
+                drop, (hub_id, target_id)
+            ):
                 return False
 
         # Each member gets its OWN complete path from the hub's own edge
@@ -13997,8 +14044,33 @@ def _layout_architecture_diagram(
         exists, however oddly the boxes are scattered, and never needs more
         than a handful of coordinates either side. Returns None (never
         raises) if truly no orthogonal path clears every obstacle - the
-        caller falls back to the direct line in that case."""
-        margin = 4.0
+        caller falls back to the direct line in that case.
+
+        Real, confirmed bug: `margin` used to be 4.0 - comfortably INSIDE
+        `diagram_render_qa`'s own `_BORDER_CLEARANCE` (12.0px), the
+        distance it flags a long edge run as "hugging" an unrelated node's
+        border. Since every routed waypoint sits EXACTLY `margin` outside
+        its nearest obstacle (the grid has no coordinate any further out),
+        a tight margin doesn't just risk failing that check - a long
+        straight run at only 4px separation reads as touching the box at
+        normal viewing scale regardless of what QA says, the "arrow going
+        over the box" look on real courses this was fixed for.
+
+        A SECOND real, confirmed bug this same fix must avoid repeating:
+        simply setting `margin` to something comfortably above
+        `_BORDER_CLEARANCE` in isolation (24.0 was tried first) broke a
+        DIFFERENT, denser case - two sibling boxes only `_ARCH_GAP` (30.0)
+        apart have their own two inflation lines sitting just
+        `_ARCH_GAP - margin` apart; a margin close to or above half of
+        `_ARCH_GAP` pushes one box's own "safe" line uncomfortably close to
+        the OTHER box on the far side of that same gap (confirmed: margin
+        24.0 against a 30.0 gap left only 6.0px on the far side, tripping
+        the very check this exists to avoid, just against the neighbour
+        instead). Splitting the real gap evenly - half of `_ARCH_GAP`,
+        comfortably above `_BORDER_CLEARANCE` since every sibling gap in
+        this layout is `_ARCH_GAP` - gives BOTH sides of any gap routing
+        actually uses the same safe clearance, with real headroom on each."""
+        margin = _ARCH_GAP / 2.0
         xs_set = {x1, x2}
         ys_set = {y1, y2}
         for bcx, bcy, bw, bh in obstacles:
@@ -14064,17 +14136,21 @@ def _layout_architecture_diagram(
         """The points of a path from `source` to `target` that clears every
         OTHER leaf box: a direct line when nothing is in the way (the
         common case - most cross-container links), else the grid-routed
-        orthogonal detour above. Falls back to the direct line unverified
-        only if `_grid_route` itself reports no path exists at all (should
-        not happen in practice - the grid always has a route around any
-        finite set of rectangular obstacles - but never leave an edge
-        undrawn over it)."""
+        orthogonal detour above. A direct line that merely HUGS an
+        unrelated leaf's border (see `_polyline_hugs_other_leaf_border`'s
+        own docstring) is rejected the same as one that actually crosses
+        one - both read as "this arrow touches that box" to a reader, even
+        though only one of them is a literal interior crossing. Falls back
+        to the direct line unverified only if `_grid_route` itself reports
+        no path exists at all (should not happen in practice - the grid
+        always has a route around any finite set of rectangular obstacles -
+        but never leave an edge undrawn over it)."""
         sx, sy, sw, sh = source
         tx, ty, tw, th = target
         x1, y1 = _arch_rect_exit_point(sx, sy, sw, sh, tx, ty)
         x2, y2 = _arch_rect_exit_point(tx, ty, tw, th, sx, sy)
         direct = [(x1, y1), (x2, y2)]
-        if not _polyline_crosses_other_leaf(direct, exclude):
+        if not _polyline_crosses_other_leaf(direct, exclude) and not _polyline_hugs_other_leaf_border(direct, exclude):
             return direct
         obstacles = [b for nid, b in leaf_boxes.items() if nid not in exclude]
         routed = _grid_route(x1, y1, x2, y2, obstacles)
