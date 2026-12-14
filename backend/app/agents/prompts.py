@@ -1176,19 +1176,17 @@ How to produce blocks:
     independent spokes that don't connect to each other.
   * `diagram_kind: flow_network` for a process/data flow that genuinely
     BRANCHES, MERGES, or LOOPS BACK - not a single-file chain
-    (`data_flow_diagram`/`flow_chart`/`process`), and not naturally
-    grouped into roles/actors (`swimlane`) - e.g. a request that fans out
-    to several services and a reply that fans back in, a pipeline stage
-    feeding two downstream consumers, a retry that loops back to an
-    earlier stage. Drawn as levelled columns by real dependency depth,
-    with any genuine loop-back shown as its own distinct return arrow -
-    never force this shape into a straight top-to-bottom chain just to
-    fit `data_flow_diagram`.
-  * `diagram_kind: radial_flow` for an ecosystem of interconnected things
-    with NO natural top-to-bottom order and no one central hub (unlike
-    `radial_mindmap`) - things arranged around a ring with directed
-    arrows showing which one feeds which, for an interconnection map that
-    reads as a web, not a procedure.
+    (`data_flow_diagram`/`flow_chart`/`process`), not naturally grouped
+    into roles/actors (`swimlane`, restricted - never choose it), and not
+    an ecosystem with no natural top-to-bottom order and no central hub
+    (`radial_flow`, also restricted - never choose it; use `flow_network`
+    here too if the real directed connections matter, or `smart_art` if
+    they don't) - e.g. a request that fans out to several services and a
+    reply that fans back in, a pipeline stage feeding two downstream
+    consumers, a retry that loops back to an earlier stage. Drawn as
+    levelled columns by real dependency depth, with any genuine loop-back
+    shown as its own distinct return arrow - never force this shape into a
+    straight top-to-bottom chain just to fit `data_flow_diagram`.
   * `diagram_kind: decision_tree` for a CASCADE of decisions/questions,
     each branch leading to a further decision or a final outcome (a
     troubleshooting guide, "which option is right for you", eligibility
@@ -1441,11 +1439,11 @@ How to produce blocks:
   tell which one was B, the surface normal, or the sign convention).
 - Set `diagram_kind` whenever you can tell which shape fits (flow_chart,
   process, cycle, concept_map, hierarchy, comparison, smart_art,
-  data_flow_diagram, er_diagram, sequence_diagram (NEVER swimlane, which is
-  restricted - see DIAGRAM_SYSTEM's own reasoning), pyramid, funnel, honeycomb,
+  data_flow_diagram, er_diagram, sequence_diagram (NEVER swimlane or
+  radial_flow, both restricted - see DIAGRAM_SYSTEM's own reasoning), pyramid, funnel, honeycomb,
   puzzle_pieces, gears_process, matrix, radial_mindmap, venn,
   chevron_process, timeline, staircase_process, balance_comparison,
-  nested_circles, network_mesh, flow_network, radial_flow, decision_tree,
+  nested_circles, network_mesh, flow_network, decision_tree,
   fishbone, layered_diagram,
   gantt_chart, donut_segments, pie_wedge, wavy_journey_path,
   progress_rings, orbit_diagram, bridge_process, chain_links,

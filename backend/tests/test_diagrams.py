@@ -1311,6 +1311,69 @@ async def test_a_model_that_still_picks_swimlane_is_retried_toward_sequence_diag
     assert block.content.get("kind") == "diagram"
 
 
+async def test_a_model_that_still_picks_radial_flow_is_retried_toward_flow_network(service, monkeypatch):
+    """`radial_flow` is restricted (see DIAGRAM_SYSTEM's own bullet - real,
+    confirmed client feedback that its look read as visually weaker next to
+    the newer smart_art wheel styles built for the same shape). A model that
+    reaches for it anyway gets one retry pinned to flow_network rather than
+    shipping it, mirroring the exact same mechanism swimlane's own
+    restriction test above uses."""
+    template = load_template("technical")
+    block = _diagram_block(diagram_kind="")
+    captured: dict = {}
+
+    def _bad_radial_flow_spec() -> DiagramSpec:
+        return DiagramSpec(
+            kind="radial_flow",
+            title="IAM standards",
+            nodes=[
+                DiagramNode(id="a", label="User"),
+                DiagramNode(id="b", label="OpenID Connect"),
+                DiagramNode(id="c", label="OAuth 2.0"),
+            ],
+            edges=[
+                DiagramEdge(source="a", target="b", label="identity check"),
+                DiagramEdge(source="a", target="c", label="authorization"),
+            ],
+        )
+
+    def _clean_flow_network_spec() -> DiagramSpec:
+        return DiagramSpec(
+            kind="flow_network",
+            nodes=[
+                DiagramNode(id="a", label="User"),
+                DiagramNode(id="b", label="OpenID Connect"),
+                DiagramNode(id="c", label="OAuth 2.0"),
+            ],
+            edges=[
+                DiagramEdge(source="a", target="b", label="identity check"),
+                DiagramEdge(source="a", target="c", label="authorization"),
+            ],
+        )
+
+    calls = {"n": 0}
+
+    async def fake_request_spec(self, *, kind_hint, pin_kind, qa_feedback="", **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _bad_radial_flow_spec()
+        captured["kind_hint"] = kind_hint
+        captured["pin_kind"] = pin_kind
+        captured["qa_feedback"] = qa_feedback
+        return _clean_flow_network_spec()
+
+    monkeypatch.setattr(DiagramService, "_request_spec", fake_request_spec)
+
+    ok = await service.images.diagrams.generate_for_block(
+        course_id="course_radial_flow_restricted", block=block, template=template, course_title="Test Course",
+    )
+
+    assert ok is True
+    assert captured["kind_hint"] == "flow_network"
+    assert "restricted" in captured["qa_feedback"]
+    assert block.content.get("kind") == "diagram"
+
+
 # ---------------------------------------------------------------------------
 # diagram_content_qa: semantic/content-relevance (the "meaningless flowchart" gap)
 # ---------------------------------------------------------------------------
@@ -7003,6 +7066,39 @@ def test_chevron_diagonal_style_renders_cleanly_with_no_qa_issues():
     )
     svg_bytes, _w, _h = render_diagram_svg(long_label_spec, TemplateTheme())
     assert "…" not in svg_bytes.decode("utf-8")
+
+
+def test_chevron_diagonal_never_force_breaks_a_word_mid_letter():
+    """Real, reported bug: `_layout_chevron_diagonal`'s wrap-budget loop only
+    grew width_budget when the LINE COUNT exceeded max_fit_lines - but a long
+    word measured at the narrow starting budget can force-break mid-word
+    ("Map attributes" -> "Map"/"attribute"/"s", "Deactivate on exit" ->
+    .../"Deactivat"/"e"/...), and the resulting short fragments can already
+    satisfy max_fit_lines, so width_budget never grows to fit the word
+    whole. Flooring width_budget against the label's own longest word before
+    the first wrap (same fix `_layout_timeline` already had) is what makes
+    this never happen."""
+    from app.render.diagram_renderer import _chevron_process_style
+
+    labels = ["HR event", "Map attributes", "Provision user", "Assign & verify", "Deactivate on exit"]
+    title = None
+    for i in range(300):
+        probe_title = f"Diagonal wordbreak probe {i}"
+        key = probe_title + "|" + "|".join(labels)
+        if _chevron_process_style(key) == "diagonal":
+            title = probe_title
+            break
+    assert title is not None
+
+    nodes = [DiagramNode(id=f"n{i}", label=l) for i, l in enumerate(labels)]
+    spec = DiagramSpec(kind="chevron_process", title=title, nodes=nodes)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="chevron_process") == []
+    assert "attributes" in text
+    assert "Deactivate" in text
+    assert ">attribute<" not in text
+    assert ">Deactivat<" not in text
 
 
 def _flow_chart_spec(title: str, count: int = 5, *, start_end_labels: bool = False) -> DiagramSpec:

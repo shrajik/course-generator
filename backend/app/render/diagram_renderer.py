@@ -10531,6 +10531,13 @@ def _layout_chevron_process(nodes: list[DiagramNode], *, theme: TemplateTheme, t
     for node in nodes:
         label = node.label.strip() or "—"
         width_budget = _CHEVRON_MIN_W - 40.0
+        # No longest-word floor needed here (unlike _layout_chevron_diagonal):
+        # this sizing loop only decides the BOX width - the label is actually
+        # drawn via `_fit_boxed_text` below, which already has its own
+        # correct "never accept a mid-word break until min_size is reached"
+        # safeguard (see its own docstring/word_forced check), so a narrow
+        # box here just means a smaller (not broken) drawn font, never a
+        # genuinely broken word.
         lines = _wrap(label, font_size=CHEVRON_LABEL_SIZE, width=width_budget, max_lines=999, bold=True)
         while len(lines) > max_fit_lines and width_budget < 2000.0:
             width_budget += 60.0
@@ -10649,6 +10656,18 @@ def _layout_chevron_diagonal(
     for node in nodes:
         label = node.label.strip() or "—"
         width_budget = w - 24.0
+        # Real, confirmed bug (same class `_layout_timeline`'s own
+        # docstring already fixed for its cards): measuring at the small
+        # fixed default width first force-broke any word too long to fit
+        # it on its own line ("Map attributes" -> "Map" / "attribute" /
+        # "s", "Deactivate on exit" -> ".../"Deactivat" / "e"/...) - and
+        # the resulting line count then satisfied `max_fit_lines` without
+        # `width_budget` ever growing to fit the word, since the broken
+        # FRAGMENT read as short enough on its own. Flooring the budget at
+        # the label's own longest WORD's real rendered width FIRST, before
+        # the first wrap call, guarantees no word is ever forced apart.
+        longest_word = max((len(word) for word in label.split()), default=0)
+        width_budget = max(width_budget, longest_word * label_size * _BOLD_RATIO + 6.0)
         lines = _wrap(label, font_size=label_size, width=width_budget, max_lines=999, bold=True)
         while len(lines) > max_fit_lines and width_budget < 2000.0:
             width_budget += 40.0
@@ -10879,6 +10898,11 @@ def _layout_staircase_process(
         label = node.label.strip() or "—"
         max_fit_lines = max(int((_STAIRCASE_BAR_H * 0.75) // (STAIRCASE_LABEL_SIZE * LINE_HEIGHT)), 1)
         width_budget = _STAIRCASE_BASE_W - 30.0
+        # No longest-word floor needed here: this sizing loop only decides
+        # the bar's own WIDTH - the label is actually drawn via
+        # `_fit_boxed_text` below, which already has its own correct "never
+        # accept a mid-word break until min_size is reached" safeguard, so a
+        # narrow bar here just means a smaller (not broken) drawn font.
         lines = _wrap(label, font_size=STAIRCASE_LABEL_SIZE, width=width_budget, max_lines=999, bold=True)
         while len(lines) > max_fit_lines and width_budget < 2000.0:
             width_budget += 60.0
@@ -16067,6 +16091,11 @@ def _layout_value_chain(
     for node in primary:
         label = node.label.strip() or "—"
         width_budget = _VALUE_CHAIN_MIN_W - 40.0
+        # No longest-word floor needed here: this sizing loop only decides
+        # the chevron's own WIDTH - the label is actually drawn via
+        # `_fit_boxed_text` below, which already has its own correct "never
+        # accept a mid-word break until min_size is reached" safeguard, so a
+        # narrow chevron here just means a smaller (not broken) drawn font.
         lines = _wrap(label, font_size=_VALUE_CHAIN_LABEL_SIZE, width=width_budget, max_lines=999, bold=True)
         while len(lines) > max_fit_lines and width_budget < 2000.0:
             width_budget += 60.0

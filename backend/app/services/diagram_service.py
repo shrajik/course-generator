@@ -638,12 +638,25 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   any edge whose target doesn't come later is drawn as its own distinct
   return arrow, so a genuine loop-back is always safe to include exactly
   as it really works, never worked around or dropped.
-- The brief is an ecosystem of interconnected things with NO natural
-  top-to-bottom order and no one central hub (unlike radial_mindmap) - an
-  interconnection map that should read as a web, not a procedure ->
-  radial_flow. One edge per real, DIRECTED connection (who feeds whom) -
-  `edge.label` is a short (1-3 word) connection type if genuinely useful,
-  blank otherwise.
+- `radial_flow` is RESTRICTED - do NOT choose it for a fresh diagram, even
+  for an ecosystem of interconnected things with no natural top-to-bottom
+  order and no one central hub (unlike radial_mindmap). Real, confirmed
+  client feedback: its numbered-circle-on-a-ring look read as visually
+  weaker next to the newer smart_art wheel styles (arrow_wheel, fan_wheel,
+  segment_wheel, flower_petal) built for exactly this "several related
+  things around a centre" shape. An ecosystem/web brief is NOT lost - it
+  maps onto an already-working kind instead:
+  * If the real, DIRECTED connections between the items genuinely matter to
+    the brief (who feeds whom, a specific hop/path) -> use flow_network
+    instead (see its own bullet above - it can show branching/merging/
+    looping paths; it lays out in columns rather than a circle, but every
+    real edge and its label still renders exactly as given).
+  * If the items are simply several related things around one shared theme
+    with no essential directed connection to preserve -> use smart_art
+    instead (see its own bullet below), naming how each one relates to the
+    centre inside its own `label`/`detail` rather than drawing an edge.
+  Never reach for radial_flow as a third option - one of the two
+  replacements above always applies.
 - The brief describes a CASCADE of decisions/questions, each branch
   leading to a further decision or a final outcome (a troubleshooting
   guide, "which plan is right for you", eligibility logic) ->
@@ -1041,8 +1054,12 @@ _ARROW_CONNECTORS = frozenset({"or", "and"})
 # selection rule) - _build_trimmed_diagram_system's own caller already
 # tolerates a lookup failure here as a cost-optimisation-only fallback to
 # the full prompt (see its own try/except), so this never breaks swimlane's
-# rare remaining use, only skips trimming it.
-_NO_OWN_BULLET_EXPECTED = frozenset({"schematic", "concept_experience", "swimlane"})
+# rare remaining use, only skips trimming it. `radial_flow` is restricted
+# the identical way (see DIAGRAM_SYSTEM's own restriction bullet) and for
+# the identical reason excluded here - its bullet points callers AWAY from
+# radial_flow ("-> flow_network" / "-> smart_art"), never pointing a bare
+# "-> radial_flow" arrow at itself.
+_NO_OWN_BULLET_EXPECTED = frozenset({"schematic", "concept_experience", "swimlane", "radial_flow"})
 _KIND_ALIASES = {"conceptual": "concept_map"}
 
 
@@ -2520,6 +2537,11 @@ class DiagramService:
         # one retry steered to sequence_diagram/flow_chart instead, same
         # combined-retry mechanism as every other structural correction here.
         needs_swimlane_restriction = spec.normalised_kind() == "swimlane"
+        # `radial_flow` is restricted the identical way, for the identical
+        # reason (see DIAGRAM_SYSTEM's own restriction bullet) - steered to
+        # flow_network (real directed edges matter) or smart_art (they
+        # don't), same combined-retry mechanism.
+        needs_radial_flow_restriction = spec.normalised_kind() == "radial_flow"
         # A bounded procedure needs exactly one Start and one shared End -
         # a real, confirmed case: a spec with three separate terminal nodes
         # (Close, Escalate, Keep Task) none of which pointed at a single
@@ -2565,7 +2587,7 @@ class DiagramService:
             needs_consolidation or needs_edge_consolidation or needs_label_rewrite
             or needs_kind_correction or connectivity_issues or needs_density_retry
             or complexity_mismatch or usability_gap_feedback or dfd_branching_issue
-            or needs_swimlane_restriction
+            or needs_swimlane_restriction or needs_radial_flow_restriction
         ):
             feedback_parts: list[str] = []
             retry_kind_hint = spec.normalised_kind()
@@ -2643,6 +2665,20 @@ class DiagramService:
                 )
                 if not needs_kind_correction:
                     retry_kind_hint = "sequence_diagram"
+            if needs_radial_flow_restriction:
+                feedback_parts.append(
+                    "You produced a 'radial_flow' diagram, but radial_flow is restricted - it is "
+                    "not an available choice (see the system prompt's own reasoning). If the real "
+                    "directed connections between these items genuinely matter, use flow_network "
+                    "instead (it can show branching/merging/looping paths - every real edge and its "
+                    "label still renders exactly as given, just laid out in columns rather than a "
+                    "circle). If they're simply several related things around one shared theme with "
+                    "no essential directed connection to preserve, use smart_art instead, naming how "
+                    "each one relates to the centre inside its own label or detail rather than "
+                    "drawing an edge."
+                )
+                if not needs_kind_correction:
+                    retry_kind_hint = "flow_network"
             if connectivity_issues:
                 feedback_parts.append(
                     "The rendered flowchart had structural problems: " + "; ".join(connectivity_issues) + ". "
@@ -2656,12 +2692,13 @@ class DiagramService:
             if dfd_branching_issue:
                 feedback_parts.append(dfd_branching_issue)
                 if not needs_kind_correction:
-                    # flow_network/radial_flow (see DIAGRAM_KINDS' own
-                    # comment on why they were added) are the real,
-                    # unconstrained-by-lane-count fix for this - swimlane
-                    # used to be the only escape hatch here but is now
-                    # restricted (see needs_swimlane_restriction above), so
-                    # this never retries into it, even for this case.
+                    # flow_network (see DIAGRAM_KINDS' own comment on why it
+                    # was added) is the real, unconstrained-by-lane-count fix
+                    # for this - swimlane used to be the only escape hatch
+                    # here, then radial_flow, but both are now restricted
+                    # (see needs_swimlane_restriction/needs_radial_flow_
+                    # restriction above), so this never retries into either,
+                    # even for this case.
                     retry_kind_hint = "flow_network"
             if needs_density_retry:
                 feedback_parts.append(
@@ -2697,6 +2734,7 @@ class DiagramService:
                 kind_ok = (
                     (not needs_kind_correction or not _kind_conflicts(kind_hint, corrected_kind))
                     and (not needs_swimlane_restriction or corrected_kind != "swimlane")
+                    and (not needs_radial_flow_restriction or corrected_kind != "radial_flow")
                 )
                 if (
                     allow_kind_switch_for_size

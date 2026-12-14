@@ -168,10 +168,10 @@ DIAGRAM_KINDS = (
     "phased_process",
     "converging_arrows",
     "sequence_diagram",
-    # flow_network/radial_flow: the real, structural fix for a genuine gap -
+    # flow_network: the real, structural fix for a genuine gap -
     # `data_flow_diagram` whose real connections branch, merge or loop back
     # (see `DiagramService._dfd_branching_issue`) had exactly ONE escape
-    # hatch before these existed: retry into `swimlane`, which needs 2+
+    # hatch before this existed: retry into `swimlane`, which needs 2+
     # distinct lanes/actors - content with no natural actor/role grouping
     # at all (a pure algorithm, a decision cascade, a state machine with no
     # "who does this" dimension) could still fail THAT too, leaving
@@ -180,17 +180,26 @@ DIAGRAM_KINDS = (
     # real-world precedent rather than invented from scratch: a layered/
     # leveled DAG (the universal way CI/CD and data-pipeline tools draw
     # branching, merging, looping workflows - Jenkins, Airflow, Mermaid's
-    # own default `graph` layout) for flow_network, and a radial/circular
-    # flow (Microsoft's own "Radial Cluster"/"Radial List" SmartArt
-    # relationship layouts, the standard shape for an ecosystem/
-    # interconnection diagram with no implied top-to-bottom narrative) for
-    # radial_flow. Both are UNCONSTRAINED by topology or lane count - see
-    # `is_usable()`'s generic fallback below, which only requires real
-    # edges - so one of them is always a genuine, correctly-drawn option
-    # for ANY branching/merging/looping content, guaranteeing this family
-    # of content is never withheld purely for lack of a shape that fits.
-    # STRUCTURES (what connects to what), not sequences - join
+    # own default `graph` layout). UNCONSTRAINED by topology or lane count -
+    # see `is_usable()`'s generic fallback below, which only requires real
+    # edges - so this is always a genuine, correctly-drawn option for ANY
+    # branching/merging/looping content, guaranteeing this family of content
+    # is never withheld purely for lack of a shape that fits.
+    # STRUCTURES (what connects to what), not sequences - joins
     # RELATIONSHIP_KINDS below, same family as network_mesh/decision_tree.
+    #
+    # `radial_flow` (a radial/circular flow - Microsoft's own "Radial
+    # Cluster"/"Radial List" SmartArt relationship layout - used to fill the
+    # same role for an ecosystem/interconnection diagram with no implied
+    # top-to-bottom narrative) is now RESTRICTED (real, confirmed client
+    # feedback: its look read as visually weaker next to the newer smart_art
+    # wheel styles built for the same "several related things around a
+    # centre" shape - see DiagramService.DIAGRAM_SYSTEM's own restriction
+    # bullet). `flow_network` alone now covers this family's "never withheld
+    # for lack of a shape" guarantee when the real directed edges matter;
+    # `smart_art` covers it when they don't. The kind stays registered
+    # (never removed) only so an existing radial_flow diagram's own
+    # correction/regeneration can still pin to it, same as `swimlane`.
     "flow_network",
     "radial_flow",
 )
