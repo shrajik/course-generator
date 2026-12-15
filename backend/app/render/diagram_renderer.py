@@ -7079,6 +7079,16 @@ _RIBBON_BADGE_R = 28.0
 _RIBBON_NOTCH = 26.0
 _RIBBON_GAP = 22.0
 _RIBBON_TEXT_PAD = 22.0
+# A manual per-node width/height override (same editor-only provenance as
+# flow_chart's own DiagramNode.width/height - see _clamp_node_size_
+# override's own docstring) - never wider than the bar's own natural
+# full-canvas-width default (there's no room to grow past the canvas
+# edge), but narrow enough down to still fit the badge+notch+padding on
+# one row. Height's natural floor is already the badge's own diameter;
+# the ceiling is a generous but finite cap against a runaway value.
+_MIN_RIBBON_BAR_W = 240.0
+_MIN_RIBBON_BAR_H = 2 * _RIBBON_BADGE_R + 8.0
+_MAX_RIBBON_BAR_H = 500.0
 
 
 def _layout_process_ribbon(
@@ -7100,11 +7110,7 @@ def _layout_process_ribbon(
 
     badge_r = _RIBBON_BADGE_R
     bar_x = MARGIN + 2 * badge_r + 14.0
-    bar_w = CANVAS_WIDTH - MARGIN - bar_x
-    label_size = _scaled_font_size(LABEL_SIZE)
-    detail_size = _scaled_font_size(DETAIL_SIZE)
-    text_x = bar_x + _RIBBON_TEXT_PAD
-    text_w = bar_w - _RIBBON_NOTCH - _RIBBON_TEXT_PAD - 16.0
+    ideal_bar_w = CANVAS_WIDTH - MARGIN - bar_x
     gap = _RIBBON_GAP * gap_scale
 
     elements: list[str] = []
@@ -7117,12 +7123,35 @@ def _layout_process_ribbon(
         else:
             bar_fill, stroke = _cycling_color_bold(node, theme, index)
         label_color, detail_color = _readable_text_colors(bar_fill, theme)
+        # Per-node width/height/font_size override (editor-only, never set
+        # by the writer) - see _MIN_RIBBON_BAR_W's own comment for why
+        # width is clamped to this style's OWN natural range rather than
+        # flow_chart's generic one.
+        node_font = _clamp_node_font_override(node, LABEL_SIZE)
+        label_size = _scaled_font_size(node_font)
+        detail_size = _scaled_font_size(node_font * (DETAIL_SIZE / LABEL_SIZE))
+        bar_w = (
+            ideal_bar_w if node.width is None
+            else min(ideal_bar_w, max(_MIN_RIBBON_BAR_W, node.width))
+        )
+        text_x = bar_x + _RIBBON_TEXT_PAD
+        text_w = bar_w - _RIBBON_NOTCH - _RIBBON_TEXT_PAD - 16.0
         label_lines = _wrap(node.label, font_size=label_size, width=text_w, max_lines=999, bold=True) or ["—"]
         detail_lines = _wrap(node.detail, font_size=detail_size, width=text_w, max_lines=999)
         text_h = len(label_lines) * label_size * LINE_HEIGHT
         if detail_lines:
             text_h += 6.0 + len(detail_lines) * detail_size * LINE_HEIGHT
-        bar_h = max(2 * badge_r + 8.0, text_h + 2 * _RIBBON_TEXT_PAD)
+        ideal_bar_h = max(2 * badge_r + 8.0, text_h + 2 * _RIBBON_TEXT_PAD)
+        # Never shrinks BELOW the content's own ideal height - unlike
+        # width (safe to narrow, since _wrap just rewraps into more lines
+        # above), there's no second shrink-to-fit pass here once the text
+        # position is computed, so a height override only ever ADDS
+        # breathing room, exactly the client's own stated need, never
+        # risks the label overflowing past the bar's own bottom edge.
+        bar_h = (
+            ideal_bar_h if node.height is None
+            else max(ideal_bar_h, min(_MAX_RIBBON_BAR_H, max(_MIN_RIBBON_BAR_H, node.height)))
+        )
 
         bar_y = y
         bar_cy = bar_y + bar_h / 2
@@ -7170,7 +7199,13 @@ def _layout_process_ribbon(
                 font_family=theme.font_family, anchor="start",
             )
             parts.append(detail_svg)
-        elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+        # data-node-id: same editor-mapping purpose as _layout_standard_
+        # flowchart's own identical attribute (see its comment) - without
+        # it the editor's drag-resize/"Shape text size" UI can never find
+        # this node in the live preview, even though the override itself
+        # (above) already works server-side.
+        node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+        elements.append(f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>')
 
         prev_badge_bottom = (badge_cx, badge_cy + badge_r + 4.0)
         y = bar_y + bar_h + gap

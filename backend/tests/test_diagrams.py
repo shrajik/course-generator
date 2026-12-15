@@ -4651,18 +4651,28 @@ def test_flow_chart_node_group_carries_a_data_node_id_for_the_editor():
 
 def _node_font_size(text: str, node_id: str) -> float:
     """Finds the one `<g class="diagram-node" data-node-id="{node_id}">`
-    group and returns its own `<text>` element's `font-size` attribute -
-    the value a per-node font-size override actually drives (works for
-    both a process box's `<rect>`-wrapped text and a decision diamond's
-    `<polygon>`-wrapped text, since both draw a single `<text>` per
-    node)."""
+    group and returns its own LABEL `<text>` element's `font-size`
+    attribute - the value a per-node font-size override actually drives
+    (works for both a process box's `<rect>`-wrapped text and a decision
+    diamond's `<polygon>`-wrapped text, since both draw a single `<text>`
+    per node). Prefers a start-anchored text (ribbon's own label, drawn
+    with anchor="start" - see _layout_process_ribbon) over a middle-
+    anchored one, since ribbon ALSO draws a small fixed-size badge-number
+    `<text text-anchor="middle">` earlier in the same group that is never
+    the override-driven element; standard/tree/decision_tree draw only
+    one, middle-anchored, label text per node, so the fallback below
+    still finds it exactly as before this ribbon-specific distinction was
+    needed."""
     root = ET.fromstring(text)
     for group in root.iter():
         if _local_name(group.tag) != "g" or group.get("data-node-id") != node_id:
             continue
-        for el in group.iter():
-            if _local_name(el.tag) == "text":
+        texts = [el for el in group.iter() if _local_name(el.tag) == "text"]
+        for el in texts:
+            if el.get("text-anchor") == "start":
                 return float(el.get("font-size"))
+        if texts:
+            return float(texts[0].get("font-size"))
     raise AssertionError(f"no text element found for node id {node_id!r}")
 
 
@@ -4951,6 +4961,116 @@ def test_decision_tree_node_without_an_override_is_pixel_identical_to_before():
     root_font = _node_font_size(text, "root")
     yes_font = _node_font_size(text, "yes")
     assert root_font == pytest.approx(yes_font, abs=0.1), "no override anywhere - every node shares the one loop-wide font"
+
+
+def test_flow_chart_ribbon_style_respects_a_manual_size_and_font_override():
+    """Same width/height/font_size override mechanism, extended to the
+    "ribbon" flow_chart/process style (`_layout_process_ribbon`) - the
+    first of several non-"standard"/"tree" styles users actually land on
+    for a PURE, non-branching sequence (the client's own reported styles:
+    a plain multi-step process with no decision). style_override="ribbon"
+    pins this deterministically - ribbon is never force-restricted the
+    way a genuine decision forces standard/tree, so the override is
+    always respected rather than needing a hash-probe helper."""
+    nodes = [
+        DiagramNode(id="start", label="Request received", shape_role="start"),
+        DiagramNode(id="bigger", label="Review", width=400.0, height=160.0, font_size=26.0),
+        DiagramNode(id="untouched", label="Approve"),
+        DiagramNode(id="end", label="Archive", shape_role="end"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="ribbon")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    width, height = _decision_diamond_extent(text, "bigger")
+    assert width == pytest.approx(400.0, abs=0.5)
+    assert height == pytest.approx(160.0, abs=0.5)
+    assert _node_font_size(text, "bigger") == pytest.approx(26.0, abs=0.1)
+
+    # The sibling with no override keeps the old auto-fit bar (width is
+    # always the ideal full-row width regardless, by this style's own
+    # design, but height/font stay at defaults) and the default font.
+    assert _node_font_size(text, "untouched") == pytest.approx(LABEL_SIZE, abs=0.1)
+
+
+def test_flow_chart_ribbon_style_size_override_is_clamped_to_a_safe_range():
+    """Both ends of ribbon's own OWN clamp range (_MIN_RIBBON_BAR_W /
+    _MIN_RIBBON_BAR_H / _MAX_RIBBON_BAR_H - deliberately not flow_chart's
+    generic _MIN/MAX_NODE_OVERRIDE_W constants, since ribbon's own natural
+    full-width default already exceeds flow_chart's generic max - see
+    _MIN_RIBBON_BAR_W's own comment)."""
+    from app.render.diagram_renderer import (
+        _MAX_NODE_FONT_OVERRIDE,
+        _MAX_RIBBON_BAR_H,
+        _MIN_NODE_FONT_OVERRIDE,
+        _MIN_RIBBON_BAR_H,
+        _MIN_RIBBON_BAR_W,
+    )
+
+    nodes = [
+        DiagramNode(id="tiny", label="Start", width=1.0, height=1.0, font_size=1.0),
+        DiagramNode(id="huge", label="Review", width=99999.0, height=99999.0, font_size=999.0),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="ribbon")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    tiny_w, tiny_h = _decision_diamond_extent(text, "tiny")
+    assert tiny_w == pytest.approx(_MIN_RIBBON_BAR_W, abs=0.5)
+    assert tiny_h == pytest.approx(_MIN_RIBBON_BAR_H, abs=0.5)
+    assert _node_font_size(text, "tiny") == pytest.approx(_MIN_NODE_FONT_OVERRIDE, abs=0.1)
+
+    huge_w, huge_h = _decision_diamond_extent(text, "huge")
+    assert huge_w <= CANVAS_WIDTH - MARGIN  # never wider than the natural full-row default
+    assert huge_h == pytest.approx(_MAX_RIBBON_BAR_H, abs=0.5)
+    assert _node_font_size(text, "huge") == pytest.approx(_MAX_NODE_FONT_OVERRIDE, abs=0.1)
+
+
+def test_flow_chart_ribbon_style_height_override_never_shrinks_below_the_content_s_own_need():
+    """Unlike width (safe to narrow - `_wrap` just rewraps into more
+    lines), ribbon's text position has no second shrink-to-fit pass once
+    computed, so an explicit height override smaller than what the label
+    + detail actually need must be floored at the content's own ideal
+    height instead of ever letting text overflow the bar's bottom edge."""
+    nodes = [
+        DiagramNode(
+            id="tall_text",
+            label="A fairly long multi-word process step label",
+            detail="And an equally long supporting detail sentence that wraps across several lines",
+            height=60.0,  # far smaller than this much text actually needs
+        ),
+        DiagramNode(id="other", label="Next step"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="ribbon")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    _width, height = _decision_diamond_extent(text, "tall_text")
+    assert height > 60.0, "height override must never shrink the bar below what its own text needs"
+
+
+def test_flow_chart_ribbon_style_node_without_an_override_is_pixel_identical_to_before():
+    """Regression guard: a ribbon node with no width/height/font_size set
+    anywhere renders at exactly the same ideal auto-fit size and default
+    font as before this override feature existed."""
+    nodes = [
+        DiagramNode(id="a", label="Step one"),
+        DiagramNode(id="b", label="Step two"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="ribbon")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "a") == pytest.approx(LABEL_SIZE, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(LABEL_SIZE, abs=0.1)
+    a_w, a_h = _decision_diamond_extent(text, "a")
+    b_w, b_h = _decision_diamond_extent(text, "b")
+    assert a_w == pytest.approx(b_w, abs=0.5)
+    assert a_h == pytest.approx(b_h, abs=0.5)
 
 
 def test_concept_map_focal_node_is_chosen_by_real_connectivity_not_declared_level():
