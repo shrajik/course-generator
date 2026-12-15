@@ -31,17 +31,39 @@ import { blankEdge, blankNode, dropDanglingEdges, moveItem, nextNodeId } from "@
 import { useEditor } from "@/lib/editor/store";
 import type { DiagramEdge, DiagramNode, FlowchartSpec } from "@/lib/types/document";
 
-/** Kinds whose layout actually respects DiagramNode.width/height/
- * font_size (see diagram_renderer.py's `_layout_standard_flowchart`,
- * `_layout_flow_chart_tree`, `_layout_decision_tree` and their shared
- * `_clamp_node_size_override`/`_clamp_node_font_override`) - the
- * per-shape resize overlay AND the per-node "Shape text size" control
- * are offered ONLY for these, so a person is never shown a control that
- * silently does nothing once saved. flow_chart/process share the SAME
- * underlying kind - whichever of its several visual styles the content's
- * own title+labels hash happens to pick (standard column vs. tree), both
- * now respect this. */
+/** Kinds whose layout actually respects DiagramNode.width AND height as a
+ * full per-shape override (see diagram_renderer.py's
+ * `_layout_standard_flowchart`, `_layout_flow_chart_tree`,
+ * `_layout_decision_tree` and their shared `_clamp_node_size_override`) -
+ * the DRAG-TO-RESIZE overlay (both width and height handles) is offered
+ * ONLY for these, so a person is never shown a width handle that silently
+ * does nothing once saved. flow_chart/process share the SAME underlying
+ * kind - whichever of its several visual styles the content's own
+ * title+labels hash happens to pick (standard column vs. tree), both now
+ * respect this. */
 const NODE_RESIZE_SUPPORTED_KINDS = new Set(["flow_chart", "process", "decision_tree"]);
+
+/** Kinds whose shared box-drawing primitive (`_node_block` in
+ * diagram_renderer.py) respects DiagramNode.font_size (and, as a floor,
+ * height - the box grows to fit a bigger font, the same "block size
+ * increases with text size" behaviour NODE_RESIZE_SUPPORTED_KINDS' own
+ * drag overlay gives) - but deliberately NEVER a per-node WIDTH override
+ * (`_node_block`'s own width stays a shared row/column constant, since
+ * several of its callers draw a whole row of boxes at ONE common width -
+ * see `_widen_fixed_row_width_for_unbreakable_words`). Only the "Shape
+ * text size" +/- stepper is offered for these, never the width/height
+ * drag overlay (that would show a width handle that silently does
+ * nothing once saved, the exact pitfall NODE_RESIZE_SUPPORTED_KINDS'
+ * own docstring above already guards against for its own kinds). Found
+ * and fixed as a real, confirmed gap: the backend had already grown to
+ * support font_size overrides on all of these kinds, but the editor UI
+ * never exposed a control for any of them. */
+const NODE_FONT_RESIZE_SUPPORTED_KINDS = new Set([
+  "hierarchy", "er_diagram", "canary_deploy", "blue_green_deploy", "swimlane",
+  "vertical", "cycle", "flow_network", "architecture_diagram",
+  "feedback_loop_process", "input_process_output", "stage_gate_process",
+  "converging_arrows",
+]);
 /** Mirrors diagram_renderer.py's own `_MIN_NODE_FONT_OVERRIDE`/
  * `_MAX_NODE_FONT_OVERRIDE` - purely for clamping the numeric input's
  * own +/- buttons here; the backend clamp is still the authoritative
@@ -179,13 +201,20 @@ export function FlowchartEditor({
     scaleY: number;
   } | null>(null);
   const supportsNodeResize = !!spec && NODE_RESIZE_SUPPORTED_KINDS.has(spec.kind);
+  // Width+height drag overlay kinds also always support the font-size
+  // stepper (same underlying override mechanism, see
+  // _clamp_node_font_override); NODE_FONT_RESIZE_SUPPORTED_KINDS adds the
+  // font-size-ONLY kinds (own docstring above explains why no drag
+  // overlay is offered for them).
+  const supportsNodeFontResize =
+    supportsNodeResize || (!!spec && NODE_FONT_RESIZE_SUPPORTED_KINDS.has(spec.kind));
   // Which node ids the LIVE preview actually drew with a `data-node-id`
   // attribute - a start/end pill (_draw_pill) never gets one, since its
   // fixed oval size/font aren't wired to DiagramNode.width/height/
   // font_size at all. Gating the per-node "Shape text size"/resize
-  // controls on this (rather than on `supportsNodeResize` alone) means a
-  // person is never shown a control for a shape where it would silently
-  // do nothing once saved - the exact same principle
+  // controls on this (rather than on `supportsNodeFontResize` alone)
+  // means a person is never shown a control for a shape where it would
+  // silently do nothing once saved - the exact same principle
   // NODE_RESIZE_SUPPORTED_KINDS itself already follows one level up.
   // Declared here (before the `if (!open) return null` below), not
   // alongside `dirty` further down, so this hook's own call order never
@@ -194,12 +223,12 @@ export function FlowchartEditor({
   // hook call makes that hook's presence itself conditional.
   const resizableNodeIds = useMemo(() => {
     const ids = new Set<string>();
-    if (!supportsNodeResize || !previewSvg) return ids;
+    if (!supportsNodeFontResize || !previewSvg) return ids;
     const pattern = /data-node-id="([^"]*)"/g;
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(previewSvg))) ids.add(match[1]);
     return ids;
-  }, [supportsNodeResize, previewSvg]);
+  }, [supportsNodeFontResize, previewSvg]);
 
   // --- load (or reconstruct) the spec once, each time the modal opens ----
   useEffect(() => {
