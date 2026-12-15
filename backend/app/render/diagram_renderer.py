@@ -17747,11 +17747,22 @@ def _layout_raci_matrix(
         return [], 0.0
 
     available = CANVAS_WIDTH - 2 * MARGIN
-    row_label_w = _RACI_ROW_LABEL_W
+    # A task label as ordinary as "Containerizationability" (no font_size
+    # override involved at all) confirmed-broke mid-word here, the same
+    # fixed-row-width bug class _layout_process_step_cards/_layout_hierarchy
+    # etc. already needed this exact fix for - _RACI_ROW_LABEL_W alone never
+    # grew to fit a single long word. The subsequent min-col-width rebalance
+    # below must never shrink row_label_w back under this floor, or it would
+    # silently undo the fix for any spec with enough roles to trigger it.
+    min_row_label_w = _widen_fixed_row_width_for_unbreakable_words(
+        tasks, default_width=_RACI_ROW_LABEL_W, default_font=_RACI_ROW_LABEL_SIZE,
+        detail_font_fraction=1.0, padding=16.0,
+    )
+    row_label_w = min_row_label_w
     col_w = (available - row_label_w) / len(roles)
     if col_w < _RACI_MIN_COL_W:
         col_w = _RACI_MIN_COL_W
-        row_label_w = max(available - col_w * len(roles), 90.0)
+        row_label_w = max(available - col_w * len(roles), min_row_label_w)
         col_w = (available - row_label_w) / len(roles)
 
     header_size = _scaled_font_size(_RACI_HEADER_SIZE)
@@ -17920,11 +17931,19 @@ def _layout_decision_matrix(
     winner_index = max(range(len(options)), key=lambda i: totals[i])
 
     available = CANVAS_WIDTH - 2 * MARGIN
-    row_label_w = _DECISION_ROW_LABEL_W
+    # Same fixed-row-width mid-word-break bug class as _layout_raci_matrix
+    # above (own comment there explains it in full) - an option label as
+    # ordinary as "Containerizationability" confirmed-broke mid-word with
+    # no font_size override involved at all.
+    min_row_label_w = _widen_fixed_row_width_for_unbreakable_words(
+        options, default_width=_DECISION_ROW_LABEL_W, default_font=_DECISION_ROW_LABEL_SIZE,
+        detail_font_fraction=1.0, padding=14.0,
+    )
+    row_label_w = min_row_label_w
     col_w = (available - row_label_w - _DECISION_TOTAL_COL_W) / len(criteria)
     if col_w < _DECISION_MIN_COL_W:
         col_w = _DECISION_MIN_COL_W
-        row_label_w = max(available - col_w * len(criteria) - _DECISION_TOTAL_COL_W, 90.0)
+        row_label_w = max(available - col_w * len(criteria) - _DECISION_TOTAL_COL_W, min_row_label_w)
         col_w = (available - row_label_w - _DECISION_TOTAL_COL_W) / len(criteria)
 
     header_size = _scaled_font_size(_DECISION_HEADER_SIZE)

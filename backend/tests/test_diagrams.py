@@ -4820,6 +4820,65 @@ def _assert_no_fragment_is_a_mid_word_break(fragments: list[str], original_word:
             )
 
 
+def _text_fragments_containing(text: str, needle_prefix: str) -> list[str]:
+    """Same `<tspan>` fragment extraction as `_node_label_fragments`, for
+    kinds (raci_matrix, decision_matrix) that draw their row-label text
+    directly without a `data-node-id` wrapper group - finds the one
+    `<text>` element whose tspans glue back into a string starting with
+    `needle_prefix` and returns its tspan fragments."""
+    root = ET.fromstring(text)
+    for el in root.iter():
+        if _local_name(el.tag) != "text":
+            continue
+        tspans = [child for child in el if _local_name(child.tag) == "tspan"]
+        if not tspans:
+            continue
+        fragments = [ts.text or "" for ts in tspans]
+        if "".join(fragments).startswith(needle_prefix):
+            return fragments
+    return []
+
+
+def test_raci_matrix_row_label_width_widens_for_an_ordinary_long_word_with_no_override_at_all():
+    """Same pre-existing-bug-class fix, found independently on
+    _layout_raci_matrix: _RACI_ROW_LABEL_W was a flat constant feeding
+    _wrap(..., max_lines=999) directly (not _node_block/_fit_boxed_text),
+    with the same risk - confirmed via a direct repro with the fix
+    disabled (rendered as 'Containerization'/'ability')."""
+    nodes = [
+        DiagramNode(id="n0", label="Containerizationability", properties={"Design": "R", "PM": "A"}),
+        DiagramNode(id="n1", label="Task 2", properties={"Design": "C", "PM": "A"}),
+    ]
+    spec = DiagramSpec(kind="raci_matrix", title="t", nodes=nodes)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="raci_matrix") == []
+
+    fragments = _text_fragments_containing(text, "Container")
+    _assert_no_fragment_is_a_mid_word_break(fragments, "Containerizationability")
+    assert "Containerizationability" in fragments
+
+
+def test_decision_matrix_row_label_width_widens_for_an_ordinary_long_word_with_no_override_at_all():
+    """Same pre-existing-bug-class fix, found independently on
+    _layout_decision_matrix: _DECISION_ROW_LABEL_W was a flat constant
+    feeding _wrap(..., max_lines=999) directly, with the same risk -
+    confirmed via a direct repro with the fix disabled."""
+    nodes = [
+        DiagramNode(id="n0", label="Containerizationability"),
+        DiagramNode(id="n1", label="Vendor B"),
+    ]
+    criteria = [DecisionCriterion(name="Cost", weight=40), DecisionCriterion(name="Performance", weight=60)]
+    spec = DiagramSpec(kind="decision_matrix", title="t", nodes=nodes, decision_criteria=criteria)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="decision_matrix") == []
+
+    fragments = _text_fragments_containing(text, "Container")
+    _assert_no_fragment_is_a_mid_word_break(fragments, "Containerizationability")
+    assert "Containerizationability" in fragments
+
+
 def test_node_block_font_override_never_forces_an_ordinary_word_to_mid_word_break():
     """The real, confirmed regression this segment's fix addresses: a
     font_size override alone (no width override) on a _node_block node
