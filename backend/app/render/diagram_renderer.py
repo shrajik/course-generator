@@ -4825,6 +4825,7 @@ def _circle_node(
     detail: str = "",
     sizing: tuple[list[str], float] | None = None,
     icon: str = "",
+    node_id: str = "",
 ) -> tuple[str, float]:
     """A filled circle with a number badge (or none, for a centre/focal
     node - pass `number=""`) and a short label wrapped inside. Never
@@ -4869,6 +4870,13 @@ def _circle_node(
     second separate badge circle the way `_icon_badge` draws one beside a
     rectangular card, since a circle-within-a-circle reads as cluttered at
     this element's usual size.
+
+    `node_id`: optional, additive only - every existing caller omits it and
+    gets byte-for-byte the same output as before (empty attribute, same as
+    every other shape's own `data-node-id` convention in this module - see
+    `_draw_process_box`'s identical comment). Only `_layout_process_spiral`
+    passes one so far, to let the editor's drag-resize/"Shape text size" UI
+    find a spiral node in the live preview.
     """
     if sizing is not None:
         # `sizing` came from a caller's own `_circle_node_size(..., font_size=
@@ -4941,7 +4949,8 @@ def _circle_node(
         anchor="middle",
     )
     parts.append(label_svg)
-    group = f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>'
+    node_id_attr = f' data-node-id="{escape(node_id)}"' if node_id else ""
+    group = f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>'
     return group, radius
 
 
@@ -8141,6 +8150,14 @@ def _layout_process_chain(
     return elements, (y - gap_y - top)
 
 
+# A circle's own min_radius floor, when a width/height override raises
+# it above the module default (56.0) - see _layout_process_spiral's own
+# node_min_radius comment. The ceiling keeps one oversized override from
+# bloating the WHOLE spiral's spacing past a sane size.
+_MIN_SPIRAL_NODE_RADIUS = 40.0
+_MAX_SPIRAL_NODE_RADIUS = 160.0
+
+
 def _layout_process_spiral(
     nodes: list[DiagramNode], *, theme: TemplateTheme, top: float,
 ) -> tuple[list[str], float, float]:
@@ -8169,8 +8186,29 @@ def _layout_process_spiral(
         return [], CANVAS_WIDTH, 0.0
 
     node_radius = 56.0
+    # A per-node width/height override (editor-only) raises THIS node's
+    # own min_radius floor - the bigger of the two (a circle has no
+    # independent width/height, so whichever the drag touched drives it),
+    # clamped to a safe range. font_size does the same via _clamp_node_
+    # font_override. Both must feed into max_node_radius/min_gap BELOW -
+    # every other node's spacing, and the connector-shortening math
+    # further down, depends on that one GLOBAL max, so an override that
+    # makes one node bigger than the module's default 56px must actually
+    # widen that shared floor, or this node could overlap its neighbours.
+    def node_min_radius(node: DiagramNode) -> float:
+        candidates = [v for v in (node.width, node.height) if v is not None]
+        if not candidates:
+            return node_radius
+        return min(_MAX_SPIRAL_NODE_RADIUS, max(_MIN_SPIRAL_NODE_RADIUS, max(candidates) / 2.0))
+
     max_node_radius = max(
-        (_circle_node_size(node.label, min_radius=node_radius, font_size=RING_LABEL_SIZE)[1] for node in nodes),
+        (
+            _circle_node_size(
+                node.label, min_radius=node_min_radius(node),
+                font_size=_clamp_node_font_override(node, RING_LABEL_SIZE),
+            )[1]
+            for node in nodes
+        ),
         default=node_radius,
     )
     min_gap = max_node_radius * 2.0 + 26.0
@@ -8324,7 +8362,8 @@ def _layout_process_spiral(
             fill, stroke = _cycling_color_bold(node, theme, index)
         svg, _used_radius = _circle_node(
             node.label, cx=nx, cy=ny, theme=theme, number=str(index + 1), fill=fill, stroke=stroke,
-            min_radius=node_radius, font_size=RING_LABEL_SIZE, detail=node.detail, icon=node.icon,
+            min_radius=node_min_radius(node), font_size=_clamp_node_font_override(node, RING_LABEL_SIZE),
+            detail=node.detail, icon=node.icon, node_id=node.id,
         )
         elements.append(svg)
 

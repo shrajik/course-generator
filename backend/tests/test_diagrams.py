@@ -4438,6 +4438,21 @@ def _decision_diamond_extent(text: str, node_id: str) -> tuple[float, float]:
     raise AssertionError(f"no diagram-box polygon found for node id {node_id!r}")
 
 
+def _circle_radius(text: str, node_id: str) -> float:
+    """Same as `_process_box_rect`, but for a `_circle_node`-drawn
+    `<circle class="diagram-box">` (spiral/ring/cycle_infinity/etc) -
+    returns its own `r` attribute, the radius a per-node width/height
+    override actually drives via spiral's own `node_min_radius`."""
+    root = ET.fromstring(text)
+    for group in root.iter():
+        if _local_name(group.tag) != "g" or group.get("data-node-id") != node_id:
+            continue
+        for circle in group.iter():
+            if _local_name(circle.tag) == "circle" and "diagram-box" in (circle.get("class") or "").split():
+                return float(circle.get("r"))
+    raise AssertionError(f"no diagram-box circle found for node id {node_id!r}")
+
+
 def test_flow_chart_process_box_respects_a_manual_size_override():
     """A real, confirmed new feature: a person drag-resizing one shape in
     the Course Editor (FlowchartEditor.tsx) sets DiagramNode.width/height
@@ -5515,6 +5530,83 @@ def test_flow_chart_chain_style_node_without_an_override_is_pixel_identical_to_b
     b_w, b_h = _process_box_rect(text, "b")
     assert a_w == pytest.approx(b_w, abs=0.5)
     assert a_h == pytest.approx(b_h, abs=0.5)
+
+
+def test_flow_chart_spiral_style_respects_a_manual_size_and_font_override():
+    """spiral (`_layout_process_spiral`): a circle has no independent
+    width/height, so a width OR height override (whichever is set, the
+    larger of the two if both) raises that one node's own min_radius via
+    `node_min_radius` - font_size is independently overridable too, same
+    as every other style."""
+    nodes = [
+        DiagramNode(id="a", label="Step one", width=220.0, font_size=28.0),
+        DiagramNode(id="b", label="Step two"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="spiral")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    from app.render.diagram_renderer import RING_LABEL_SIZE
+
+    assert _node_font_size(text, "a") == pytest.approx(28.0, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(RING_LABEL_SIZE, abs=0.1)
+    assert _circle_radius(text, "a") >= 110.0, "a 220px width override should raise this node's own radius"
+
+
+def test_flow_chart_spiral_style_size_override_is_clamped_to_a_safe_range():
+    """An absurd override must still clamp into
+    [_MIN_SPIRAL_NODE_RADIUS, _MAX_SPIRAL_NODE_RADIUS] for radius, and
+    [_MIN_NODE_FONT_OVERRIDE, _MAX_NODE_FONT_OVERRIDE] for font_size -
+    never a degenerate near-zero or a canvas-dominating radius, and never
+    an unreadably tiny or a label-busting giant font. Calls `_layout_
+    process_spiral` directly (not via `render_diagram_svg`) so this tests
+    ONLY the per-node clamp math, not the separate, already-tested
+    canvas-too-wide safety fallback that `_layout_process_spiral`'s own
+    dispatch call site applies on top of it (a 2-node spiral pushed to
+    _MAX_SPIRAL_NODE_RADIUS legitimately grows wide enough to trip that
+    unrelated safety net, same as `_layout_cycle_infinity`'s)."""
+    from app.render.diagram_renderer import (
+        _MAX_NODE_FONT_OVERRIDE,
+        _MAX_SPIRAL_NODE_RADIUS,
+        _MIN_NODE_FONT_OVERRIDE,
+        _MIN_SPIRAL_NODE_RADIUS,
+        _layout_process_spiral,
+    )
+
+    nodes = [
+        DiagramNode(id="tiny", label="Step one", width=1.0, font_size=1.0),
+        DiagramNode(id="huge", label="Step two", width=5000.0, font_size=5000.0),
+    ]
+    elements, _width, _height = _layout_process_spiral(nodes, theme=TemplateTheme(), top=100.0)
+    text = f'<svg xmlns="http://www.w3.org/2000/svg">{"".join(elements)}</svg>'
+
+    assert _node_font_size(text, "tiny") == pytest.approx(_MIN_NODE_FONT_OVERRIDE, abs=0.1)
+    assert _node_font_size(text, "huge") == pytest.approx(_MAX_NODE_FONT_OVERRIDE, abs=0.1)
+    assert _circle_radius(text, "tiny") >= _MIN_SPIRAL_NODE_RADIUS - 0.1
+    assert _circle_radius(text, "huge") <= _MAX_SPIRAL_NODE_RADIUS + 0.1
+
+
+def test_flow_chart_spiral_style_node_without_an_override_is_pixel_identical_to_before():
+    """Regression guard: a spiral node with no font_size/width/height set
+    anywhere renders at exactly the same auto-fit radius and default font
+    as before this override feature existed."""
+    from app.render.diagram_renderer import RING_LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="a", label="Step one"),
+        DiagramNode(id="b", label="Step two"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="spiral")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "a") == pytest.approx(RING_LABEL_SIZE, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(RING_LABEL_SIZE, abs=0.1)
+    a_r = _circle_radius(text, "a")
+    b_r = _circle_radius(text, "b")
+    assert a_r == pytest.approx(b_r, abs=0.5)
 
 
 def test_concept_map_focal_node_is_chosen_by_real_connectivity_not_declared_level():
