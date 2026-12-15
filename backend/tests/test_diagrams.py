@@ -5609,6 +5609,79 @@ def test_flow_chart_spiral_style_node_without_an_override_is_pixel_identical_to_
     assert a_r == pytest.approx(b_r, abs=0.5)
 
 
+def test_flow_chart_ring_style_respects_a_manual_size_and_font_override():
+    """ring (`_layout_ring_process`, shared with the `cycle` kind): a
+    circle has no independent width/height, so a width OR height override
+    (whichever is set, the larger of the two) raises that one node's own
+    min_radius via node_min_radius - same pattern as spiral's own."""
+    nodes = [
+        DiagramNode(id="a", label="Step one", width=220.0, font_size=28.0),
+        DiagramNode(id="b", label="Step two"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="ring")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    from app.render.diagram_renderer import RING_LABEL_SIZE
+
+    assert _node_font_size(text, "a") == pytest.approx(28.0, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(RING_LABEL_SIZE, abs=0.1)
+    assert _circle_radius(text, "a") >= 110.0, "a 220px width override should raise this node's own radius"
+
+
+def test_flow_chart_ring_style_size_override_is_clamped_to_a_safe_range():
+    """An absurd override must still clamp into
+    [_MIN_RING_NODE_RADIUS, _MAX_RING_NODE_RADIUS] for radius, and
+    [_MIN_NODE_FONT_OVERRIDE, _MAX_NODE_FONT_OVERRIDE] for font_size.
+    Calls `_layout_ring_process` directly (not via `render_diagram_svg`),
+    same isolation reasoning as spiral's own clamp test - a ring's own
+    radius-growth loop legitimately widens the whole canvas once any node
+    is pushed to the radius ceiling, which is an unrelated, already-
+    correct safety concern, not what this test is checking."""
+    from app.render.diagram_renderer import (
+        _MAX_NODE_FONT_OVERRIDE,
+        _MAX_RING_NODE_RADIUS,
+        _MIN_NODE_FONT_OVERRIDE,
+        _MIN_RING_NODE_RADIUS,
+        _layout_ring_process,
+    )
+
+    nodes = [
+        DiagramNode(id="tiny", label="Step one", width=1.0, font_size=1.0),
+        DiagramNode(id="huge", label="Step two", width=5000.0, font_size=5000.0),
+    ]
+    elements, _width, _height = _layout_ring_process(nodes, [], theme=TemplateTheme(), top=100.0)
+    text = f'<svg xmlns="http://www.w3.org/2000/svg">{"".join(elements)}</svg>'
+
+    assert _node_font_size(text, "tiny") == pytest.approx(_MIN_NODE_FONT_OVERRIDE, abs=0.1)
+    assert _node_font_size(text, "huge") == pytest.approx(_MAX_NODE_FONT_OVERRIDE, abs=0.1)
+    assert _circle_radius(text, "tiny") >= _MIN_RING_NODE_RADIUS - 0.1
+    assert _circle_radius(text, "huge") <= _MAX_RING_NODE_RADIUS + 0.1
+
+
+def test_flow_chart_ring_style_node_without_an_override_is_pixel_identical_to_before():
+    """Regression guard: a ring node with no font_size/width/height set
+    anywhere renders at exactly the same auto-fit radius and default font
+    as before this override feature existed."""
+    from app.render.diagram_renderer import RING_LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="a", label="Step one"),
+        DiagramNode(id="b", label="Step two"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="ring")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "a") == pytest.approx(RING_LABEL_SIZE, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(RING_LABEL_SIZE, abs=0.1)
+    a_r = _circle_radius(text, "a")
+    b_r = _circle_radius(text, "b")
+    assert a_r == pytest.approx(b_r, abs=0.5)
+
+
 def test_concept_map_focal_node_is_chosen_by_real_connectivity_not_declared_level():
     """Reproduces the reported bug exactly: the declared level==0 node had
     only 1 real edge while a DIFFERENT node was actually the best-connected

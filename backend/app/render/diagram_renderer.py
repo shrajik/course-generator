@@ -5176,6 +5176,14 @@ def _ring_role_of(node: DiagramNode, *, is_first: bool, is_last: bool, closes_lo
     return "process"
 
 
+#  A circle's own min_radius floor, when a width/height override raises
+# it above the module default (62.0) - see _layout_ring_process's own
+# node_min_radius comment. The ceiling keeps one oversized override from
+# bloating the WHOLE ring's spacing past a sane size.
+_MIN_RING_NODE_RADIUS = 45.0
+_MAX_RING_NODE_RADIUS = 160.0
+
+
 def _layout_ring_process(
     nodes: list[DiagramNode],
     edges: list[DiagramEdge],
@@ -5204,6 +5212,22 @@ def _layout_ring_process(
         return [], CANVAS_WIDTH, 0.0
 
     node_radius = 62.0
+    # A per-node width/height override (editor-only) raises THIS node's
+    # own min_radius floor - the bigger of the two (a circle has no
+    # independent width/height, so whichever the drag touched drives it),
+    # clamped to a safe range - same reasoning/pattern as _layout_process_
+    # spiral's own node_min_radius. font_size does the same via _clamp_
+    # node_font_override. Both must feed into max_node_radius below -
+    # every other node's spacing (neighbour_clearance_radius) depends on
+    # that one shared max, so an override that makes one node bigger than
+    # the module's default 62px must actually widen that shared floor, or
+    # this node could overlap its neighbours.
+    def node_min_radius(node: DiagramNode) -> float:
+        candidates = [v for v in (node.width, node.height) if v is not None]
+        if not candidates:
+            return node_radius
+        return min(_MAX_RING_NODE_RADIUS, max(_MIN_RING_NODE_RADIUS, max(candidates) / 2.0))
+
     # The ring places every node at the SAME radius, so the one real node
     # size that matters for spacing is the LARGEST one any label actually
     # grows to (_circle_node_size, not just min_radius) - sized up front,
@@ -5215,7 +5239,13 @@ def _layout_ring_process(
     # neighbouring circles (and the curved connectors between them)
     # crowded into each other.
     max_node_radius = max(
-        (_circle_node_size(node.label, min_radius=node_radius, font_size=RING_LABEL_SIZE)[1] for node in nodes),
+        (
+            _circle_node_size(
+                node.label, min_radius=node_min_radius(node),
+                font_size=_clamp_node_font_override(node, RING_LABEL_SIZE),
+            )[1]
+            for node in nodes
+        ),
         default=node_radius,
     )
     neighbour_clearance_radius = (
@@ -5292,7 +5322,8 @@ def _layout_ring_process(
             fill, stroke = _node_colors(node, role)
         svg, used_radius = _circle_node(
             node.label, cx=nx, cy=ny, theme=theme, number=str(index + 1),
-            fill=fill, stroke=stroke, min_radius=node_radius, detail=node.detail,
+            fill=fill, stroke=stroke, min_radius=node_min_radius(node), detail=node.detail,
+            font_size=_clamp_node_font_override(node, RING_LABEL_SIZE), node_id=node.id,
         )
         centers.append((nx, ny, used_radius))
         circle_svgs.append(svg)
