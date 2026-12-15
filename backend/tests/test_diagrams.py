@@ -870,6 +870,68 @@ def test_linearize_flow_chart_order_places_a_quick_dead_end_branch_right_after_i
     assert order == ["start", "policy", "denied", "grant", "log", "end"]
 
 
+def test_linearize_flow_chart_order_places_a_shared_join_node_after_every_branch_that_feeds_it():
+    """Client-confirmed complaint, real course audit (an IAM access-control
+    diagram, attached directly in the client's own review doc): unlike the
+    dead-end case above, here BOTH of a decision's branches lead to the
+    SAME shared sink ("Resource" -> "End" on the "Allowed" path, "Access
+    denied" -> "End" on the "Denied" path) - so `branch_weight` legitimately
+    TIES (both branches are exactly 1 hop before the same "End"). The old
+    algorithm's stack-based walk let whichever branch it happened to visit
+    FIRST silently claim "End" (via "Resource" reaching it in one hop),
+    stranding "Access denied" with nothing left to walk into and dropping
+    it at the very END of the column - after "End" itself. Two visible,
+    confirmed symptoms this caused in the rendered diagram: "Authorization
+    -> Access denied" became a long rail spanning past BOTH "Resource" and
+    "End", and "Access denied -> End" had to point backwards (upward) in
+    the column since "End" already sat above it. `_linearize_flow_chart_
+    order` must defer a shared join node (2+ real distinct predecessors)
+    until every branch feeding it has placed its own nodes first, so "End"
+    - the one node every branch converges on - is always last."""
+    from app.render.diagram_renderer import _linearize_flow_chart_order
+
+    nodes = [
+        DiagramNode(id="auth", label="Authentication (credentials + MFA)"),
+        DiagramNode(id="authz", label="Authorization (permissions / policy)"),
+        DiagramNode(id="resource", label="Resource (file, DB row, API)"),
+        DiagramNode(id="denied", label="Access denied"),
+        DiagramNode(id="end", label="End"),
+    ]
+    edges = [
+        DiagramEdge(source="auth", target="authz"),
+        DiagramEdge(source="authz", target="resource", label="Allowed"),
+        DiagramEdge(source="authz", target="denied", label="Denied"),
+        DiagramEdge(source="resource", target="end"),
+        DiagramEdge(source="denied", target="end"),
+    ]
+    order = [n.id for n in _linearize_flow_chart_order(nodes, edges)]
+    assert order == ["auth", "authz", "resource", "denied", "end"]
+
+
+def test_linearize_flow_chart_order_never_drops_a_node_in_a_pathological_all_cycle_spec():
+    """The join-defer fix above (see the test just above) could, in
+    principle, stall forever on a spec with no real entry point ANYWHERE
+    and every join node's own predecessors mutually gating each other (a
+    cycle of 2+ join nodes, each needing the other visited first) - an
+    almost certainly malformed shape no real model output produces, but
+    this function's own explicit contract ("never drops a node") must
+    still hold. A guaranteed-completion pass bypasses the defer once the
+    normal walk is exhausted, so every node is still present exactly
+    once, never silently lost."""
+    from app.render.diagram_renderer import _linearize_flow_chart_order
+
+    nodes = [DiagramNode(id=eid, label=eid) for eid in ("a", "b", "c")]
+    edges = [
+        DiagramEdge(source="a", target="b"),
+        DiagramEdge(source="c", target="b"),
+        DiagramEdge(source="b", target="a"),
+        DiagramEdge(source="b", target="c"),
+    ]
+    order = [n.id for n in _linearize_flow_chart_order(nodes, edges)]
+    assert sorted(order) == ["a", "b", "c"]
+    assert len(order) == 3
+
+
 def test_standard_flowchart_a_decisions_dead_end_branch_never_becomes_a_page_spanning_rail():
     """End-to-end regression for the same bug: forced onto the "standard"
     style (the only one a genuine decision ever uses - see

@@ -6365,9 +6365,21 @@ def _linearize_flow_chart_order(nodes: list[DiagramNode], edges: list[DiagramEdg
     for edge in edges:
         if edge.target in in_degree:
             in_degree[edge.target] += 1
+    # Real (both ends valid - never a dangling/malformed edge) distinct
+    # predecessor NODES per target, by id not by edge count, so two edges
+    # from the same source never look like two separate predecessors. Used
+    # only by the join-node defer below, never by `in_degree` itself (a
+    # malformed edge with no real source must never block a join forever).
+    real_predecessors: dict[str, set[str]] = {}
+    for source_id, source_edges in out_edges.items():
+        for edge in source_edges:
+            real_predecessors.setdefault(edge.target, set()).add(source_id)
 
     visited: set[str] = set()
     order: list[DiagramNode] = []
+
+    def all_predecessors_visited(node_id: str) -> bool:
+        return all(p in visited for p in real_predecessors.get(node_id, ()))
 
     def branch_weight(start_id: str) -> int:
         """A rough forward-reachable node count from `start_id`, used only
@@ -6403,6 +6415,29 @@ def _linearize_flow_chart_order(nodes: list[DiagramNode], edges: list[DiagramEdg
             current = stack.pop()
             if current in visited or current not in by_id:
                 continue
+            # A genuine JOIN node (2+ distinct real predecessors - e.g. an
+            # "Allow" branch and a "Deny" branch both ending at a shared
+            # "End") must never be placed until every branch that feeds it
+            # has already placed its own nodes - otherwise whichever
+            # branch's walk happens to reach it FIRST (an arbitrary detail
+            # of traversal order, not something this diagram's content
+            # actually says) claims it, stranding every OTHER branch's
+            # still-unvisited nodes after it in the column. Two visible,
+            # confirmed symptoms this caused on a real course: the second
+            # branch's own short chain got a long side-rail running past
+            # the join instead of a short one, AND the join's own
+            # consecutive-in-the-spec edge from that second branch (now
+            # pointing BACKWARDS up the column, since the join had already
+            # been placed above it) drew as a side connector aimed at an
+            # earlier node instead of a plain downward arrow. Skipping it
+            # here (never pushing it back) is still safe: the still-
+            # pending branch's own walk pushes this same id again once it
+            # reaches it, and by then that branch is visited too - see the
+            # guaranteed-completion pass below for the only case (a
+            # pathological all-cycle spec with no real entry point at all)
+            # where that re-push can never happen.
+            if len(real_predecessors.get(current, ())) > 1 and not all_predecessors_visited(current):
+                continue
             visited.add(current)
             order.append(by_id[current])
             branches = out_edges.get(current, [])
@@ -6422,6 +6457,18 @@ def _linearize_flow_chart_order(nodes: list[DiagramNode], edges: list[DiagramEdg
     for node in nodes:
         if node.id and node.id not in visited:
             visit(node.id)
+    # Guaranteed-completion safety net: the join defer above can only ever
+    # stall forever on a spec with no real entry point ANYWHERE and every
+    # join node's own predecessors mutually gating each other (every real
+    # edge sits inside a cycle of 2+ join nodes) - a pathological, almost
+    # certainly malformed shape no real course content produces, but this
+    # function's own contract ("never drops a node") must hold regardless.
+    # Appends directly, bypassing the defer, since by this point there is
+    # no well-defined "right" branch order left to compute anyway.
+    for node in nodes:
+        if node.id and node.id not in visited:
+            visited.add(node.id)
+            order.append(node)
     for node in nodes:
         if not node.id:
             order.append(node)
