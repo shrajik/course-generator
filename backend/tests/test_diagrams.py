@@ -1246,6 +1246,82 @@ def test_hierarchy_a_shared_child_with_multiple_parents_never_has_overlapping_la
     assert validate_rendered_svg(svg_bytes, kind="hierarchy") == []
 
 
+def test_node_block_respects_a_manual_font_and_height_override():
+    """_node_block is the shared box-drawing primitive for hierarchy,
+    concept_map, cycle, radial_mindmap, honeycomb, puzzle_pieces,
+    network_mesh, matrix, balance_comparison, converging_arrows and more -
+    fixing it once here covers every one of them. Width is NOT overridable
+    (several callers, e.g. hierarchy's own box_w, share one width across a
+    whole row - see _node_block's own comment); height and font_size are.
+    Unlike step_cards/chain, hierarchy draws each row single-pass (one
+    node at a time, immediately) rather than measuring the whole row
+    first - `row_height = max(row_height, height)` only reserves enough
+    VERTICAL GAP before the next row, it never stretches an untouched
+    sibling's own box to match a taller one in the same row, so this test
+    checks only the overridden node itself, not sibling growth."""
+    nodes = [
+        DiagramNode(id="root", label="Root", level=0),
+        DiagramNode(id="tall", label="Child A", level=1, height=300.0),
+        DiagramNode(id="short", label="Child B", level=1, font_size=28.0),
+    ]
+    edges = [DiagramEdge(source="root", target="tall"), DiagramEdge(source="root", target="short")]
+    spec = DiagramSpec(kind="hierarchy", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="hierarchy") == []
+
+    assert _node_font_size(text, "short") == pytest.approx(28.0, abs=0.1)
+    from app.render.diagram_renderer import LABEL_SIZE
+
+    assert _node_font_size(text, "root") == pytest.approx(LABEL_SIZE, abs=0.1)
+    tall_w, tall_h = _process_box_rect(text, "tall")
+    root_w, _root_h = _process_box_rect(text, "root")
+    assert tall_h == pytest.approx(300.0, abs=0.5)
+    assert tall_w == pytest.approx(root_w, abs=0.5), "width is never overridden by _node_block itself"
+
+
+def test_node_block_height_override_never_shrinks_below_the_content_s_own_need():
+    """A height override smaller than the box's own natural content height
+    must be floored at that natural height - same rule every flow_chart
+    alt style's own height override already has."""
+    nodes = [
+        DiagramNode(id="root", label="Root", level=0),
+        DiagramNode(id="tall_text", label="A fairly long multi-word hierarchy node label", level=1, height=10.0),
+    ]
+    edges = [DiagramEdge(source="root", target="tall_text")]
+    spec = DiagramSpec(kind="hierarchy", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="hierarchy") == []
+    _width, height = _process_box_rect(text, "tall_text")
+    assert height > 50.0, "height override must never shrink the box below what its own text needs"
+
+
+def test_node_block_node_without_an_override_is_pixel_identical_to_before():
+    """Regression guard: a _node_block node with no font_size/height set
+    anywhere renders at exactly the same auto-fit size and default font as
+    before this override feature existed."""
+    from app.render.diagram_renderer import LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="root", label="Root", level=0),
+        DiagramNode(id="a", label="Child A", level=1),
+        DiagramNode(id="b", label="Child B", level=1),
+    ]
+    edges = [DiagramEdge(source="root", target="a"), DiagramEdge(source="root", target="b")]
+    spec = DiagramSpec(kind="hierarchy", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="hierarchy") == []
+
+    assert _node_font_size(text, "a") == pytest.approx(LABEL_SIZE, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(LABEL_SIZE, abs=0.1)
+    a_w, a_h = _process_box_rect(text, "a")
+    b_w, b_h = _process_box_rect(text, "b")
+    assert a_w == pytest.approx(b_w, abs=0.5)
+    assert a_h == pytest.approx(b_h, abs=0.5)
+
+
 # ---------------------------------------------------------------------------
 # `_real_delegation_spec` is the EXACT structure a real API call produced
 # (captured directly, not hand-guessed) for "a manager's delegation decision
@@ -4691,6 +4767,236 @@ def _node_font_size(text: str, node_id: str) -> float:
         if texts:
             return float(texts[0].get("font-size"))
     raise AssertionError(f"no text element found for node id {node_id!r}")
+
+
+def _node_label_fragments(text: str, node_id: str) -> list[str]:
+    """Finds the one `<g class="diagram-node" data-node-id="{node_id}">`
+    group and returns every `<tspan>` text fragment from its LABEL
+    `<text>` element (the one with at least one child `<tspan>` - see
+    `_node_font_size`'s own docstring on why a badge's bare `<text>N</text>`
+    must be skipped). Each returned string is one wrapped LINE of the
+    label; a genuine mid-word character-cut break (the exact "text broke
+    na ho jaise kahin ek jagah likha ho" defect class) shows up here as a
+    word split across two fragments with no space, e.g. ["Engineerin",
+    "g"], whereas a correct wrap always splits ON a word boundary, e.g.
+    ["VP", "Engineering"]."""
+    root = ET.fromstring(text)
+    for group in root.iter():
+        if _local_name(group.tag) != "g" or group.get("data-node-id") != node_id:
+            continue
+        for el in group.iter():
+            if _local_name(el.tag) != "text":
+                continue
+            tspans = [child for child in el if _local_name(child.tag) == "tspan"]
+            if tspans:
+                return [ts.text or "" for ts in tspans]
+    raise AssertionError(f"no label text element found for node id {node_id!r}")
+
+
+def _assert_no_fragment_is_a_mid_word_break(fragments: list[str], original_word: str) -> None:
+    """A correct wrap never splits a single word across two fragments
+    without a hyphen boundary - each fragment must either be a whole word
+    (or several whole words) or end in a hyphen (the normal, accepted
+    typographic convention `_break_long_word`'s own docstring documents).
+    Reassembling all fragments with no separator must not contain the
+    original word broken into two adjacent lowercase-letter-only
+    fragments with no hyphen between them."""
+    for earlier, later in zip(fragments, fragments[1:]):
+        if not earlier or not later:
+            continue
+        if earlier.endswith("-"):
+            continue
+        # A genuine mid-word break leaves the trailing fragment lowercase
+        # and the leading fragment is itself not a complete, separately
+        # spelled word - detect it by checking whether gluing the two
+        # fragments together (no space) reproduces a run of the original
+        # word that neither fragment alone contains as a whole word.
+        glued = earlier.split()[-1] + later.split()[0] if earlier.split() and later.split() else ""
+        if glued and glued in original_word and glued != original_word:
+            assert False, (
+                f"mid-word break detected: fragments {fragments!r} glue back "
+                f"into {glued!r}, a sub-string of the original word "
+                f"{original_word!r} that is neither fragment on its own"
+            )
+
+
+def test_node_block_font_override_never_forces_an_ordinary_word_to_mid_word_break():
+    """The real, confirmed regression this segment's fix addresses: a
+    font_size override alone (no width override) on a _node_block node
+    whose box width is a fixed, shared row constant (hierarchy's own
+    box_w) used to force an ordinary word ("Engineering") that wraps
+    cleanly at the default font size into a raw mid-word character-cut
+    break ("Engineerin"/"g") - confirmed via a real Playwright screenshot
+    during this exact investigation. `_cap_font_override_to_avoid_word_
+    break` must cap the effective font so this never happens, while still
+    growing the font as much as it safely can (never all the way back
+    down to the unscaled default when some growth is still safe)."""
+    nodes = [
+        DiagramNode(id="root", label="CEO", level=0),
+        DiagramNode(id="a", label="VP Engineering", level=1, height=160.0, font_size=24.0),
+        DiagramNode(id="b", label="VP Sales", level=1),
+    ]
+    edges = [DiagramEdge(source="root", target="a"), DiagramEdge(source="root", target="b")]
+    spec = DiagramSpec(kind="hierarchy", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="hierarchy") == []
+
+    fragments = _node_label_fragments(text, "a")
+    _assert_no_fragment_is_a_mid_word_break(fragments, "Engineering")
+    assert "Engineering" in fragments, (
+        f"expected a whole-word 'Engineering' fragment, got {fragments!r}"
+    )
+
+
+def test_node_block_font_override_is_capped_but_never_below_the_default_size():
+    """The safety cap must never push an overridden font size below the
+    kind's own default - a diagram with no override at all is completely
+    unaffected, and a requested override is honoured up to whatever the
+    fixed box width can safely support, never discarded entirely."""
+    from app.render.diagram_renderer import LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="root", label="CEO", level=0),
+        DiagramNode(id="a", label="VP Engineering", level=1, font_size=24.0),
+    ]
+    edges = [DiagramEdge(source="root", target="a")]
+    spec = DiagramSpec(kind="hierarchy", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="hierarchy") == []
+
+    actual = _node_font_size(text, "a")
+    assert actual >= LABEL_SIZE - 0.1, "capped font must never drop below the default"
+    assert actual <= 24.0 + 0.1, "capped font must never exceed the requested override"
+
+
+def test_step_cards_font_override_never_forces_an_ordinary_word_to_mid_word_break():
+    """Same regression class as hierarchy's _node_block, reproduced on
+    step_cards - its card_w is also a fixed, shared-row constant (see
+    _layout_process_step_cards), so it carries the identical risk. Uses a
+    single unbroken word ("Implementation") rather than a two-word label,
+    since step_cards' card_w is wide enough that a two-word label like "VP
+    Engineering" already wraps safely at its own natural word-boundary
+    even at the max font override - confirmed broken with this exact
+    label+override via a direct repro with the cap disabled: ['Implementa',
+    'tion'] at font 24, ['Implemen', 'tation'] at font 32. NOTE: `style_
+    override=` (not `style=`, a non-existent field silently dropped by
+    this schema's own `model_config = _AI` (`extra="ignore"`), which would
+    make this test exercise a RANDOMLY ROTATED style instead of actually
+    testing step_cards at all - a real mistake this exact test first
+    shipped with)."""
+    nodes = [
+        DiagramNode(id="a", label="Plan", detail="Define scope"),
+        DiagramNode(id="b", label="Implementation", detail="Build the feature", font_size=32.0),
+        DiagramNode(id="c", label="Test", detail="Verify behavior"),
+    ]
+    edges = [DiagramEdge(source="a", target="b"), DiagramEdge(source="b", target="c")]
+    spec = DiagramSpec(kind="flow_chart", style_override="step_cards", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    fragments = _node_label_fragments(text, "b")
+    _assert_no_fragment_is_a_mid_word_break(fragments, "Implementation")
+    assert "Implementation" in fragments, (
+        f"expected a whole-word 'Implementation' fragment, got {fragments!r}"
+    )
+
+
+def test_step_cards_card_width_widens_for_an_ordinary_long_word_with_no_override_at_all():
+    """A real, confirmed PRE-EXISTING bug (independent of any font_size
+    override): step_cards' card_w was a flat, content-blind constant
+    (190px) that already force-broke an everyday single word with no
+    override involved at all - "Implementation" (14 characters, a common
+    technical term, not a rare pathological case) rendered as
+    "Implementatio"/"n" at the plain default font. `_widen_fixed_row_
+    width_for_unbreakable_words` is the fix: card_w now grows (uniformly,
+    for the whole row - same convention as height already follows) to fit
+    the longest unbreakable word across every node in the diagram BEFORE
+    per_row/inner_w are derived from it."""
+    nodes = [
+        DiagramNode(id="a", label="Plan", detail="Define scope"),
+        DiagramNode(id="b", label="Implementation", detail="Build the feature"),
+        DiagramNode(id="c", label="Test", detail="Verify behavior"),
+    ]
+    edges = [DiagramEdge(source="a", target="b"), DiagramEdge(source="b", target="c")]
+    spec = DiagramSpec(kind="flow_chart", style_override="step_cards", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    fragments = _node_label_fragments(text, "b")
+    _assert_no_fragment_is_a_mid_word_break(fragments, "Implementation")
+    assert "Implementation" in fragments, (
+        f"expected a whole-word 'Implementation' fragment, got {fragments!r}"
+    )
+
+
+def test_chain_font_override_never_forces_an_ordinary_word_to_mid_word_break():
+    """Same regression class, reproduced on the chain flow_chart style -
+    its block_w is also a fixed, shared-row constant. Same single-word
+    label as step_cards' own test above, for the same reason. NOTE:
+    `style_override=` (not `style=`) - see step_cards' own identical test
+    above for why this distinction matters."""
+    nodes = [
+        DiagramNode(id="a", label="Plan", detail="Define scope"),
+        DiagramNode(id="b", label="Implementation", detail="Build the feature", font_size=32.0),
+        DiagramNode(id="c", label="Test", detail="Verify behavior"),
+    ]
+    edges = [DiagramEdge(source="a", target="b"), DiagramEdge(source="b", target="c")]
+    spec = DiagramSpec(kind="flow_chart", style_override="chain", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    fragments = _node_label_fragments(text, "b")
+    _assert_no_fragment_is_a_mid_word_break(fragments, "Implementation")
+    assert "Implementation" in fragments, (
+        f"expected a whole-word 'Implementation' fragment, got {fragments!r}"
+    )
+
+
+def test_chain_block_width_widens_for_an_ordinary_long_word_with_no_override_at_all():
+    """Same pre-existing-bug-class fix as step_cards' own identical test
+    above, reproduced on chain's block_w."""
+    nodes = [
+        DiagramNode(id="a", label="Plan", detail="Define scope"),
+        DiagramNode(id="b", label="Implementation", detail="Build the feature"),
+        DiagramNode(id="c", label="Test", detail="Verify behavior"),
+    ]
+    edges = [DiagramEdge(source="a", target="b"), DiagramEdge(source="b", target="c")]
+    spec = DiagramSpec(kind="flow_chart", style_override="chain", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    fragments = _node_label_fragments(text, "b")
+    _assert_no_fragment_is_a_mid_word_break(fragments, "Implementation")
+    assert "Implementation" in fragments, (
+        f"expected a whole-word 'Implementation' fragment, got {fragments!r}"
+    )
+
+
+def test_node_block_font_override_with_no_override_is_unaffected_by_the_word_break_cap():
+    """Regression guard: a diagram with no font_size override at all must
+    render at exactly the same default size as before this safety cap
+    existed - the cap only ever engages when node.font_size is set."""
+    from app.render.diagram_renderer import LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="root", label="CEO", level=0),
+        DiagramNode(id="a", label="VP Engineering", level=1),
+    ]
+    edges = [DiagramEdge(source="root", target="a")]
+    spec = DiagramSpec(kind="hierarchy", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="hierarchy") == []
+
+    assert _node_font_size(text, "a") == pytest.approx(LABEL_SIZE, abs=0.1)
+    fragments = _node_label_fragments(text, "a")
+    assert "Engineering" in fragments
 
 
 def test_flow_chart_process_box_respects_a_manual_font_size_override():

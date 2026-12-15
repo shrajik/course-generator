@@ -758,8 +758,6 @@ def _node_block(
     the ordinary numbered `badge` when the node's icon is blank or
     unrecognised, so a diagram never silently loses its step numbering
     just because the model left `icon` empty on one node."""
-    label_size = _scaled_font_size(LABEL_SIZE)
-    detail_size = _scaled_font_size(DETAIL_SIZE)
     has_icon = icon_badge and bool(_ICON_DRAWERS.get(node.icon.strip().lower().replace(" ", "_").replace("-", "_")))
     # UI/UX polish: a real, confirmed inconsistency - when icon_badge=True
     # but this one node's own `icon` keyword didn't resolve (see
@@ -777,6 +775,38 @@ def _node_block(
     reserved_w = (2 * _ICON_BADGE_RADIUS + 14.0) if (has_icon or numbered_icon_circle) else (28.0 if badge else 0.0)
     inner_w = width - 2 * BOX_PADDING - reserved_w
     text_x = x + BOX_PADDING + reserved_w
+
+    # Per-node font_size override (editor-only, never set by the writer) -
+    # same _clamp_node_font_override/ratio-preserving convention every
+    # flow_chart alt style already uses (see _layout_process_ribbon's own
+    # identical comment). This one call site covers every kind that draws
+    # its boxes through _node_block (hierarchy, concept_map, cycle,
+    # radial_mindmap, honeycomb, puzzle_pieces, network_mesh, matrix,
+    # balance_comparison, converging_arrows, and more) at once, rather
+    # than repeating this per kind. A height override is applied as a
+    # floor below (never shrinking below the box's own natural content
+    # need) once that natural height is known - same "grows but never
+    # shrinks" rule every flow_chart alt style's own height override
+    # already follows, for the same reason: none of these callers has a
+    # second shrink-to-fit pass. Width is deliberately NOT read here - it
+    # stays the caller's own parameter, since several callers (hierarchy's
+    # box_w, cycle's box_w, converging_arrows' _STAGE_W) share ONE width
+    # across a whole row/column (see _layout_process_step_cards/_chain's
+    # identical "global width, not overridable" reasoning) - a caller
+    # whose own node positioning is genuinely independent can still honour
+    # node.width itself before choosing what `width=` to pass in here.
+    # _cap_font_override_to_avoid_word_break guards exactly this fixed-
+    # width case: a real, confirmed bug where an override alone broke an
+    # ordinary word ("Engineering") that wrapped cleanly at the default
+    # size, since this box (unlike ribbon/zigzag's own independently-sized
+    # ones) can never grow its width to compensate.
+    node_font = _clamp_node_font_override(node, LABEL_SIZE)
+    node_font = _cap_font_override_to_avoid_word_break(
+        node_font, LABEL_SIZE, label=node.label, detail=node.detail,
+        available_width=inner_w, detail_font_fraction=DETAIL_SIZE / LABEL_SIZE,
+    )
+    label_size = _scaled_font_size(node_font)
+    detail_size = _scaled_font_size(node_font * (DETAIL_SIZE / LABEL_SIZE))
 
     # Colour resolved up front (not after the text, as before) so the label/
     # detail text colour can react to how dark the resolved fill actually is
@@ -896,6 +926,8 @@ def _node_block(
         bottom += detail_h
 
     height = max(bottom - y + BOX_PADDING, 2 * BOX_PADDING + label_size + 6)
+    if node.height is not None:
+        height = max(height, min(_MAX_NODE_OVERRIDE_H, max(_MIN_NODE_OVERRIDE_H, node.height)))
 
     # The tooltip carries the *full* label/detail even when the box itself had
     # to truncate the wrapped text - hovering always reveals everything.
@@ -963,7 +995,8 @@ def _node_block(
     parts.append(label_svg)
     if detail_svg:
         parts.append(detail_svg)
-    group = f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>'
+    node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+    group = f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>'
     return group, height
 
 
@@ -6213,6 +6246,131 @@ def _clamp_node_font_override(node: DiagramNode, default_size: float) -> float:
     return min(_MAX_NODE_FONT_OVERRIDE, max(_MIN_NODE_FONT_OVERRIDE, node.font_size))
 
 
+def _longest_unbreakable_run(text: str) -> int:
+    """Length of the longest piece of `text` that `_break_long_word` could
+    NOT split at a hyphen - i.e. the real "can this ever force a raw
+    character-cut break" unit, since a hyphen-bounded piece (see that
+    function's own docstring: "sign-off" -> "sign-"/"off") is the normal,
+    accepted typographic convention, not the banned mid-word break. Splits
+    every whitespace-delimited word on "-" first, so a long hyphenated
+    compound only counts its longest INDIVIDUAL piece. Returns 0 for empty
+    text (no cap needed)."""
+    best = 0
+    for word in (text or "").split():
+        pieces = word.split("-") if "-" in word else [word]
+        best = max(best, max((len(p) for p in pieces), default=0))
+    return best
+
+
+def _cap_font_override_to_avoid_word_break(
+    node_font: float, default_font: float, *, label: str, detail: str,
+    available_width: float, detail_font_fraction: float,
+) -> float:
+    """Caps an already range-clamped per-node font_size override so it can
+    never force a single word (or hyphen-bounded piece of one - see
+    `_longest_unbreakable_run`'s own docstring) past `available_width`
+    into a raw character-cut break - a real, confirmed bug: a kind whose
+    box width is a shared, non-overridable row/column constant (step_
+    cards/chain's own column, _node_block's callers' own box_w) can never
+    grow that width to compensate for a BIGGER font the way ribbon/
+    zigzag's own independently-sized boxes already do, so an editor font-
+    size override alone turned an ordinary word that wrapped cleanly at
+    the default size (e.g. "Engineering") into a mid-word fragment (e.g.
+    "Engineerin"/"g") - exactly the "text broke na ho jaise kahin ek jagah
+    likha ho" defect class this module has fixed before for ordinary long
+    content (see `_wrap`'s own docstring), now newly reproducible through
+    this feature instead. Never pushes the result below `default_font` -
+    a diagram with no override is completely unaffected by this cap, and
+    a label that already needed a forced break at the plain default size
+    (a rare, pre-existing, pathologically long single word unrelated to
+    this feature - e.g. a 28-character term with no hyphen) is never made
+    WORSE by capping an override below what it already was; it's simply
+    left at its own existing (already broken) behaviour.
+    `detail_font_fraction` is this caller's own detail-size/label-size
+    ratio (e.g. DETAIL_SIZE/LABEL_SIZE, or a style's own equivalent),
+    since detail text scales off the SAME node_font at that fixed ratio."""
+    if node_font <= default_font:
+        return node_font
+    scale = _scaled_font_size(1.0)
+    caps: list[float] = []
+    max_label_unit = _longest_unbreakable_run(label)
+    if max_label_unit > 0:
+        caps.append(available_width / (max_label_unit * _BOLD_RATIO) / scale)
+    max_detail_unit = _longest_unbreakable_run(detail)
+    if max_detail_unit > 0 and detail_font_fraction > 0:
+        caps.append(available_width / (max_detail_unit * _SANS_RATIO) / scale / detail_font_fraction)
+    if not caps:
+        return node_font
+    return min(node_font, max(default_font, min(caps)))
+
+
+# A generous ceiling for _widen_fixed_row_width_for_unbreakable_words below
+# - well under CANVAS_WIDTH (880) so even a single-card row never crowds
+# the page margins, but wide enough for any realistic long technical term
+# (e.g. a 20-character word at the max font override) to fit on its own
+# line without forcing a break.
+_MAX_FIXED_ROW_CARD_W = 460.0
+
+
+def _widen_fixed_row_width_for_unbreakable_words(
+    nodes: list[DiagramNode], *, default_width: float, default_font: float,
+    label_font_fraction: float = 1.0, detail_font_fraction: float, padding: float,
+) -> float:
+    """Returns the GLOBAL row width (>= `default_width`) needed so that no
+    node's own longest unbreakable word/hyphen-piece (see
+    `_longest_unbreakable_run`'s own docstring) is ever forced into a raw
+    mid-word character-cut break at ITS OWN resolved font (`_clamp_node_
+    font_override`, uncapped) - the fixed-shared-width counterpart of
+    `_circle_node_size`'s own "widen width_budget, don't force-break"
+    rule, for a style (step_cards/chain) whose width is one constant
+    decided BEFORE any individual card/block is drawn, so it can never
+    auto-fit per node the way `_ideal_process_box_size` does.
+
+    A real, confirmed bug this fixes: an ordinary single word with no
+    spaces ("Implementation", 14 characters - an everyday technical term,
+    not a rare pathological case) already force-broke into "Implementatio"
+    / "n" at step_cards'/chain's own fixed default width, with NO font
+    override involved at all - `_cap_font_override_to_avoid_word_break`
+    alone (which only ever caps an override back down to the default, and
+    only engages when node.font_size is set) could never have fixed this,
+    since the break already happened at the plain default font.
+
+    `label_font_fraction`/`detail_font_fraction` are this style's own
+    label/detail font ratios relative to `default_font` (1.0 for the
+    label itself, the detail/label size ratio for the detail line, since
+    detail always scales off the same resolved node_font). Capped at
+    `_MAX_FIXED_ROW_CARD_W` so one absurdly long, hyphen-free term (a
+    rare, pathological case) can't blow the row out to the point the
+    layout looks broken in a different way - `_cap_font_override_to_
+    avoid_word_break` (still applied afterwards at each node's own
+    resolved font against the now-possibly-wider `inner_w`) remains the
+    final backstop for whatever this ceiling itself can't accommodate.
+
+    Adds one whole extra character of width margin (`+1` below) on top of
+    the exact arithmetic width a run of this length needs - `_wrap` itself
+    computes `chars_per_line = int(width / (font_size * ratio))`, an
+    integer FLOOR, so an exact (zero-margin) width is not reliably enough:
+    `_BOLD_RATIO`'s own floating-point value (`0.56 * 1.12 ==
+    0.6272000000000001`, not an exact `0.6272`) can make a "just enough"
+    width floor to one character short - a real, confirmed case ("Imple-
+    mentation", 14 characters, needs exactly 14 at font 18 with zero
+    margin) still broke as "Implementatio"/"n" before this margin was
+    added, purely from that sub-pixel rounding, with no change in word,
+    font or style at all."""
+    needed = default_width
+    for node in nodes:
+        node_font = _clamp_node_font_override(node, default_font)
+        label_unit = _longest_unbreakable_run(node.label)
+        if label_unit > 0:
+            scaled_label_font = _scaled_font_size(node_font * label_font_fraction)
+            needed = max(needed, (label_unit + 1) * scaled_label_font * _BOLD_RATIO + padding)
+        detail_unit = _longest_unbreakable_run(node.detail)
+        if detail_unit > 0:
+            scaled_detail_font = _scaled_font_size(node_font * detail_font_fraction)
+            needed = max(needed, (detail_unit + 1) * scaled_detail_font * _SANS_RATIO + padding)
+    return min(_MAX_FIXED_ROW_CARD_W, needed)
+
+
 def _draw_process_box(
     node: DiagramNode, *, cx: float, cy: float, width: float, height: float, theme: TemplateTheme,
     colors: tuple[str, str], base_size: float = STANDARD_FLOWCHART_LABEL_SIZE,
@@ -7168,14 +7326,23 @@ def _layout_process_ribbon(
         # width is clamped to this style's OWN natural range rather than
         # flow_chart's generic one.
         node_font = _clamp_node_font_override(node, LABEL_SIZE)
-        label_size = _scaled_font_size(node_font)
-        detail_size = _scaled_font_size(node_font * (DETAIL_SIZE / LABEL_SIZE))
         bar_w = (
             ideal_bar_w if node.width is None
             else min(ideal_bar_w, max(_MIN_RIBBON_BAR_W, node.width))
         )
         text_x = bar_x + _RIBBON_TEXT_PAD
         text_w = bar_w - _RIBBON_NOTCH - _RIBBON_TEXT_PAD - 16.0
+        # A width override can shrink bar_w down to _MIN_RIBBON_BAR_W, and
+        # even the default ideal_bar_w is still a fixed value (not label-
+        # measured) - same fixed-width risk step_cards/chain's own
+        # identical guard documents, just with more headroom at the
+        # default width.
+        node_font = _cap_font_override_to_avoid_word_break(
+            node_font, LABEL_SIZE, label=node.label, detail=node.detail,
+            available_width=text_w, detail_font_fraction=DETAIL_SIZE / LABEL_SIZE,
+        )
+        label_size = _scaled_font_size(node_font)
+        detail_size = _scaled_font_size(node_font * (DETAIL_SIZE / LABEL_SIZE))
         label_lines = _wrap(node.label, font_size=label_size, width=text_w, max_lines=999, bold=True) or ["—"]
         detail_lines = _wrap(node.detail, font_size=detail_size, width=text_w, max_lines=999)
         text_h = len(label_lines) * label_size * LINE_HEIGHT
@@ -7324,7 +7491,16 @@ def _layout_process_step_cards(
     if count == 0:
         return [], 0.0
 
-    card_w = _STEP_CARD_W
+    # Widened BEFORE per_row/inner_w are derived from it when some node's
+    # own longest unbreakable word would otherwise force a mid-word break
+    # at this fixed, shared-row width - see _widen_fixed_row_width_for_
+    # unbreakable_words's own docstring for the real, confirmed case
+    # (an everyday word like "Implementation") this guards, independent of
+    # any font_size override.
+    card_w = _widen_fixed_row_width_for_unbreakable_words(
+        nodes, default_width=_STEP_CARD_W, default_font=_STEP_CARD_LABEL_SIZE,
+        detail_font_fraction=_STEP_CARD_DETAIL_SIZE / _STEP_CARD_LABEL_SIZE, padding=32.0,
+    )
     inner_w = card_w - 32.0
     gap_x, gap_y = _STEP_CARD_GAP_X, _STEP_CARD_GAP_Y * gap_scale
     per_row = max(1, min(count, int((CANVAS_WIDTH - 2 * MARGIN + gap_x) // (card_w + gap_x))))
@@ -7346,6 +7522,15 @@ def _layout_process_step_cards(
     card_fonts: list[tuple[float, float]] = []  # (label_size, detail_size) per node
     for node in nodes:
         node_font = _clamp_node_font_override(node, _STEP_CARD_LABEL_SIZE)
+        # Width is fixed (card_w, above) and never overridable, so an
+        # unchecked font override alone can force an ordinary word into a
+        # mid-word break the way ribbon/zigzag's own independently-sized
+        # boxes never can - see _cap_font_override_to_avoid_word_break's
+        # own docstring for the real, confirmed case this guards.
+        node_font = _cap_font_override_to_avoid_word_break(
+            node_font, _STEP_CARD_LABEL_SIZE, label=node.label, detail=node.detail,
+            available_width=inner_w, detail_font_fraction=_STEP_CARD_DETAIL_SIZE / _STEP_CARD_LABEL_SIZE,
+        )
         label_size = _scaled_font_size(node_font)
         detail_size = _scaled_font_size(node_font * (_STEP_CARD_DETAIL_SIZE / _STEP_CARD_LABEL_SIZE))
         card_fonts.append((label_size, detail_size))
@@ -7549,13 +7734,20 @@ def _layout_process_zigzag(
             card_fill, stroke = _cycling_color_bold(node, theme, index)
         label_color, detail_color = _readable_text_colors(card_fill, theme)
         node_font = _clamp_node_font_override(node, _ZIGZAG_LABEL_SIZE)
-        label_size = _scaled_font_size(node_font)
-        detail_size = _scaled_font_size(node_font * (_ZIGZAG_DETAIL_SIZE / _ZIGZAG_LABEL_SIZE))
         card_w = (
             _ZIGZAG_CARD_W if node.width is None
             else min(max_card_w, max(_MIN_ZIGZAG_CARD_W, node.width))
         )
         inner_w = card_w - 36.0
+        # A font_size override alone (no width override) leaves card_w at
+        # its fixed default - same fixed-width risk step_cards/chain's own
+        # identical guard documents, just with more headroom here.
+        node_font = _cap_font_override_to_avoid_word_break(
+            node_font, _ZIGZAG_LABEL_SIZE, label=node.label, detail=node.detail,
+            available_width=inner_w, detail_font_fraction=_ZIGZAG_DETAIL_SIZE / _ZIGZAG_LABEL_SIZE,
+        )
+        label_size = _scaled_font_size(node_font)
+        detail_size = _scaled_font_size(node_font * (_ZIGZAG_DETAIL_SIZE / _ZIGZAG_LABEL_SIZE))
         label_lines = _wrap(node.label, font_size=label_size, width=inner_w, max_lines=999, bold=True) or ["—"]
         detail_lines = _wrap(node.detail, font_size=detail_size, width=inner_w, max_lines=999)
         text_h = len(label_lines) * label_size * LINE_HEIGHT
@@ -7697,9 +7889,19 @@ def _layout_process_banner(
     rows: list[tuple[list[str], list[str], float, float, float]] = []
     for index, node in enumerate(nodes):
         node_font = _clamp_node_font_override(node, _BANNER_LABEL_SIZE)
+        heading = f"{index + 1:02d}  {node.label.strip() or '—'}"
+        # Width is fixed (band_w, above) and never overridable - this
+        # style's own column is wide enough (full-bleed, unlike step_
+        # cards/chain's narrow grid column) that an ordinary word is
+        # unlikely to ever hit this in practice, but the same guard still
+        # applies defensively, same reasoning as every other fixed-width
+        # style's own identical comment.
+        node_font = _cap_font_override_to_avoid_word_break(
+            node_font, _BANNER_LABEL_SIZE, label=heading, detail=node.detail,
+            available_width=text_w, detail_font_fraction=_BANNER_DETAIL_SIZE / _BANNER_LABEL_SIZE,
+        )
         label_size = _scaled_font_size(node_font)
         detail_size = _scaled_font_size(node_font * (_BANNER_DETAIL_SIZE / _BANNER_LABEL_SIZE))
-        heading = f"{index + 1:02d}  {node.label.strip() or '—'}"
         label_lines = _wrap(heading, font_size=label_size, width=text_w, max_lines=999, bold=True)
         detail_lines = _wrap(node.detail, font_size=detail_size, width=text_w, max_lines=999)
         text_h = len(label_lines) * label_size * LINE_HEIGHT
@@ -7839,6 +8041,16 @@ def _layout_process_scurve(
     cards: list[tuple[list[str], list[str], float, float, float]] = []
     for node in nodes:
         node_font = _clamp_node_font_override(node, _SCURVE_LABEL_SIZE)
+        # Width is fixed (card_w, above) and never overridable - this
+        # style's own column is wide enough (full-bleed, unlike step_
+        # cards/chain's narrow grid column) that an ordinary word is
+        # unlikely to ever hit this in practice, but the same guard still
+        # applies defensively, same reasoning as every other fixed-width
+        # style's own identical comment.
+        node_font = _cap_font_override_to_avoid_word_break(
+            node_font, _SCURVE_LABEL_SIZE, label=node.label, detail=node.detail,
+            available_width=text_w, detail_font_fraction=_SCURVE_DETAIL_SIZE / _SCURVE_LABEL_SIZE,
+        )
         label_size = _scaled_font_size(node_font)
         detail_size = _scaled_font_size(node_font * (_SCURVE_DETAIL_SIZE / _SCURVE_LABEL_SIZE))
         label_lines = _wrap(node.label, font_size=label_size, width=text_w, max_lines=999, bold=True) or ["—"]
@@ -8027,7 +8239,16 @@ def _layout_process_chain(
     if count == 0:
         return [], 0.0
 
-    block_w = _CHAIN_BLOCK_W
+    # Widened BEFORE per_row/inner_w are derived from it when some node's
+    # own longest unbreakable word would otherwise force a mid-word break
+    # at this fixed, shared-row width - see _widen_fixed_row_width_for_
+    # unbreakable_words's own docstring for the real, confirmed case
+    # (an everyday word like "Implementation") this guards, independent of
+    # any font_size override.
+    block_w = _widen_fixed_row_width_for_unbreakable_words(
+        nodes, default_width=_CHAIN_BLOCK_W, default_font=_CHAIN_LABEL_SIZE,
+        detail_font_fraction=_CHAIN_DETAIL_SIZE / _CHAIN_LABEL_SIZE, padding=28.0,
+    )
     inner_w = block_w - 28.0
     gap_x = _CHAIN_GAP_X
     gap_y = _CHAIN_GAP_Y * gap_scale
@@ -8045,6 +8266,15 @@ def _layout_process_chain(
     block_fonts: list[tuple[float, float]] = []
     for node in nodes:
         node_font = _clamp_node_font_override(node, _CHAIN_LABEL_SIZE)
+        # Width is fixed (block_w, above) and never overridable, so an
+        # unchecked font override alone can force an ordinary word into a
+        # mid-word break the way ribbon/zigzag's own independently-sized
+        # boxes never can - see _cap_font_override_to_avoid_word_break's
+        # own docstring for the real, confirmed case this guards.
+        node_font = _cap_font_override_to_avoid_word_break(
+            node_font, _CHAIN_LABEL_SIZE, label=node.label, detail=node.detail,
+            available_width=inner_w, detail_font_fraction=_CHAIN_DETAIL_SIZE / _CHAIN_LABEL_SIZE,
+        )
         label_size = _scaled_font_size(node_font)
         detail_size = _scaled_font_size(node_font * (_CHAIN_DETAIL_SIZE / _CHAIN_LABEL_SIZE))
         block_fonts.append((label_size, detail_size))
