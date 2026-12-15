@@ -6304,6 +6304,35 @@ def _cap_font_override_to_avoid_word_break(
     return min(node_font, max(default_font, min(caps)))
 
 
+def _card_font_override(
+    node: DiagramNode, default_font: float, *, detail_font_fraction: float, available_width: float,
+) -> tuple[float, float]:
+    """(label_font, detail_font), post `_scaled_font_size` - the per-card
+    counterpart of `_node_block`'s own font_size-override handling (see its
+    docstring at the top of this module's `_node_block`), for every kind
+    whose node is its own standalone card drawn directly (kanban_board,
+    sipoc_diagram, chain_links, bowtie_diagram, acronym_breakdown,
+    staircase_process, bridge_process) rather than through `_node_block`
+    itself - one shared call site instead of duplicating the clamp +
+    word-break-cap pair at each kind's own card-drawing loop."""
+    node_font = _clamp_node_font_override(node, default_font)
+    node_font = _cap_font_override_to_avoid_word_break(
+        node_font, default_font, label=node.label, detail=node.detail,
+        available_width=available_width, detail_font_fraction=detail_font_fraction,
+    )
+    return _scaled_font_size(node_font), _scaled_font_size(node_font * detail_font_fraction)
+
+
+def _card_height_override(node: DiagramNode, natural_height: float) -> float:
+    """Height floor from `DiagramNode.height` (editor-only override) -
+    the per-card counterpart of `_node_block`'s own "grows but never
+    shrinks" height-override rule, for the same non-`_node_block` kinds
+    `_card_font_override` above covers."""
+    if node.height is None:
+        return natural_height
+    return max(natural_height, min(_MAX_NODE_OVERRIDE_H, max(_MIN_NODE_OVERRIDE_H, node.height)))
+
+
 # A generous ceiling for _widen_fixed_row_width_for_unbreakable_words below
 # - well under CANVAS_WIDTH (880) so even a single-card row never crowds
 # the page margins, but wide enough for any realistic long technical term
@@ -12593,7 +12622,18 @@ def _layout_staircase_process(
     for index, node in enumerate(nodes):
         fill, stroke = _cycling_color_bold(node, theme, index)
         label_color, _detail_color = _readable_text_colors(fill, theme)
-        cy = y + _STAIRCASE_BAR_H / 2
+        # Per-node font_size/height override (editor-only "Shape text
+        # size"/drag controls) - unlike _node_block's own raw `_wrap`,
+        # `_fit_boxed_text` below already has its own safe shrink-to-fit
+        # floor, so the font override just feeds it as a bigger starting
+        # point rather than needing `_cap_font_override_to_avoid_word_
+        # break`'s own separate guard. bar_h floors at _STAIRCASE_BAR_H,
+        # same "grows but never shrinks" rule every other override in this
+        # module follows - each bar stacks independently (`y +=` below), so
+        # growing one doesn't disturb its siblings' own heights.
+        label_font = _clamp_node_font_override(node, STAIRCASE_LABEL_SIZE)
+        bar_h = _card_height_override(node, _STAIRCASE_BAR_H)
+        cy = y + bar_h / 2
         badge_cx = MARGIN + _STAIRCASE_BADGE_R
         elements.append(
             f'<circle cx="{badge_cx:.1f}" cy="{cy:.1f}" r="{_STAIRCASE_BADGE_R:.1f}" '
@@ -12611,19 +12651,19 @@ def _layout_staircase_process(
         # wrap budget (same technique _circle_node_size/
         # _layout_chevron_process already use) until the line count fits.
         label = node.label.strip() or "—"
-        max_fit_lines = max(int((_STAIRCASE_BAR_H * 0.75) // (STAIRCASE_LABEL_SIZE * LINE_HEIGHT)), 1)
+        max_fit_lines = max(int((bar_h * 0.75) // (label_font * LINE_HEIGHT)), 1)
         width_budget = _STAIRCASE_BASE_W - 30.0
         # No longest-word floor needed here: this sizing loop only decides
         # the bar's own WIDTH - the label is actually drawn via
         # `_fit_boxed_text` below, which already has its own correct "never
         # accept a mid-word break until min_size is reached" safeguard, so a
         # narrow bar here just means a smaller (not broken) drawn font.
-        lines = _wrap(label, font_size=STAIRCASE_LABEL_SIZE, width=width_budget, max_lines=999, bold=True)
+        lines = _wrap(label, font_size=label_font, width=width_budget, max_lines=999, bold=True)
         while len(lines) > max_fit_lines and width_budget < 2000.0:
             width_budget += 60.0
-            lines = _wrap(label, font_size=STAIRCASE_LABEL_SIZE, width=width_budget, max_lines=999, bold=True)
+            lines = _wrap(label, font_size=label_font, width=width_budget, max_lines=999, bold=True)
         longest = max((len(line) for line in lines), default=0)
-        text_needed_w = longest * STAIRCASE_LABEL_SIZE * _BOLD_RATIO + 30.0
+        text_needed_w = longest * label_font * _BOLD_RATIO + 30.0
         bar_w = max(_STAIRCASE_BASE_W + index * _STAIRCASE_STEP_W, text_needed_w)
 
         tooltip = node.label.strip()
@@ -12631,19 +12671,20 @@ def _layout_staircase_process(
             tooltip = f"{tooltip} — {node.detail.strip()}" if tooltip else node.detail.strip()
         parts = [f"<title>{escape(tooltip)}</title>"] if tooltip else []
         parts.append(
-            f'<rect class="diagram-box" x="{x0:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{_STAIRCASE_BAR_H:.1f}" '
+            f'<rect class="diagram-box" x="{x0:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{bar_h:.1f}" '
             f'rx="8" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
         )
         parts.append(
             _fit_boxed_text(
-                x0 + bar_w / 2, cy, node.label, width=bar_w - 20.0, height=_STAIRCASE_BAR_H * 0.75,
-                color=label_color, theme=theme, base_size=STAIRCASE_LABEL_SIZE, min_size=10.0,
+                x0 + bar_w / 2, cy, node.label, width=bar_w - 20.0, height=bar_h * 0.75,
+                color=label_color, theme=theme, base_size=label_font, min_size=10.0,
             )
         )
-        elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+        node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+        elements.append(f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>')
         key_entries.append((str(index + 1), node.label, node.detail))
         max_right = max(max_right, x0 + bar_w)
-        y += _STAIRCASE_BAR_H + _STAIRCASE_GAP
+        y += bar_h + _STAIRCASE_GAP
 
     bottom = y - _STAIRCASE_GAP
     canvas_w = max(CANVAS_WIDTH, max_right + MARGIN)
@@ -12724,8 +12765,6 @@ def _layout_staircase_cubes(
     canvas_w = max(CANVAS_WIDTH, MARGIN + cascade_steps * _CUBE_DX + s + d + 420.0)
     band_x = MARGIN + cascade_steps * _CUBE_DX + s + d + _CUBE_BAND_GAP_X
     band_w = canvas_w - band_x - MARGIN
-    label_size = _scaled_font_size(_CUBE_BAND_LABEL_SIZE)
-    detail_size = _scaled_font_size(_CUBE_BAND_DETAIL_SIZE)
 
     elements: list[str] = []
     y = top + d
@@ -12736,12 +12775,24 @@ def _layout_staircase_cubes(
         fill = stroke
         top_fill, side_fill = _shade(fill, toward_black=0.1), _shade(fill, toward_black=0.3)
 
+        # Per-node font_size/height override (editor-only controls) - same
+        # _card_font_override/_card_height_override convention
+        # kanban_board/sipoc_diagram/staircase_process's own "bars" style
+        # already use, since each cube's own TEXT BAND (not the fixed-size
+        # cube itself - its isometric faces stay this kind's own
+        # consistent size, only the row it sits in grows) stacks
+        # independently via `y += row_h` below.
+        label_size, detail_size = _card_font_override(
+            node, _CUBE_BAND_LABEL_SIZE, detail_font_fraction=_CUBE_BAND_DETAIL_SIZE / _CUBE_BAND_LABEL_SIZE,
+            available_width=band_w,
+        )
         label_lines = _wrap(node.label, font_size=label_size, width=band_w, max_lines=999, bold=True) or ["—"]
         detail_lines = _wrap(node.detail, font_size=detail_size, width=band_w, max_lines=999)
         text_h = len(label_lines) * label_size * LINE_HEIGHT
         if detail_lines:
             text_h += 6.0 + len(detail_lines) * detail_size * LINE_HEIGHT
         row_h = max(s + d, text_h + 24.0)
+        row_h = _card_height_override(node, row_h)
 
         tooltip = node.label.strip()
         if node.detail.strip():
@@ -12787,7 +12838,8 @@ def _layout_staircase_cubes(
                 weight=400, color=theme.muted_color, font_family=theme.font_family, anchor="start",
             )
             parts.append(detail_svg)
-        elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+        node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+        elements.append(f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>')
         y += row_h
 
     return elements, canvas_w, (y - top)
@@ -18230,8 +18282,7 @@ def _layout_kanban_board(
 
     total_w = CANVAS_WIDTH - 2 * MARGIN
     col_w = max((total_w - _KANBAN_COL_GAP * (len(columns) - 1)) / len(columns), 150.0)
-    title_size = _scaled_font_size(_KANBAN_TITLE_SIZE)
-    detail_size = _scaled_font_size(_KANBAN_DETAIL_SIZE)
+    title_size = _scaled_font_size(_KANBAN_TITLE_SIZE)  # column header only
     card_w = col_w - 2 * _KANBAN_CARD_PAD
 
     elements: list[str] = []
@@ -18260,16 +18311,25 @@ def _layout_kanban_board(
         )
         y = body_top
         for card_index, card in enumerate(cards):
-            label_lines = _wrap(card.label, font_size=title_size, width=card_w - 2 * _KANBAN_CARD_PAD, max_lines=999, bold=True)
+            # Per-card font_size override (editor-only "Shape text size"
+            # stepper) - same _card_font_override convention every other
+            # standalone-card kind below now shares, since this card isn't
+            # drawn through _node_block itself.
+            card_title_size, card_detail_size = _card_font_override(
+                card, _KANBAN_TITLE_SIZE, detail_font_fraction=_KANBAN_DETAIL_SIZE / _KANBAN_TITLE_SIZE,
+                available_width=card_w - 2 * _KANBAN_CARD_PAD,
+            )
+            label_lines = _wrap(card.label, font_size=card_title_size, width=card_w - 2 * _KANBAN_CARD_PAD, max_lines=999, bold=True)
             detail_lines = (
-                _wrap(card.detail, font_size=detail_size, width=card_w - 2 * _KANBAN_CARD_PAD, max_lines=999)
+                _wrap(card.detail, font_size=card_detail_size, width=card_w - 2 * _KANBAN_CARD_PAD, max_lines=999)
                 if card.detail.strip() else []
             )
             card_h = (
-                len(label_lines) * title_size * LINE_HEIGHT
-                + (len(detail_lines) * detail_size * LINE_HEIGHT + 6.0 if detail_lines else 0.0)
+                len(label_lines) * card_title_size * LINE_HEIGHT
+                + (len(detail_lines) * card_detail_size * LINE_HEIGHT + 6.0 if detail_lines else 0.0)
                 + 2 * _KANBAN_CARD_PAD
             )
+            card_h = _card_height_override(card, card_h)
             tooltip = card.label.strip()
             if card.detail.strip():
                 tooltip = f"{tooltip} — {card.detail.strip()}"
@@ -18284,17 +18344,18 @@ def _layout_kanban_board(
                 f'fill="{fill}"/>'
             )
             label_svg, label_h = _text(
-                cx + _KANBAN_CARD_PAD * 2, y + _KANBAN_CARD_PAD + title_size * 0.85, label_lines,
-                font_size=title_size, weight=700, color=theme.text_color, font_family=theme.font_family, anchor="start",
+                cx + _KANBAN_CARD_PAD * 2, y + _KANBAN_CARD_PAD + card_title_size * 0.85, label_lines,
+                font_size=card_title_size, weight=700, color=theme.text_color, font_family=theme.font_family, anchor="start",
             )
             parts.append(label_svg)
             if detail_lines:
                 detail_svg, _ = _text(
-                    cx + _KANBAN_CARD_PAD * 2, y + _KANBAN_CARD_PAD + label_h + 6.0 + detail_size * 0.85, detail_lines,
-                    font_size=detail_size, weight=400, color=theme.muted_color, font_family=theme.font_family, anchor="start",
+                    cx + _KANBAN_CARD_PAD * 2, y + _KANBAN_CARD_PAD + label_h + 6.0 + card_detail_size * 0.85, detail_lines,
+                    font_size=card_detail_size, weight=400, color=theme.muted_color, font_family=theme.font_family, anchor="start",
                 )
                 parts.append(detail_svg)
-            elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+            node_id_attr = f' data-node-id="{escape(card.id)}"' if card.id else ""
+            elements.append(f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>')
             y += card_h + _KANBAN_CARD_GAP
         max_col_bottom = max(max_col_bottom, y - (_KANBAN_CARD_GAP if cards else 0.0))
 
@@ -18400,8 +18461,13 @@ def _layout_sipoc_diagram(
             )
             y += card_h + _SIPOC_CARD_GAP
         for item in stage_items:
-            label_lines = _wrap(item.label, font_size=title_size, width=card_w - 2 * _SIPOC_TEXT_INSET, max_lines=999, bold=True)
-            card_h = len(label_lines) * title_size * LINE_HEIGHT + 2 * _SIPOC_CARD_PAD
+            item_title_size, _item_detail_size = _card_font_override(
+                item, _SIPOC_TITLE_SIZE, detail_font_fraction=0.0,
+                available_width=card_w - 2 * _SIPOC_TEXT_INSET,
+            )
+            label_lines = _wrap(item.label, font_size=item_title_size, width=card_w - 2 * _SIPOC_TEXT_INSET, max_lines=999, bold=True)
+            card_h = len(label_lines) * item_title_size * LINE_HEIGHT + 2 * _SIPOC_CARD_PAD
+            card_h = _card_height_override(item, card_h)
             tooltip = item.label.strip()
             if item.detail.strip():
                 tooltip = f"{tooltip} — {item.detail.strip()}"
@@ -18411,11 +18477,12 @@ def _layout_sipoc_diagram(
                 f'height="{card_h:.1f}" rx="8" fill="{fill}" stroke="{stroke}" stroke-width="1.5"/>'
             )
             label_svg, _ = _text(
-                cx + col_w / 2, y + _SIPOC_CARD_PAD + title_size * 0.85, label_lines, font_size=title_size,
+                cx + col_w / 2, y + _SIPOC_CARD_PAD + item_title_size * 0.85, label_lines, font_size=item_title_size,
                 weight=700, color="#ffffff", font_family=theme.font_family, anchor="middle",
             )
             parts.append(label_svg)
-            elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+            node_id_attr = f' data-node-id="{escape(item.id)}"' if item.id else ""
+            elements.append(f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>')
             y += card_h + _SIPOC_CARD_GAP
         max_bottom = max(max_bottom, y - _SIPOC_CARD_GAP)
 

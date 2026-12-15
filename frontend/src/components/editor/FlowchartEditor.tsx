@@ -63,6 +63,19 @@ const NODE_FONT_RESIZE_SUPPORTED_KINDS = new Set([
   "vertical", "cycle", "flow_network", "architecture_diagram",
   "feedback_loop_process", "input_process_output", "stage_gate_process",
   "converging_arrows",
+  // Standalone-card kinds (not drawn through _node_block itself, but given
+  // the same font_size/height-floor override via the diagram_renderer.py
+  // _card_font_override/_card_height_override pair) - each one confirmed to
+  // genuinely stack its own cards independently (a vertical column/band, not
+  // one shared row/arc geometry), the same prerequisite every kind above
+  // already has to meet before a control is offered for it. kanban_board/
+  // sipoc_diagram cards stack within their own column; staircase_process
+  // covers BOTH of its own visual styles (the "bars" kind draws, and the
+  // "cubes" kind's own text band) since the style a given diagram gets is
+  // chosen by a content hash the editor has no say over - a control that
+  // only worked for one of the two would silently do nothing for the
+  // other half of real staircase_process diagrams.
+  "kanban_board", "sipoc_diagram", "staircase_process",
 ]);
 /** Mirrors diagram_renderer.py's own `_MIN_NODE_FONT_OVERRIDE`/
  * `_MAX_NODE_FONT_OVERRIDE` - purely for clamping the numeric input's

@@ -27,6 +27,8 @@ from app.render.diagram_renderer import (
     _SHADOW_FILTER_ID,
     _cycling_color,
     _cycling_color_bold,
+    _layout_staircase_cubes,
+    _layout_staircase_process,
     _readable_text_colors,
     _relative_luminance,
     render_diagram_svg,
@@ -10899,6 +10901,76 @@ def test_staircase_process_never_truncates_a_long_step_label_with_an_ellipsis():
     assert "…" not in svg_bytes.decode("utf-8")
 
 
+def test_staircase_process_bar_honours_font_size_and_height_override():
+    theme = TemplateTheme()
+
+    def render(font_size=None, height=None):
+        nodes = [
+            DiagramNode(id="n0", label="Awareness", font_size=font_size, height=height),
+            DiagramNode(id="n1", label="Containerizationability"),
+        ]
+        elements, _canvas_w, _total_h = _layout_staircase_process(nodes, theme=theme, top=40.0)
+        return "".join(elements)
+
+    base_text = render()
+    override_text = render(font_size=28.0, height=200.0)
+
+    def node_group(text, node_id):
+        match = re.search(rf'data-node-id="{node_id}"[^>]*>(.*?)</g>', text, re.S)
+        assert match, f"no data-node-id={node_id!r} wrapper found"
+        return match.group(1)
+
+    base_height = re.search(r'<rect class="diagram-box"[^>]*height="([\d.]+)"', node_group(base_text, "n0"))
+    override_height = re.search(r'<rect class="diagram-box"[^>]*height="([\d.]+)"', node_group(override_text, "n0"))
+    assert float(override_height.group(1)) >= 200.0
+    assert float(override_height.group(1)) > float(base_height.group(1))
+
+    base_size = re.search(r'font-size="([\d.]+)"', node_group(base_text, "n0"))
+    override_size = re.search(r'font-size="([\d.]+)"', node_group(override_text, "n0"))
+    assert float(override_size.group(1)) > float(base_size.group(1))
+
+    # A sibling bar with NO override, carrying an ordinary long word with
+    # no hyphen, must still never be forced to mid-word break.
+    n1_fragments = re.findall(r'<tspan[^>]*>([^<]*)</tspan>', node_group(override_text, "n1"))
+    assert "Containerizationability" in n1_fragments
+
+
+def test_staircase_cubes_band_honours_font_size_and_height_override():
+    theme = TemplateTheme()
+
+    def render(font_size=None, height=None):
+        nodes = [
+            DiagramNode(id="n0", label="Awareness", font_size=font_size, height=height),
+            DiagramNode(id="n1", label="Containerizationability"),
+        ]
+        elements, _canvas_w, _total_h = _layout_staircase_cubes(nodes, theme=theme, top=40.0)
+        return "".join(elements)
+
+    base_text = render()
+    override_text = render(font_size=28.0, height=200.0)
+
+    def node_group(text, node_id):
+        match = re.search(rf'data-node-id="{node_id}"[^>]*>(.*?)</g>', text, re.S)
+        assert match, f"no data-node-id={node_id!r} wrapper found"
+        return match.group(1)
+
+    # font-size order inside the group is [cube letter (fixed), label,
+    # (detail)] - the letter's own size never changes with this override,
+    # only the label's (index 1) does.
+    base_sizes = re.findall(r'font-size="([\d.]+)"', node_group(base_text, "n0"))
+    override_sizes = re.findall(r'font-size="([\d.]+)"', node_group(override_text, "n0"))
+    assert base_sizes[0] == override_sizes[0]  # the cube's own letter is unaffected
+    assert float(override_sizes[1]) > float(base_sizes[1])
+
+    base_box = re.search(r'<rect class="diagram-box"[^>]*height="([\d.]+)"', node_group(base_text, "n0"))
+    override_box = re.search(r'<rect class="diagram-box"[^>]*height="([\d.]+)"', node_group(override_text, "n0"))
+    assert float(override_box.group(1)) >= 198.0  # row_h floor (200.0), minus this kind's own 1px top/bottom inset
+    assert float(override_box.group(1)) > float(base_box.group(1))
+
+    n1_fragments = re.findall(r'<tspan[^>]*>([^<]*)</tspan>', node_group(override_text, "n1"))
+    assert "Containerizationability" in n1_fragments
+
+
 def test_staircase_process_is_a_sequential_kind_with_the_14_node_ceiling():
     from app.schemas.diagram import SEQUENTIAL_KINDS, max_nodes_for
 
@@ -13944,6 +14016,40 @@ def test_kanban_board_full_sample_has_no_rendering_issues():
         assert validate_rendered_svg(svg_bytes, kind="kanban_board") == []
 
 
+def test_kanban_board_card_honours_font_size_and_height_override_without_breaking_a_word():
+    theme = load_template("technical").theme
+
+    def render(font_size=None, height=None):
+        nodes = [
+            DiagramNode(id="n0", label="Design review", detail="Check accessibility", lane="To Do",
+                        font_size=font_size, height=height),
+            DiagramNode(id="n1", label="Implementation", detail="Containerizationability", lane="To Do"),
+        ]
+        spec = DiagramSpec(kind="kanban_board", title="Sprint Board", nodes=nodes)
+        svg_bytes, _w, _h = render_diagram_svg(spec, theme)
+        return svg_bytes.decode("utf-8")
+
+    base_text = render()
+    override_text = render(font_size=28.0, height=300.0)
+
+    def node_group(text, node_id):
+        match = re.search(rf'data-node-id="{node_id}"[^>]*>(.*?)</g>', text, re.S)
+        assert match, f"no data-node-id={node_id!r} wrapper found"
+        return match.group(1)
+
+    base_sizes = re.findall(r'font-size="([\d.]+)"', node_group(base_text, "n0"))
+    override_sizes = re.findall(r'font-size="([\d.]+)"', node_group(override_text, "n0"))
+    assert float(override_sizes[0]) > float(base_sizes[0])
+
+    override_height = re.search(r'<rect class="diagram-box"[^>]*height="([\d.]+)"', node_group(override_text, "n0"))
+    assert float(override_height.group(1)) >= 300.0
+
+    # A sibling card with NO override, carrying an ordinary long word with
+    # no hyphen, must still never be forced to mid-word break.
+    n1_fragments = re.findall(r'<tspan[^>]*>([^<]*)</tspan>', node_group(override_text, "n1"))
+    assert "Containerizationability" in n1_fragments
+
+
 # ---------------------------------------------------------------------------
 # sipoc_diagram
 # ---------------------------------------------------------------------------
@@ -13968,6 +14074,34 @@ def test_sipoc_diagram_full_sample_has_no_rendering_issues():
         spec = DiagramSpec(kind="sipoc_diagram", title="Order Fulfillment", nodes=nodes)
         svg_bytes, _w, _h = render_diagram_svg(spec, theme)
         assert validate_rendered_svg(svg_bytes, kind="sipoc_diagram") == []
+
+
+def test_sipoc_diagram_card_honours_font_size_and_height_override():
+    theme = load_template("technical").theme
+
+    def render(font_size=None, height=None):
+        nodes = [
+            DiagramNode(id="n0", label="Raw materials", lane="Inputs", font_size=font_size, height=height),
+            DiagramNode(id="n1", label="Vendor", lane="Suppliers"),
+        ]
+        spec = DiagramSpec(kind="sipoc_diagram", title="Order Fulfillment", nodes=nodes)
+        svg_bytes, _w, _h = render_diagram_svg(spec, theme)
+        return svg_bytes.decode("utf-8")
+
+    base_text = render()
+    override_text = render(font_size=28.0, height=200.0)
+
+    def node_group(text, node_id):
+        match = re.search(rf'data-node-id="{node_id}"[^>]*>(.*?)</g>', text, re.S)
+        assert match, f"no data-node-id={node_id!r} wrapper found"
+        return match.group(1)
+
+    base_size = re.search(r'font-size="([\d.]+)"', node_group(base_text, "n0"))
+    override_size = re.search(r'font-size="([\d.]+)"', node_group(override_text, "n0"))
+    assert float(override_size.group(1)) > float(base_size.group(1))
+
+    override_height = re.search(r'<rect class="diagram-box"[^>]*height="([\d.]+)"', node_group(override_text, "n0"))
+    assert float(override_height.group(1)) >= 200.0
 
 
 # ---------------------------------------------------------------------------
