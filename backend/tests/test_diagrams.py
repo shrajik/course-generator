@@ -10526,6 +10526,52 @@ def test_honeycomb_label_scale_grows_the_hex_proportionally_not_just_the_font():
         assert validate_rendered_svg(svg, kind="honeycomb") == []
 
 
+def test_flow_chart_process_box_widens_with_label_scale_instead_of_breaking_mid_word():
+    """Real, confirmed bug from a real course's IAM diagram ("Fig. 1: Access
+    request flow: identity -> authentication -> authorization", rendered at
+    `label_scale=1.5`, the editor's "Extra large" text-size control): the
+    node "Principal (user or service)" force-broke its own first word mid-
+    character into "Principa"/"l (user/or/service)". Root cause: unlike
+    honeycomb's `hex_r` (see test_honeycomb_label_scale_grows_the_hex_
+    proportionally_not_just_the_font, the identical bug class fixed earlier
+    this session), `_layout_flow_chart`'s own `_ideal_process_width` sized
+    every "process" box from the raw, UNSCALED `LABEL_SIZE`/`DETAIL_SIZE`
+    constants, never the actually-drawn scaled font - and `_draw_process_box`
+    passes `base_size == min_size` (no shrink-to-fit fallback: the box is
+    supposed to already be wide enough), so a bigger font with an unchanged
+    box left `_fit_boxed_text` no choice but its own last-resort character
+    cut. This is the exact real label and the exact real label_scale."""
+    theme = load_template("technical").theme
+    nodes = [
+        DiagramNode(id="n1", label="Start", role="start"),
+        DiagramNode(id="n2", label="Principal (user or service)"),
+        DiagramNode(id="n3", label="Identity", detail="Lookup profile and attributes"),
+        DiagramNode(id="n4", label="Authentication (credentials + MFA)", detail="MFA reduces risk"),
+        DiagramNode(id="n5", label="Authorization (permissions / policy)", detail="Least privilege"),
+    ]
+    edges = [
+        DiagramEdge(source="n1", target="n2"),
+        DiagramEdge(source="n2", target="n3"),
+        DiagramEdge(source="n3", target="n4"),
+        DiagramEdge(source="n4", target="n5"),
+    ]
+    spec = DiagramSpec(
+        kind="diagram", diagram_kind="flow_chart", title="Fig. 1: Access request flow",
+        nodes=nodes, edges=edges, label_scale=1.5,
+    )
+    svg, w, h = render_diagram_svg(spec, theme)
+    assert validate_rendered_svg(svg, kind="flow_chart") == []
+    by_label = _honeycomb_node_tspans(svg.decode("utf-8"))
+    for node in nodes:
+        rendered = "".join(by_label[node.label])
+        for word in node.label.split():
+            assert word in rendered, f"{word!r} missing/split in {node.label!r}: {by_label[node.label]!r}"
+    # "Principal" specifically must never appear as a split fragment - the
+    # exact real symptom ("Principa"/"l").
+    principal_tspans = by_label["Principal (user or service)"]
+    assert "Principal" in " ".join(principal_tspans), principal_tspans
+
+
 def test_honeycomb_a_long_word_inside_an_ordinary_phrase_never_force_breaks():
     """Real, confirmed bug distinct from the ellipsis-truncation case above:
     a cluster where every one of several ordinary (not pathologically long)

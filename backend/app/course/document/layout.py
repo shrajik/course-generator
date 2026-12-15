@@ -349,8 +349,27 @@ def image_box_height(block: Block, *, width_hint: float | None = None) -> float:
     # width squeezed back down by the small-photo cap/shrink floor below -
     # defeating the point of the wider canvas. Treated as a diagram here too.
     if kind == "diagram" or (block.content.get("illustration_style") or "") == "textbook":
-        return min(height, MAX_DIAGRAM_IMAGE_HEIGHT)
-    return min(height, MAX_IMAGE_HEIGHT)
+        auto_capped = min(height, MAX_DIAGRAM_IMAGE_HEIGHT)
+    else:
+        auto_capped = min(height, MAX_IMAGE_HEIGHT)
+    # A real, confirmed bug: the editor lets a person drag/type this block
+    # taller (PropertiesPanel's Height field, or the canvas resize handle),
+    # writing the new number straight to `block.layout.height` - but BOTH
+    # the PDF export (html_renderer.py calls this same function) and the
+    # editor canvas itself (style.ts's `imageBoxHeight`, deliberately
+    # mirroring this formula) threw that choice away by recomputing height
+    # from width*aspect fresh every time, re-clamped at the small cap above.
+    # A deliberate resize must survive, the same way it already does for
+    # every other block type. `layout.height` is the FULL reserved block -
+    # picture + caption + padding, built by estimate_height's own IMAGE
+    # branch as `image_box_height(...) + caption + 2*pad + 8` - so recover
+    # just the picture's share of it the same way that formula built it up,
+    # and only let it OVERRIDE the cap, never shrink below it (a document
+    # that has never been resized keeps today's exact numbers).
+    is_intro = (block.content.get("illustration_style") or "") == "section_intro"
+    caption = 0.0 if is_intro else caption_height(block)
+    requested = float(block.layout.height or 0.0) - caption - 2 * pad - 8
+    return max(auto_capped, requested)
 
 
 # A page's remaining space below this (px) isn't worth shrinking an image

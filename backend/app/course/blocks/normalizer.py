@@ -72,25 +72,36 @@ def _strip_fake_citation_tags(value: Any) -> Any:
 # alone is not a guarantee (see `_strip_fake_citation_tags` above for the
 # same principle applied to a different defect) - this is the enforcement
 # backstop, applied at the same single chokepoint every heading's text
-# passes through before becoming persisted content.
+# passes through before becoming persisted content. Client-confirmed
+# convention (real feedback on a delivered course: "Heading casing is not
+# right"): Title Case, not sentence case - every "major" word capitalized,
+# a small set of short articles/conjunctions/prepositions kept lowercase
+# (the classic "titlecase" convention most style guides and word processors
+# already use), the first and last word of each clause always capitalized
+# regardless.
 #
-# The approach: lowercase every word except the first word of the heading
-# (and the first word after a ": " clause label, e.g. "Quiz: Quick polarity
-# checks") - UNLESS the model's own original text already signals the word
-# is a proper noun/acronym/technical term: ALL-CAPS ("SQL", "DNA"), internal
-# mixed case ("NoSQL", "iPhone"), a small curated list of demonyms/months/
-# days ("French", "January") that English grammar always capitalizes, the
-# single-letter pronoun "I", or a capitalized word immediately following a
-# preserved demonym/month/day (so "French Revolution" stays "French
-# Revolution", not "French revolution").
-#
-# Known, accepted limitation (same one Word's and Google Docs' own built-in
-# "Sentence case" tools have): a standalone proper name with none of those
-# signals (e.g. a person's or place's name used on its own, "Newton") will
-# still be lowercased - there is no proper-noun dictionary or NLP model
-# here, and guessing which bare capitalized word is a real name vs. just
-# Title-Case heading styling is not reliably decidable from the text alone.
+# The approach: capitalize every word of the heading except a small,
+# well-known list of short function words (`_SMALL_WORDS` - "and", "of",
+# "the", "in"...), which stay lowercase UNLESS they open or close the
+# heading (or a ": " clause, e.g. "Quiz: Quick polarity checks" -> "Quiz:
+# Quick Polarity Checks") - UNLESS the model's own original text already
+# signals the word is a proper noun/acronym/technical term: ALL-CAPS ("SQL",
+# "DNA"), internal mixed case ("NoSQL", "iPhone"), a small curated list of
+# demonyms/months/days ("French", "January") that English grammar always
+# capitalizes, the single-letter pronoun "I", or a capitalized word
+# immediately following a preserved demonym/month/day (so "French
+# Revolution" stays "French Revolution", never lowercased mid-phrase).
 _HEADING_WORD_RE = re.compile(r"[A-Za-z]+")
+
+# The classic short-function-word list most "Title Case" tools (and most
+# style guides) lowercase unless the word opens or closes the title/clause -
+# articles, coordinating conjunctions, and a handful of short prepositions.
+_SMALL_WORDS = frozenset(
+    {
+        "a", "an", "and", "as", "at", "but", "by", "en", "for", "if", "in",
+        "nor", "of", "on", "or", "the", "to", "v", "via", "vs",
+    }
+)
 
 _HEADING_CASE_ALLOWLIST = frozenset(
     {
@@ -126,31 +137,45 @@ def _heading_word_preserve_reason(word: str) -> str | None:
     return None
 
 
-def to_sentence_case_heading(text: str) -> str:
-    """Rewrite a heading's text to Sentence case - see the module comment
-    above `_HEADING_WORD_RE` for the full rule and its accepted limitation."""
+def to_title_case_heading(text: str) -> str:
+    """Rewrite a heading's text to Title Case - see the module comment above
+    `_HEADING_WORD_RE` for the full rule and its accepted limitation."""
     if not text:
         return text
+    matches = list(_HEADING_WORD_RE.finditer(text))
+    if not matches:
+        return text
+    # A word starts a new clause if it's the heading's very first word, or
+    # the text right before it ends with a ": " label (e.g. "Quiz: Quick").
+    clause_starts = [
+        i == 0 or bool(re.search(r":\s*$", text[(matches[i - 1].end() if i else 0) : match.start()]))
+        for i, match in enumerate(matches)
+    ]
+    # A word ends its clause if the NEXT word starts a new one, or it's the
+    # heading's very last word - Title Case always capitalizes a clause's
+    # first and last word, small-word or not ("What To Look For").
+    clause_ends = [
+        i == len(matches) - 1 or clause_starts[i + 1] for i in range(len(matches))
+    ]
+
     out: list[str] = []
     pos = 0
-    first_word = True
     prev_reason: str | None = None
-    for match in _HEADING_WORD_RE.finditer(text):
+    for i, match in enumerate(matches):
         out.append(text[pos : match.start()])
         word = match.group()
-        clause_start = first_word or bool(re.search(r":\s*$", text[pos : match.start()]))
+        force_cap = clause_starts[i] or clause_ends[i]
         reason = _heading_word_preserve_reason(word)
         if reason is None and prev_reason == "allowlist" and word[:1].isupper():
             reason = "chained"
         if reason is not None:
-            piece = word[0].upper() + word[1:] if clause_start and word[0].islower() else word
-        elif clause_start:
-            piece = word[0].upper() + word[1:].lower()
-        else:
+            piece = word[0].upper() + word[1:] if force_cap and word[0].islower() else word
+        elif not force_cap and word.lower() in _SMALL_WORDS:
             piece = word.lower()
+        else:
+            piece = word[0].upper() + word[1:].lower()
         out.append(piece)
         prev_reason = reason
-        first_word = False
         pos = match.end()
     out.append(text[pos:])
     return "".join(out)
@@ -176,7 +201,7 @@ def _draft_to_content(draft: DraftBlock) -> dict[str, Any]:
 
     if t is BlockType.HEADING:
         return {
-            "text": to_sentence_case_heading(_first(draft.text, draft.title)),
+            "text": to_title_case_heading(_first(draft.text, draft.title)),
             "level": draft.level or 2,
         }
 

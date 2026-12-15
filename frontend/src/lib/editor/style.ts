@@ -121,6 +121,22 @@ export function imageGenerationFailed(block: Block): boolean {
   );
 }
 
+/** Rough wrap estimate for a caption below an image box - mirrors the
+ * backend's own `caption_height` closely enough for the live canvas (the
+ * PDF export is the pixel-accurate source of truth; this only decides how
+ * much of a manually-grown block's height counts as the picture vs the
+ * caption below it - see imageBoxHeight's own resize-override comment). */
+function estimatedCaptionHeight(block: Block): number {
+  const captionText = typeof block.content.caption === "string" ? block.content.caption : "";
+  if (!captionText) return 0;
+  const padding = block.style.padding ?? 0;
+  const width = Math.max(1, (block.layout.width || 666) - 2 * padding);
+  const fontSize = 12.5;
+  const charsPerLine = Math.max(1, Math.floor(width / (fontSize * 0.55)));
+  const lines = Math.max(1, Math.ceil(captionText.length / charsPerLine));
+  return lines * fontSize * 1.45 + 8;
+}
+
 export function imageBoxHeight(block: Block): number {
   if (imageGenerationFailed(block)) return MISSING_IMAGE_HEIGHT;
   const padding = block.style.padding ?? 0;
@@ -134,9 +150,26 @@ export function imageBoxHeight(block: Block): number {
   const height = width * aspect;
   const kind = String(block.content.kind ?? "");
   if (UNCAPPED_IMAGE_KINDS.has(kind)) return height;
+  const illustrationStyle = String(block.content.illustration_style ?? "");
   // A diagram is structured content at a readable size, not a decorative
   // thumbnail: capping it like one drew it tiny inside a box the layout had
   // reserved far taller, leaving hundreds of pixels of blank page.
-  if (kind === "diagram") return Math.min(height, MAX_DIAGRAM_IMAGE_HEIGHT);
-  return Math.min(height, MAX_IMAGE_HEIGHT);
+  const autoCapped =
+    kind === "diagram" || illustrationStyle === "textbook"
+      ? Math.min(height, MAX_DIAGRAM_IMAGE_HEIGHT)
+      : Math.min(height, MAX_IMAGE_HEIGHT);
+  // A real, confirmed bug: dragging this block's resize handle, or typing a
+  // new number into the Position & Size panel's Height field, writes
+  // straight to `block.layout.height` - but this function used to discard
+  // that every time, recomputing a fresh width*aspect value re-clamped at
+  // the small cap above, so the block only ever grew "a little" no matter
+  // how far it was dragged. `layout.height` is the FULL block - picture +
+  // caption + padding (mirrors the backend's own `estimate_height` IMAGE
+  // branch) - so recover just the picture's share of it, and only let that
+  // OVERRIDE the cap, never shrink below it (an untouched block keeps
+  // today's exact numbers). Mirrors backend `image_box_height` exactly.
+  const isIntro = illustrationStyle === "section_intro";
+  const caption = isIntro ? 0 : estimatedCaptionHeight(block);
+  const requested = (block.layout.height || 0) - caption - 2 * padding - 8;
+  return Math.max(autoCapped, requested);
 }

@@ -12,7 +12,7 @@ from app.course.blocks.normalizer import (
     draft_to_content,
     move_learning_objectives_next_to_intro,
     tag_section_intro_illustrations,
-    to_sentence_case_heading,
+    to_title_case_heading,
 )
 from app.schemas.blocks import BlockType
 from app.schemas.document import Block, BlockMeta
@@ -272,59 +272,65 @@ def test_a_real_artifact_citation_tag_survives_the_same_filter():
     assert "[A14.1]" in content["text"]
 
 
-# Real, confirmed production inconsistency: a DB scan of generated courses
-# found a genuine mix of Title Case and sentence case across headings,
-# including directly-contradictory siblings ("Quiz: Quick Polarity Checks"
-# vs "Quiz: Scope, use and verification"). `to_sentence_case_heading` is the
+# Real, confirmed client feedback on a delivered course ("Heading casing is
+# not right" - the writer had produced sentence case; Title Case is the
+# required convention): a DB scan of generated courses earlier also found a
+# genuine mix of Title Case and sentence case across headings, including
+# directly-contradictory siblings ("Quiz: Quick Polarity Checks" vs "Quiz:
+# Scope, use and verification"). `to_title_case_heading` is the
 # deterministic enforcement backstop; the three mangling-risk examples below
 # (DNA/SQL+NoSQL/French Revolution) are the ones a correct implementation
 # must never corrupt.
-class TestToSentenceCaseHeading:
-    def test_title_case_heading_becomes_sentence_case(self):
-        assert to_sentence_case_heading("Fundamental Concepts and Scale") == (
-            "Fundamental concepts and scale"
+class TestToTitleCaseHeading:
+    def test_small_words_stay_lowercase_mid_heading(self):
+        assert to_title_case_heading("Fundamental Concepts and Scale") == (
+            "Fundamental Concepts and Scale"
         )
 
-    def test_a_colon_introduced_clause_gets_its_own_capital(self):
-        assert to_sentence_case_heading("Quiz: Quick Polarity Checks") == "Quiz: Quick polarity checks"
-        assert to_sentence_case_heading("Quiz: Scope, use and verification") == (
-            "Quiz: Scope, use and verification"
+    def test_a_colon_introduced_clause_gets_its_own_capitalised_first_and_last_word(self):
+        assert to_title_case_heading("Quiz: Quick Polarity Checks") == "Quiz: Quick Polarity Checks"
+        assert to_title_case_heading("Quiz: Scope, use and verification") == (
+            "Quiz: Scope, Use and Verification"
         )
 
     def test_an_acronym_is_never_lowercased(self):
-        assert to_sentence_case_heading("DNA Replication") == "DNA replication"
+        assert to_title_case_heading("DNA Replication") == "DNA Replication"
 
     def test_an_acronym_does_not_force_the_next_word_to_stay_capitalized(self):
         """An acronym is a mechanical (ALL-CAPS) signal, not a proper-noun-
-        phrase signal - unlike the allowlist-chaining case below, the word
-        right after an acronym should still lowercase normally."""
-        assert to_sentence_case_heading("SQL and NoSQL") == "SQL and NoSQL"
+        phrase signal - unlike the allowlist-chaining case below, the small
+        word right after an acronym still lowercases normally when it isn't
+        the heading's own first/last word."""
+        assert to_title_case_heading("SQL and NoSQL") == "SQL and NoSQL"
 
     def test_mixed_internal_case_word_is_preserved(self):
-        assert to_sentence_case_heading("Building With NoSQL Databases") == (
-            "Building with NoSQL databases"
+        assert to_title_case_heading("Building With NoSQL Databases") == (
+            "Building With NoSQL Databases"
         )
 
     def test_a_demonym_and_its_proper_noun_phrase_survive_together(self):
-        assert to_sentence_case_heading("The French Revolution Explained") == (
-            "The French Revolution explained"
+        assert to_title_case_heading("The French Revolution Explained") == (
+            "The French Revolution Explained"
         )
-        assert to_sentence_case_heading("Topics in the French Revolution") == (
+        assert to_title_case_heading("Topics in the French Revolution") == (
             "Topics in the French Revolution"
         )
 
-    def test_a_word_with_no_other_signal_is_left_alone_when_already_lowercase(self):
-        assert to_sentence_case_heading("Visualising scale and growth over time") == (
-            "Visualising scale and growth over time"
+    def test_an_ordinary_word_is_capitalised_even_when_already_lowercase(self):
+        assert to_title_case_heading("Visualising scale and growth over time") == (
+            "Visualising Scale and Growth Over Time"
         )
 
-    def test_empty_and_none_like_input_is_returned_unchanged(self):
-        assert to_sentence_case_heading("") == ""
+    def test_the_first_and_last_word_are_always_capitalised_even_if_small(self):
+        assert to_title_case_heading("what to look for") == "What to Look For"
 
-    def test_heading_block_content_is_sentence_cased_end_to_end(self):
-        draft = DraftBlock(type=BlockType.HEADING, text="Introduction To Budgeting", level=2)
+    def test_empty_and_none_like_input_is_returned_unchanged(self):
+        assert to_title_case_heading("") == ""
+
+    def test_heading_block_content_is_title_cased_end_to_end(self):
+        draft = DraftBlock(type=BlockType.HEADING, text="introduction to budgeting", level=2)
         content = draft_to_content(draft)
-        assert content["text"] == "Introduction to budgeting"
+        assert content["text"] == "Introduction to Budgeting"
 
 
 # --- apply_learning_approach_placement: deterministic structural reorder ----

@@ -70,6 +70,15 @@ Hard rules that override anything else:
   statement without a fabricated number.
 - Respect the Do's and Don'ts exactly. A Don't is a prohibition, not a preference.
 - Write for the stated target audience, at their level, in their vocabulary.
+- Define a technical or key term directly, in formal professional prose, the
+  first time it appears - e.g. "Identity is defined as the person or
+  application that is requesting access," not a rhetorical question the
+  reader must infer the answer to (avoid phrasing like "Identity answers the
+  question 'who or what is acting?'"). A real, confirmed client complaint on
+  a shipped course flagged exactly this pattern as insufficiently formal.
+  This governs the definition sentence itself, not the chapter's broader
+  tone - it does not override an explicitly requested conversational/Q&A
+  learning approach used elsewhere in the same chapter.
 - Output valid JSON only, matching the requested schema. No prose outside the JSON.
 """
 
@@ -649,11 +658,11 @@ How to produce blocks:
 - Return an ordered list of blocks. The first block must be a `heading` (level 1)
   containing the chapter title.
 - Every heading (the chapter title and every in-chapter section heading) uses
-  Sentence case, not Title Case: capitalize only the first word (and the first
-  word after a ": " label, e.g. "Quiz: Quick polarity checks") - leave every
-  other word lowercase unless it is a real proper noun, acronym, or technical
-  term that is always capitalized on its own merits (e.g. "DNA replication",
-  "SQL and NoSQL", "French Revolution" - not "Fundamental Concepts And Scale").
+  Title Case: capitalize every major word (and the first word of a ": " label
+  and of the clause after it, e.g. "Quiz: Quick Polarity Checks"), but keep
+  short articles/conjunctions/prepositions ("a", "an", "and", "of", "the",
+  "in"...) lowercase unless they open or close the heading - e.g. "Topics in
+  the French Revolution", "Fundamental Concepts and Scale".
 - Use only the allowed block types. Set `section_key` on every block to the
   template section it belongs to.
 - Include every REQUIRED template section. Include optional sections only when

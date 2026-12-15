@@ -3269,10 +3269,27 @@ def _layout_flow_chart(
     # diagram to fit a single outlier.
     _MIN_PROCESS_W = 240.0
     _MAX_PROCESS_W = 420.0
+    # DiagramSpec.label_scale (the editor's "increase text size" control -
+    # see `_label_scale_ctx`'s own docstring). A real, confirmed bug: this
+    # width formula used to read the raw LABEL_SIZE/DETAIL_SIZE constants,
+    # never the scaled font `_draw_process_box` (via `_fit_boxed_text`)
+    # actually draws - so picking "Extra large" grew the font but never
+    # the box, and since `_draw_process_box` passes
+    # `base_size == min_size` (no shrink-to-fit fallback, by design: the
+    # box is supposed to already be wide enough), `_fit_boxed_text` had no
+    # choice left but its own last-resort mid-word character cut once a
+    # single word like "Principal" no longer fit the now-too-narrow box -
+    # a real reported case ("Principa"/"l (user/or/service)"). The
+    # min/max clamp below scales the same way, or a label long enough to
+    # hit `_MAX_PROCESS_W` would still be clamped back to the UNSCALED
+    # ceiling and hit the identical bug.
+    _label_scale = _label_scale_ctx.get()
 
     def _ideal_process_width(node: DiagramNode) -> float:
-        label_w = len(node.label.strip()) * LABEL_SIZE * _BOLD_RATIO
-        detail_w = len(node.detail.strip()) * DETAIL_SIZE * _SANS_RATIO if node.detail.strip() else 0.0
+        label_size = _scaled_font_size(LABEL_SIZE)
+        detail_size = _scaled_font_size(DETAIL_SIZE)
+        label_w = len(node.label.strip()) * label_size * _BOLD_RATIO
+        detail_w = len(node.detail.strip()) * detail_size * _SANS_RATIO if node.detail.strip() else 0.0
         return max(label_w, detail_w) + 2 * BOX_PADDING
 
     # >= 12px effective post-scale (see LABEL_SIZE's own comment for the
@@ -3291,21 +3308,28 @@ def _layout_flow_chart(
         # height * 0.5) - a rhombus is only that wide/tall at its own
         # horizontal/vertical midline - so size the diamond so a 2-line
         # wrap at _DIAMOND_LABEL_SIZE fits inside that half-box without
-        # _fit_boxed_text ever needing to shrink or truncate it.
+        # _fit_boxed_text ever needing to shrink or truncate it. Scaled by
+        # `_label_scale` the same way `_ideal_process_width` just above is -
+        # see that function's own comment on the mid-word-break bug this
+        # avoids for a decision diamond's label too.
         label = node.label.strip() or "?"
-        lines = _wrap(label, font_size=_DIAMOND_LABEL_SIZE, width=260.0, max_lines=2, bold=True) or [label]
+        font_size = _scaled_font_size(_DIAMOND_LABEL_SIZE)
+        lines = _wrap(label, font_size=font_size, width=260.0 * _label_scale, max_lines=2, bold=True) or [label]
         longest = max(len(line) for line in lines)
-        line_w = longest * _DIAMOND_LABEL_SIZE * _BOLD_RATIO
-        text_h = len(lines) * _DIAMOND_LABEL_SIZE * LINE_HEIGHT
-        width = max(_MIN_DECISION_W, min(_MAX_DECISION_W, (line_w + 24.0) / 0.5))
-        height = max(_MIN_DECISION_H, (text_h + 24.0) / 0.5)
+        line_w = longest * font_size * _BOLD_RATIO
+        text_h = len(lines) * font_size * LINE_HEIGHT
+        width = max(_MIN_DECISION_W * _label_scale, min(_MAX_DECISION_W * _label_scale, (line_w + 24.0) / 0.5))
+        height = max(_MIN_DECISION_H * _label_scale, (text_h + 24.0) / 0.5)
         return width, height
 
     process_ids = [nid for nid in by_id if role_of(nid) == "process"]
     process_w = (
-        max(_MIN_PROCESS_W, min(_MAX_PROCESS_W, max(_ideal_process_width(by_id[nid]) for nid in process_ids)))
+        max(
+            _MIN_PROCESS_W * _label_scale,
+            min(_MAX_PROCESS_W * _label_scale, max(_ideal_process_width(by_id[nid]) for nid in process_ids)),
+        )
         if process_ids
-        else _MIN_PROCESS_W
+        else _MIN_PROCESS_W * _label_scale
     )
     decision_sizes: dict[str, tuple[float, float]] = {
         nid: _ideal_decision_size(by_id[nid]) for nid in by_id if role_of(nid) == "decision"

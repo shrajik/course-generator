@@ -84,9 +84,9 @@ def test_build_document_renders_a_sources_page_from_persisted_research(storage):
     pep8_source = next(s for s in document.meta.sources if s.url == "https://peps.python.org/pep-0008/")
     assert pep8_source.chapter_ids == ["chapter_2"]
 
-    # Rendered form: a real page with a "Sources & further reading" heading
+    # Rendered form: a real page with a "Sources & Further Reading" heading
     # (course-sources follow-up: renamed from the plain "Sources" this test
-    # originally asserted; later recased to sentence case) and both URLs,
+    # originally asserted; later recased to Title Case) and both URLs,
     # placed after every chapter content page.
     sources_blocks = [
         block
@@ -95,7 +95,7 @@ def test_build_document_renders_a_sources_page_from_persisted_research(storage):
         if block.meta.section_key == SOURCES_SECTION_KEY
     ]
     assert any(
-        b.type is BlockType.HEADING and b.content.get("text") == "Sources & further reading"
+        b.type is BlockType.HEADING and b.content.get("text") == "Sources & Further Reading"
         for b in sources_blocks
     )
     rendered_text = " ".join(

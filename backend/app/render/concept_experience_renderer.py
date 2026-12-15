@@ -31,7 +31,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from html import escape as _esc
 
-from app.schemas.diagram import DiagramSpec, VisualEntity, VisualStep
+from app.render.diagram_renderer import render_diagram_svg
+from app.schemas.diagram import DiagramEdge, DiagramNode, DiagramSpec, VisualEntity, VisualStep
 from app.schemas.document import CONTENT_HEIGHT
 from app.schemas.template import TemplateTheme
 
@@ -537,7 +538,7 @@ def _chain_row_html(entities_in_order: list[VisualEntity]) -> str:
     step sequence (`_ZIG_LINK_HTML` between a row's pair, `_zig_curve_svg`
     carrying the line from one row's end into the next row's start) -
     the caller wraps this in `.cev-zig-grid`, not `.cev-steps` (see
-    `_render_object`/`_render_tree`/`_render_concept_flow_html`)."""
+    `_render_object`/`_render_tree`)."""
     parts: list[str] = []
     n = len(entities_in_order)
     last_stroke = "#94a3b8"
@@ -950,7 +951,7 @@ def _concept_map_hub_layout(
     return radius, compact, container_w, container_h
 
 
-def _render_concept_map_html(entities: list[VisualEntity], relationships) -> str:
+def _render_concept_map_html(entities: list[VisualEntity], relationships, theme: TemplateTheme) -> str:
     """See the module section comment above. Falls back to the plain flat
     row for the genuinely degenerate case of 0-1 entities - nothing to
     arrange on a circle."""
@@ -1001,276 +1002,82 @@ def _render_concept_map_html(entities: list[VisualEntity], relationships) -> str
             f'{"".join(lines_html)}{"".join(nodes_html)}</div></div>'
         )
 
-    # No single dominant hub - a real top-to-bottom flowchart (see
-    # _render_concept_flow_html) instead of a circular "ring" of chords
-    # (the ring layout this replaced was confirmed, in practice, to read
-    # as a tangle of crossing lines rather than a clear flow - a real,
-    # confirmed complaint on exactly this shape, e.g. a microservice call
-    # graph).
-    return _render_concept_flow_html(entities, relationships)
+    # No single dominant hub - real, confirmed client complaint on a shipped
+    # course (an AWS IAM diagram: "Policy"/"Example"/"Attempt..." fanning
+    # out into "User"/"Group"/"Role"/"..."): "yeh bilkul cards wale charts
+    # lag rahe hain... koi aur smart art design karo" - the colourful
+    # icon-badge "card" grid this module uses everywhere else reads as
+    # flat and repetitive for a genuinely branching network, and a pure
+    # HTML/flexbox layout has no real coordinate system to draw an exact
+    # connector line from. Rather than keep stretching an HTML/flexbox
+    # layout to fake what a real diagram needs, this reuses `diagram_renderer`'s
+    # already-hardened `flow_network` SVG engine instead (see
+    # `_relationship_network_svg_html`'s own docstring) - real per-node
+    # pixel positions, real point-to-point arrows, the exact kind this
+    # session's own diagram_service.py prompt guidance already recommends
+    # for "a process/data flow that genuinely BRANCHES, MERGES, or LOOPS
+    # BACK". A genuine circular "ring of chords" was tried here before this
+    # and confirmed, in practice, to read as a tangle of crossing lines.
+    return _relationship_network_svg_html(entities, relationships, theme)
 
 
-def _build_flow_levels(
-    entities: list[VisualEntity], relationships
-) -> tuple[list[list[VisualEntity]], dict[str, int]]:
-    """BFS levels from the root(s) (an entity never targeted by a
-    relationship) - the same top-down shape `_build_tree_levels` builds,
-    but never gives up: a genuine web (branches AND merges), a cycle, or a
-    disconnected entity all still get a definite level, never `None`. A
-    node is placed at the level of its FIRST arrival (BFS, so the
-    shortest/most direct path wins); if literally every entity has an
-    incoming edge (a pure cycle with no obvious start), the first entity
-    in list order becomes the lone root - a real start is always picked,
-    never a hard failure. Any entity relationships don't connect to a root
-    at all is appended as its own trailing level rather than silently
-    dropped."""
-    if not entities:
-        return [], {}
-    by_id = {e.id: e for e in entities}
-    out_edges: dict[str, list] = {}
-    has_incoming: set[str] = set()
-    for rel in relationships:
-        if rel.source not in by_id or rel.target not in by_id:
-            continue
-        out_edges.setdefault(rel.source, []).append(rel)
-        has_incoming.add(rel.target)
-
-    roots = [e.id for e in entities if e.id not in has_incoming] or [entities[0].id]
-    level_of: dict[str, int] = {}
-    order: list[str] = []
-    current: list[str] = []
-    for rid in roots:
-        if rid not in level_of:
-            level_of[rid] = 0
-            order.append(rid)
-            current.append(rid)
-    while current:
-        next_ids: list[str] = []
-        for nid in current:
-            for rel in out_edges.get(nid, []):
-                if rel.target not in level_of:
-                    level_of[rel.target] = level_of[nid] + 1
-                    order.append(rel.target)
-                    next_ids.append(rel.target)
-        current = next_ids
-    trailing = max(level_of.values(), default=-1) + 1
-    for entity in entities:
-        if entity.id not in level_of:
-            level_of[entity.id] = trailing
-            order.append(entity.id)
-
-    levels: list[list[VisualEntity]] = [[] for _ in range(max(level_of.values()) + 1)]
-    for eid in order:
-        levels[level_of[eid]].append(by_id[eid])
-    return levels, level_of
+def _entity_detail_text(entity: VisualEntity) -> str:
+    """A VisualEntity's properties, flattened into the single plain-text
+    line a DiagramNode's own `detail` field expects - the same "key: value"
+    convention this module's HTML cards already show (see `_render_prop`),
+    just without the markup, since `flow_network`'s SVG renderer draws its
+    own box text directly rather than taking pre-built HTML."""
+    parts = [f"{key}: {value}".strip(": ") for key, value in entity.properties.items() if str(value).strip()]
+    return "; ".join(parts)
 
 
-def _concept_flow_height_estimate(entities: list[VisualEntity], relationships) -> float:
-    """The flow-chart's own reserved-height estimate, used by
-    `_raw_pixel_size` so the page layout always matches what
-    `_render_concept_flow_html` actually renders - one row per level plus
-    one short arrowed-stem row between each pair (the same accounting
-    `_render_tree`'s own successful-tree branch already uses for an
-    identical level-row shape), plus a little extra for any level that
-    shows a back-edge badge underneath it."""
-    levels, level_of = _build_flow_levels(entities, relationships)
-    if not levels:
+def _relationship_network_diagram_spec(entities: list[VisualEntity], relationships) -> DiagramSpec:
+    """Translates concept_experience's own entities/relationships into the
+    DiagramNode/DiagramEdge shape `app.render.diagram_renderer`'s
+    `flow_network` kind expects - shared by `_relationship_network_svg`
+    (the real render, below) and `_relationship_network_height` (the
+    matching page-layout estimate) both call through `_relationship_network_svg`
+    for this, so the two can never independently drift apart."""
+    nodes = [DiagramNode(id=e.id, label=e.label.strip() or e.id, detail=_entity_detail_text(e)) for e in entities]
+    edges = [
+        DiagramEdge(source=rel.source, target=rel.target, label=_connector_label(rel.type))
+        for rel in relationships
+        if rel.source and rel.target
+    ]
+    return DiagramSpec(kind="flow_network", nodes=nodes, edges=edges)
+
+
+def _relationship_network_svg(
+    entities: list[VisualEntity], relationships, theme: TemplateTheme
+) -> tuple[bytes, int, int]:
+    return render_diagram_svg(_relationship_network_diagram_spec(entities, relationships), theme)
+
+
+def _relationship_network_svg_html(entities: list[VisualEntity], relationships, theme: TemplateTheme) -> str:
+    """The no-single-hub relationship/network shape (see
+    `_render_concept_map_html`'s own docstring for the real client
+    complaint this replaces) - a real `flow_network` SVG diagram, embedded
+    directly inline and scaled to this module's own content width via
+    `.cev-network-svg` (see `_style_html`), rather than a second,
+    less-proven connector-routing engine built inside this HTML/flexbox
+    module."""
+    svg_bytes, _canvas_w, _canvas_h = _relationship_network_svg(entities, relationships, theme)
+    return f'<div class="cev-network-svg">{svg_bytes.decode("utf-8")}</div>'
+
+
+def _relationship_network_height(entities: list[VisualEntity], relationships, theme: TemplateTheme) -> float:
+    """The real rendered height `_relationship_network_svg_html` will take
+    up once CSS scales its SVG down to `_INNER_WIDTH` (`.cev-root`'s own
+    28px padding means the embedded SVG never gets the full
+    `_REFERENCE_WIDTH` - see `_INNER_WIDTH`'s own comment) - a plain linear
+    scale from the SVG's real intrinsic (canvas_w, canvas_h), since CSS
+    `width:100%;height:auto` preserves aspect ratio exactly. Calling the
+    real renderer here, rather than a separate hand-rolled estimate, means
+    this can never drift from what actually ships."""
+    _svg_bytes, canvas_w, canvas_h = _relationship_network_svg(entities, relationships, theme)
+    if canvas_w <= 0:
         return 0.0
-    by_id = {e.id: e for e in entities}
-    valid_rels = [r for r in relationships if r.source in by_id and r.target in by_id]
-    forward_edges = [r for r in valid_rels if level_of.get(r.target) == level_of.get(r.source, -2) + 1]
-    back_edges = [r for r in valid_rels if r not in forward_edges]
-    back_edge_sources = {r.source for r in back_edges}
-    busiest = max((_entity_chars(e) for e in entities), default=0)
-
-    if len(levels) > 1 and all(len(lvl) == 1 for lvl in levels):
-        # A pure chain - renders via _chain_row_html's own two-column
-        # zig-grid technique (see _render_concept_flow_html's matching
-        # branch and _chain_row_html's own docstring for why), so this
-        # needs the exact same accounting _render_process already uses for
-        # that identical grid shape - two entities per row, one curved
-        # connector row between each pair of rows - never the level-count
-        # math below (that's for genuinely vertical level stacking).
-        per_row_height = _slot_width(busiest, compact=88, wide=160)
-        rows = math.ceil(len(levels) / 2)
-        height = rows * per_row_height
-        height += max(rows - 1, 0) * 54.0  # curved connector between rows
-        if back_edge_sources:
-            height += 36.0
-        return height
-
-    height = sum(_flow_level_card_height(level_entities) for level_entities in levels)
-    height += max(len(levels) - 1, 0) * 52.0  # stem+arrowhead row between levels
-    for level_entities in levels:
-        if any(e.id in back_edge_sources for e in level_entities):
-            height += 36.0  # the back-edge badge row under this level
-    return height
-
-
-# `.cev-flow-level .cev-card`'s own max-width (220px) minus its own 18px
-# left+right padding (`.cev-card`'s own rule) - the real wrap width a
-# property line draws within.
-_CEV_FLOW_CARD_INNER_W = 184.0
-# A card's own fixed chrome before any property line at all: icon badge +
-# its own margin, the label's own first line, `.cev-card`'s own 14px top+
-# bottom padding and `.cev-props`' own top margin - measured against this
-# representation's real rendered output (see this function's own docstring
-# for the root cause this corrects).
-_CEV_FLOW_CARD_CHROME_H = 92.0
-_CEV_FLOW_LABEL_LINE_H = 20.0
-# `.cev-props`' own 13px font-size at this module's standard ~1.3
-# line-height convention (`_CMP_CELL_LINE_HEIGHT`, defined further down this
-# file - inlined as a literal here, not referenced by name, purely so this
-# constant can sit next to its siblings above instead of after that one).
-_CEV_FLOW_PROP_LINE_H = 13.0 * 1.3
-
-
-def _flow_level_card_height(entities: list[VisualEntity]) -> float:
-    """Wrap-aware per-level card-height estimate for
-    `_concept_flow_height_estimate` - the same root-cause fix
-    `_comparison_table_height`'s own docstring describes for an identical
-    bug class, applied here instead of there.
-
-    Root-cause fix (real, confirmed case: a client-reported IAM diagram -
-    "Users"/"Group"/"Role" principals, each carrying 2-3 real properties
-    like `credentials: password / API keys` - rendered with its lower
-    levels clipped/overlapping, matching the client's own "unable to
-    understand the flow" complaint): the previous estimate blended every
-    entity's label+properties into ONE character count, then interpolated
-    a single height between a 120px floor and a 190px CEILING via
-    `_slot_width` - so a level whose entities each draw 2-3 SEPARATE
-    `.cev-prop` lines (every property is its own line, never one flowing
-    paragraph `_slot_width`'s interpolation could safely approximate) was
-    capped at 190px regardless of how many property lines it actually drew.
-    The real rendered card was taller than that reserved for it, so either
-    `natural_height` stayed under `_MAX_HEIGHT` (no shrink applied at all -
-    scale 1.0) or the computed shrink scale still undershot how much
-    smaller the markup actually needed to be - both leave the real render
-    spilling past the fixed-height box `render_concept_experience_html`'s
-    own CSS transform was supposed to fit it inside.
-
-    Returns the TALLEST entity's own estimated height in this level - every
-    card in a `.cev-flow-level` row stretches to its row's tallest card via
-    plain flexbox `align-items:stretch` (that class sets no override), the
-    same "uniform row" convention `_layout_icon_grid`'s own module-level
-    docstring documents for its sibling diagram-renderer pipeline."""
-    tallest = _CEV_FLOW_CARD_CHROME_H
-    for entity in entities:
-        label = entity.label.strip()
-        label_lines = _cmp_lines_for(label, _CEV_FLOW_CARD_INNER_W) if label else 1
-        height = _CEV_FLOW_CARD_CHROME_H + max(label_lines - 1, 0) * _CEV_FLOW_LABEL_LINE_H
-        for key, value in entity.properties.items():
-            text = f"{key}: {value}".strip(": ")
-            if not text:
-                continue
-            height += _cmp_lines_for(text, _CEV_FLOW_CARD_INNER_W) * _CEV_FLOW_PROP_LINE_H
-        tallest = max(tallest, height)
-    return tallest
-
-
-def _flow_links_html(
-    child_entities: list[VisualEntity], labels: dict[str, str]
-) -> str:
-    """The arrowed connector row between one flow level and the next - the
-    same proven flex-sizing trick `_tree_links_html` uses (`.cev-flow-level`/
-    `.cev-flow-links` share identical per-card flex-basis, so a stem always
-    lines up under its own child with no pixel math needed), but with a
-    real arrowhead (this is a flowchart - the direction of flow is the
-    whole point, which a tree's plain stem never needed to show)."""
-    cells: list[str] = []
-    for child in child_entities:
-        raw_label = labels.get(child.id, "").strip()
-        show_label = bool(raw_label) and raw_label.lower() not in _GENERIC_STRUCTURAL_EDGE_TYPES
-        label_html = (
-            f'<span class="cev-tree-link-label">{_esc(raw_label.replace("_", " "))}</span>' if show_label else ""
-        )
-        cells.append(f'<div class="cev-flow-link-cell">{label_html}</div>')
-    return f'<div class="cev-flow-links">{"".join(cells)}</div>'
-
-
-def _flow_backedges_html(
-    source_entities: list[VisualEntity], back_edges: list, by_id: dict[str, VisualEntity]
-) -> str:
-    """A small annotation badge per back/cross edge whose SOURCE is in this
-    level - a cycle (B loops back to an earlier step) or a skip/lateral
-    link shown as a labelled note rather than a long line crossing back up
-    through the whole chart, which would turn a clean top-to-bottom read
-    into a tangle - exactly the shape this flowchart replaced the old
-    circular "ring" layout to get away from. Mirrors `_render_cycle`'s own
-    "then back to ..." badge, generalised to name both ends since a flow
-    can have several distinct back-edges, not just one implicit loop."""
-    source_ids = {e.id for e in source_entities}
-    relevant = [rel for rel in back_edges if rel.source in source_ids]
-    if not relevant:
-        return ""
-    items: list[str] = []
-    for rel in relevant:
-        source = by_id.get(rel.source)
-        target = by_id.get(rel.target)
-        if source is None or target is None:
-            continue
-        label = _connector_label(rel.type)
-        label_html = f' <span class="cev-flow-backedge-note">({_esc(label)})</span>' if label else ""
-        items.append(
-            '<div class="cev-flow-backedge">'
-            '<span class="cev-flow-backedge-icon" aria-hidden="true">&#8635;</span>'
-            f'<span>back to &ldquo;{_esc(target.label.strip() or target.id)}&rdquo;</span>{label_html}'
-            "</div>"
-        )
-    return "".join(items)
-
-
-def _render_concept_flow_html(entities: list[VisualEntity], relationships) -> str:
-    """Entities connected by `relationships` with no single dominant hub
-    (see `_concept_map_hub`) - a real top-to-bottom FLOWCHART: BFS levels
-    from the root(s) (`_build_flow_levels`, tolerant of branches, merges,
-    cycles and disconnected nodes - never fails), each level its own row,
-    connected to the next by arrowed stems (`_flow_links_html` - the exact
-    `_tree_links_html` technique, plus a real arrowhead since direction is
-    the point of a flowchart). A back/cross edge (a cycle, or a link that
-    doesn't advance exactly one level) is never drawn as a long line
-    crossing back up through the chart - it's a small labelled badge right
-    after the row it starts from (`_flow_backedges_html`), keeping the
-    top-to-bottom read clean. Replaces the old circular "ring" layout for
-    this exact shape (a web/cycle with no single hub) - confirmed, in
-    practice, to read as crossing chords rather than a clear flow."""
-    levels, level_of = _build_flow_levels(entities, relationships)
-    by_id = {e.id: e for e in entities}
-    valid_rels = [r for r in relationships if r.source in by_id and r.target in by_id]
-    forward_edges = [r for r in valid_rels if level_of.get(r.target) == level_of.get(r.source, -2) + 1]
-    back_edges = [r for r in valid_rels if r not in forward_edges]
-
-    if len(levels) > 1 and all(len(lvl) == 1 for lvl in levels):
-        # A pure linear chain - every level has exactly one entity, no
-        # branching or merging at all (see _render_tree's own matching
-        # branch for why this gets the flowing-horizontal-row treatment
-        # instead of a tall vertical stack of single-card "levels"). Any
-        # back-edge still shows as its own badge underneath, same as the
-        # level-based layout below.
-        chain_html = _chain_row_html([lvl[0] for lvl in levels])
-        backedges_html = _flow_backedges_html(entities, back_edges, by_id)
-        backedges_block = f'<div class="cev-flow-backedges">{backedges_html}</div>' if backedges_html else ""
-        return f'<div class="cev-zig-grid">{chain_html}</div>{backedges_block}'
-
-    parts: list[str] = []
-    index = 0
-    for level_index, level_entities in enumerate(levels):
-        cards = "".join(_tree_card_html(e, index + i) for i, e in enumerate(level_entities))
-        parts.append(f'<div class="cev-flow-level">{cards}</div>')
-        index += len(level_entities)
-        backedges_html = _flow_backedges_html(level_entities, back_edges, by_id)
-        if backedges_html:
-            parts.append(f'<div class="cev-flow-backedges">{backedges_html}</div>')
-        if level_index + 1 < len(levels):
-            next_level = levels[level_index + 1]
-            label_by_child: dict[str, str] = {}
-            for rel in forward_edges:
-                if rel.target in {e.id for e in next_level}:
-                    label_by_child.setdefault(rel.target, rel.type)
-            parts.append(_flow_links_html(next_level, label_by_child))
-    flow_html = "".join(parts)
-
-    return f'<div class="cev-flow-chart">{flow_html}</div>'
+    return canvas_h * (_INNER_WIDTH / canvas_w)
 
 
 def _style_html(theme: TemplateTheme) -> str:
@@ -1662,11 +1469,10 @@ def _style_html(theme: TemplateTheme) -> str:
   content:"";position:absolute;left:50%;top:0;bottom:11px;width:4px;border-radius:2px;
   background:{theme.accent_color};transform:translateX(-50%);
 }}
-/* A real arrowhead at the stem's own end - the exact proven technique
-   `.cev-flow-link-cell::before` already uses for the flowchart connector
-   (see that rule's own comment) - a tree's stem was plainer than every
-   other connector in this renderer; this makes it match instead of
-   introducing a new, untested connector style. */
+/* A real arrowhead at the stem's own end (a CSS triangle via zero-width
+   borders) - a tree's stem was plainer than every other connector in this
+   renderer; this makes it match instead of introducing a new, untested
+   connector style. */
 .cev-tree-link-cell::before{{
   content:"";position:absolute;left:50%;bottom:0;width:0;height:0;
   transform:translateX(-50%);
@@ -1679,39 +1485,14 @@ def _style_html(theme: TemplateTheme) -> str:
   font-size:10px;font-weight:700;color:{theme.muted_color};
   background:{theme.page_background};padding:0 5px;white-space:nowrap;
 }}
-/* concept flow-chart (no single dominant hub - see
-   _render_concept_flow_html): the exact same level-row/stem technique
-   `.cev-tree*` above uses (`.cev-flow-level`/`.cev-flow-links` share
-   identical per-card flex-sizing with their own level row, so a stem
-   always lines up under its own child), plus a real arrowhead - a
-   flowchart's whole point is the direction of flow, which a tree's plain
-   stem never needed to show. */
-.cev-flow-chart{{display:flex;flex-direction:column;align-items:stretch;}}
-.cev-flow-level{{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;}}
-.cev-flow-level .cev-card{{flex:1 1 140px;max-width:220px;}}
-.cev-flow-links{{display:flex;gap:14px;justify-content:center;height:46px;}}
-.cev-flow-links .cev-flow-link-cell{{flex:1 1 140px;max-width:220px;position:relative;}}
-.cev-flow-link-cell::after{{
-  content:"";position:absolute;left:50%;top:16px;bottom:11px;width:4px;border-radius:2px;
-  background:{theme.accent_color};transform:translateX(-50%);
-}}
-.cev-flow-link-cell::before{{
-  content:"";position:absolute;left:50%;bottom:0;width:0;height:0;
-  transform:translateX(-50%);
-  border-left:8px solid transparent;border-right:8px solid transparent;
-  border-top:11px solid {theme.accent_color};
-}}
-.cev-flow-backedges{{
-  display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:4px 0 10px;
-}}
-.cev-flow-backedge{{
-  display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:700;color:{theme.muted_color};
-  background:color-mix(in srgb, {theme.accent_color} 10%, #fff);
-  border:2px dashed color-mix(in srgb, {theme.accent_color} 45%, {theme.border_color});
-  border-radius:999px;padding:5px 14px;
-}}
-.cev-flow-backedge-icon{{font-size:14px;line-height:1;color:{theme.accent_color};}}
-.cev-flow-backedge-note{{font-weight:500;text-transform:none;}}
+/* No-single-hub relationship network (_relationship_network_svg_html) - a
+   real flow_network SVG diagram, not a card grid. Its own width/height
+   attributes are fixed pixels (see render_diagram_svg's own docstring);
+   these two rules override them so it scales to this module's own content
+   width instead, exactly like every other image this module's page layout
+   already handles. */
+.cev-network-svg{{width:100%;}}
+.cev-network-svg svg{{width:100%;height:auto;display:block;}}
 /* concept map (relationship/spatial hub-or-network, and hierarchy/
    decision_tree's own not-a-clean-tree fallback - see
    _render_concept_map_html): entities on a circle - every position is a
@@ -1832,16 +1613,16 @@ def _render_object(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
     elif spec.relationships and not template_entities:
         # A hub or small network, not a clean chain - see this function's
         # own docstring and the module-level concept-map section comment.
-        instances_html = _render_concept_map_html(instance_entities, spec.relationships)
+        instances_html = _render_concept_map_html(instance_entities, spec.relationships, theme)
         instances_class = ""
         # A genuine single-dominant-hub keeps the circular concept-map's
         # own vivid per-entity look (a deliberate design choice elsewhere
-        # in this module); the flowchart fallback (no dominant hub - see
-        # _render_concept_map_html/_render_concept_flow_html) is visually
-        # the exact same shape as process/cycle's own flowchart, so it
-        # earns that same toned-down "textbook" treatment instead of the
-        # default saturated icon-card palette - a real, confirmed
-        # complaint about exactly this shape ("too colourful").
+        # in this module); the no-hub fallback renders as a real
+        # `flow_network` SVG diagram instead (see
+        # `_relationship_network_svg_html`), which has no `.cev-card`
+        # elements for this class to affect at all - kept only so the
+        # wrapper's own class stays consistent with every other
+        # "textbook, not colourful-card" fallback in this module.
         is_hub = _concept_map_hub(instance_entities, spec.relationships) is not None
         root_class = "cev-root" if is_hub else "cev-root cev-style-flow"
     elif (
@@ -2004,8 +1785,7 @@ def _tree_card_html(entity: VisualEntity, index: int, *, shape_index: int | None
     # the same parent) land on different, unrelated shapes for no reason
     # tied to the data - a real, confirmed source of the "messy, shapes
     # feel arbitrary" complaint this was built to fix. Every OTHER caller
-    # (the root level, and `_render_object`'s unrelated `.cev-flow-level`
-    # cycle-fallback) never passes this, so their own existing per-card
+    # (the root level) never passes this, so their own existing per-card
     # cycling is completely unchanged.
     shape = _ZIG_BADGE_SHAPES[(shape_index if shape_index is not None else index) % len(_ZIG_BADGE_SHAPES)]
     badge_class = "cev-icon-badge" if shape == "circle" else f"cev-icon-badge cev-badge-{shape}"
@@ -2061,7 +1841,7 @@ def _render_tree(spec: DiagramSpec, theme: TemplateTheme) -> bytes:
     built = _build_tree_levels(spec.entities, spec.relationships)
     if built is None:
         if spec.relationships:
-            content_html = _render_concept_map_html(spec.entities, spec.relationships)
+            content_html = _render_concept_map_html(spec.entities, spec.relationships, theme)
             wrapper_open, wrapper_close = "", ""
         elif not any(e.properties for e in spec.entities):
             # No relationships at all, and not one entity has a property -
@@ -2853,11 +2633,10 @@ _CMP_ROW_MIN_H = 40.0  # a single short line still needs at least this much
 def _cmp_lines_for(text: str, width: float) -> int:
     """How many lines `text` wraps onto at `width` px, assuming this
     module's own `_CMP_CELL_FONT`/`_CMP_CHAR_WIDTH_RATIO` body-text sizing -
-    shared by every wrap-aware height estimate in this module (originally
-    `_comparison_table_height`'s own nested helper; `_flow_level_card_height`
-    reuses it unchanged rather than re-deriving the same character-width
-    arithmetic a second time, see that function's own docstring for the real
-    bug this sharing fixes)."""
+    shared by every wrap-aware height estimate in this module - originally
+    `_comparison_table_height`'s own nested helper, pulled out so other
+    estimates reuse it unchanged rather than re-deriving the same
+    character-width arithmetic a second time."""
     if not text:
         return 1
     chars_per_line = max(int(width / (_CMP_CELL_FONT * _CMP_CHAR_WIDTH_RATIO)), 1)
@@ -3020,16 +2799,16 @@ def _raw_pixel_size(spec: DiagramSpec) -> tuple[int, float]:
             # concept-map's own real footprint (see _render_tree and the
             # matching `_render_object` branch above for why) - hub mode's
             # exact-geometry container height (_concept_map_hub_layout)
-            # when there's a genuine hub, the flow-chart's own level-count
-            # estimate (_concept_flow_height_estimate) otherwise, so this
-            # estimate always matches what actually renders.
+            # when there's a genuine hub, the real rendered `flow_network`
+            # SVG's own height (_relationship_network_height) otherwise, so
+            # this estimate always matches what actually renders.
             hub = _concept_map_hub(spec.entities, spec.relationships)
             if hub is not None:
                 satellites = [e for e in spec.entities if e.id != hub.id]
                 _radius, _compact, _container_w, container_h = _concept_map_hub_layout(hub, satellites)
                 height += container_h
             else:
-                height += _concept_flow_height_estimate(spec.entities, spec.relationships)
+                height += _relationship_network_height(spec.entities, spec.relationships, TemplateTheme())
         elif built is None and not any(e.properties for e in spec.entities):
             # No relationships, and not one entity has a property - renders
             # via `_names_only_list_html` (see the matching `_render_object`
@@ -3086,8 +2865,8 @@ def _raw_pixel_size(spec: DiagramSpec) -> tuple[int, float]:
             # the flat card row this shape no longer renders as). Hub
             # mode's real exact-geometry container height
             # (_concept_map_hub_layout) when there's a genuine hub, the
-            # flow-chart's own level-count estimate
-            # (_concept_flow_height_estimate) otherwise - see the matching
+            # real rendered `flow_network` SVG's own height
+            # (_relationship_network_height) otherwise - see the matching
             # `_render_tree` branch above.
             hub = _concept_map_hub(instances, spec.relationships)
             if hub is not None:
@@ -3095,7 +2874,7 @@ def _raw_pixel_size(spec: DiagramSpec) -> tuple[int, float]:
                 _radius, _compact, _container_w, container_h = _concept_map_hub_layout(hub, satellites)
                 height += container_h
             else:
-                height += _concept_flow_height_estimate(instances, spec.relationships)
+                height += _relationship_network_height(instances, spec.relationships, TemplateTheme())
         elif chain_order is not None:
             # Renders via _chain_row_html's own two-column zig-grid
             # technique (see _render_tree's matching branch and

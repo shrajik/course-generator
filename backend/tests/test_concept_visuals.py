@@ -611,11 +611,15 @@ class TestConceptMapRenderer:
         assert "writes to" in html
         assert "reads from" in html
 
-    def test_a_small_web_with_no_single_hub_renders_as_a_flow_chart_not_a_crash(self):
+    def test_a_small_web_with_no_single_hub_renders_as_a_flow_network_svg_not_a_crash(self):
         """Two independent sources (a->c, b->d) - not a star (see the hub
-        helper test), not a chain, not a tree. A real top-to-bottom
-        flowchart instead (every entity its own level row, an arrowed stem
-        per edge - see _render_concept_flow_html), never a hard failure."""
+        helper test), not a chain, not a tree. A real `flow_network` SVG
+        diagram instead (see `_relationship_network_svg_html`), embedded
+        inline - never a card grid, never a hard failure. A real, confirmed
+        client complaint ("yeh bilkul cards wale charts lag rahe hain...
+        koi aur smart art design karo") rejected an earlier HTML-card-based
+        fix for this exact no-hub shape, so this must never regress back
+        to any `cev-card`-based layout."""
         entities = [VisualEntity(id=i, label=i) for i in ("a", "b", "c", "d")]
         relationships = [
             SchematicRelationship(source="a", target="c", type="calls"),
@@ -625,17 +629,65 @@ class TestConceptMapRenderer:
         html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
         body = html.split("</style>", 1)[1]
         assert "cev-cmap-hub" not in body
-        assert 'class="cev-flow-chart"' in body
-        assert body.count('class="cev-flow-level"') == 2  # {a,b} then {c,d}
-        assert body.count('class="cev-card cev-tree-card"') == 4  # every entity rendered once
-        assert body.count('class="cev-flow-link-cell"') == 2  # one arrowed stem per edge
-        assert "cev-flow-backedge" not in body  # both edges advance a level - no cycle here
-        # A real, confirmed complaint about exactly this shape ("too
-        # colourful") - the flowchart fallback (no dominant hub) must get
-        # the same toned-down "textbook" treatment process/cycle already
-        # use, not the default saturated icon-card palette a genuine hub
-        # keeps (see test_a_hub_renders_via_the_circular_concept_map_...).
-        assert 'class="cev-root cev-style-flow"' in html
+        assert 'class="cev-network-svg"' in body
+        assert body.count("<svg") == 1
+        assert "cev-card" not in body  # never a card grid for this shape
+        plain = re.sub(r"<[^>]+>", " ", body)
+        for label in ("a", "b", "c", "d"):
+            assert re.search(rf"(?<![\w-]){label}(?![\w-])", plain)
+
+    def test_a_fan_out_transition_renders_as_a_flow_network_svg_not_misaligned_stems(self):
+        """Real, confirmed client complaint on a shipped course (an AWS IAM
+        diagram: "Policy"/"Example"/"Attempt: S3 GetObject" - 3 entities -
+        each attaching/proceeding into one of 4 entities - "User"/"Group"/
+        "Role"/"Read-only S3 bucket" - below them): the old stem-per-
+        target-column trick only lined up correctly when this level and
+        the next held the SAME entity count; here 3 != 4, so the old stems
+        visually pointed at the wrong cards - the client's own "arrows
+        going everywhere" complaint. The client then rejected a first,
+        chip-based HTML fix as still looking like "cards" and asked for a
+        genuinely different smart_art design. This shape now renders as a
+        real `flow_network` SVG diagram (`_relationship_network_svg_html`)
+        - true per-node pixel positions computed from the real edges, with
+        every edge's own label in its Key table below - so every
+        connection is legible regardless of column alignment, and the
+        result is an actual diagram, not a card grid."""
+        entities = [
+            VisualEntity(id="policy", label="Policy"),
+            VisualEntity(id="example", label="Example"),
+            VisualEntity(id="attempt", label="Attempt: S3 GetObject"),
+            VisualEntity(id="user", label="User"),
+            VisualEntity(id="group", label="Group"),
+            VisualEntity(id="role", label="Role"),
+            VisualEntity(id="bucket", label="Read-only S3 bucket"),
+        ]
+        relationships = [
+            SchematicRelationship(source="policy", target="user", type="attach_policy"),
+            SchematicRelationship(source="policy", target="group", type="attach_policy"),
+            SchematicRelationship(source="policy", target="role", type="attach_policy"),
+            SchematicRelationship(source="attempt", target="bucket", type="proceeds_to"),
+        ]
+        spec = DiagramSpec(kind="concept_experience", representation="relationship", entities=entities, relationships=relationships)
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        body = html.split("</style>", 1)[1]
+        assert 'class="cev-network-svg"' in body
+        assert body.count("<svg") == 1
+        assert "cev-card" not in body  # never a card grid for this shape
+        # Every entity's full label must appear somewhere in the SVG text.
+        plain = re.sub(r"<[^>]+>", " ", body)
+        plain = " ".join(plain.split())
+        for entity in entities:
+            assert entity.label in plain
+        # Every edge's relationship type must be named in the Key table,
+        # the actual fix for the client's "arrows going everywhere"
+        # complaint - every connection is legible from its own text.
+        assert "attach policy" in plain
+        assert "proceeds to" in plain
+        # Every entity still appears exactly once as its own node group
+        # (<title>label</title> inside a diagram-node <g>), nothing
+        # dropped, nothing duplicated.
+        for entity in entities:
+            assert body.count(f"<title>{entity.label}</title>") == 1
 
     def test_object_representation_with_no_relationships_is_completely_unaffected(self):
         """A plain template+instances "object" spec (the common case - a
@@ -3700,16 +3752,16 @@ class TestHierarchyTreeRenderer:
         assert 'class="cev-tree-level"' in body
         assert 'class="cev-steps"' not in body
 
-    def test_a_cycle_renders_as_a_flowing_chain_with_a_back_edge_badge_instead_of_crashing(self):
+    def test_a_cycle_renders_as_a_flow_network_svg_with_a_back_edge_not_crashing(self):
         """Not a clean tree (it loops back) - previously fell back to the
-        flat card row. a -> b -> c -> a is a PURE chain (every BFS level
-        has exactly one entity, no branching anywhere), so it gets the
-        flowing-horizontal-row treatment (_chain_row_html, via
-        _render_concept_flow_html's own pure-chain branch) rather than a
-        tall vertical stack of single-card levels - with the c -> a edge
-        that actually forms the cycle shown as a back-edge badge, never a
-        long line crossing back up through the chart. Still never a
-        crash."""
+        flat card row, now routes through `_relationship_network_svg_html`
+        (see `test_a_small_web_with_no_single_hub_renders_as_a_flow_network_svg_not_a_crash`'s
+        own docstring for why this is a card grid no longer). a -> b -> c
+        -> a is a pure 3-node cycle; `flow_network`'s own back-edge
+        handling (see `_layout_flow_network`'s docstring) draws c -> a as
+        its own muted, dashed "loops back" return arrow and names it in
+        the Key table below, rather than a long line crossing back up
+        through the chart. Still never a crash."""
         entities = [VisualEntity(id=eid, label=eid) for eid in ("a", "b", "c")]
         relationships = [
             SchematicRelationship(source="a", type="contains", target="b"),
@@ -3721,14 +3773,14 @@ class TestHierarchyTreeRenderer:
         body = html.split("</style>", 1)[1]
         assert 'class="cev-tree"' not in body
         assert 'class="cev-instances"' not in body
-        assert 'class="cev-flow-chart"' not in body  # pure chain - not the level-based layout
-        assert 'class="cev-zig-grid"' in body
-        assert body.count('cev-instance cev-step') == 3  # a, b (paired) + c (solo)
-        assert body.count('class="cev-zig-link"') == 1  # a->b, the one pair
-        assert 'class="cev-flow-backedge"' in body  # c->a is the one edge that doesn't advance a level
-        assert "back to" in body and "a" in body.split("back to", 1)[1][:30]
+        assert 'class="cev-network-svg"' in body
+        assert body.count("<svg") == 1
+        assert "cev-card" not in body  # never a card grid for this shape
+        plain = re.sub(r"<[^>]+>", " ", body)
+        plain = " ".join(plain.split())
         for eid in ("a", "b", "c"):
-            assert f'data-entity-id="{eid}"' in body
+            assert body.count(f"<title>{eid}</title>") == 1
+        assert "loops back" in plain  # c->a named as the one back-edge
 
 
 class TestNewRepresentationsPixelSizeEstimation:
