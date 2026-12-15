@@ -209,7 +209,31 @@ export function ImageBlock({ block, documentId, editable, onEdit }: BlockViewPro
               className={
                 isFlexibleHeightHtml
                   ? "cev-block-inline w-full"
-                  : "diagram-inline flex h-full w-full items-center justify-center [&>svg]:h-auto [&>svg]:max-h-full [&>svg]:w-auto [&>svg]:max-w-full"
+                  : // A real, confirmed bug: `w-auto max-w-full` only ever
+                    // SHRINKS the SVG down to fit a narrower box - its own
+                    // baked-in `width`/`height` attributes (its intrinsic
+                    // size) are its ceiling, so widening this block's
+                    // Position & Size panel past that size (or dragging its
+                    // handle wider) grew the surrounding blank box but never
+                    // the diagram itself, leaving its internal text exactly
+                    // as cramped as before. `w-full` always fills the
+                    // container's actual width (matching what the backend's
+                    // own `image_box_height`/`imageBoxHeight` already assume
+                    // the rendered picture occupies), `h-auto` with the raw
+                    // SVG's own `viewBox` preserves its aspect ratio.
+                    // `max-h-full` is NOT the old bug reappearing - it never
+                    // fights `w-full` in the common case, since the parent's
+                    // own `height: boxHeight` (set below) already equals
+                    // width*aspect whenever `imageBoxHeight` isn't capped. It
+                    // only ever engages at `imageBoxHeight`'s own
+                    // MAX_DIAGRAM_IMAGE_HEIGHT/MAX_IMAGE_HEIGHT ceiling
+                    // (an unusually tall diagram widened a lot): without it,
+                    // `h-auto`'s natural (uncapped) height would overflow
+                    // this `overflow-hidden` box and silently crop the
+                    // diagram's bottom instead of the old safe behaviour of
+                    // shrinking both dimensions together to stay fully
+                    // visible.
+                    "diagram-inline flex h-full w-full items-center justify-center [&>svg]:w-full [&>svg]:h-auto [&>svg]:max-h-full"
               }
               role="img"
               aria-label={readText(block.content, "alt")}
@@ -234,7 +258,16 @@ export function ImageBlock({ block, documentId, editable, onEdit }: BlockViewPro
             <img
               src={source}
               alt={readText(block.content, "alt")}
-              className="block h-auto max-h-full w-auto max-w-full"
+              // Same real bug and fix as the inline-diagram SVG just above
+              // (`w-auto max-w-full` never grows a raster picture past its
+              // own natural pixel size either) - `w-full h-auto` fills
+              // exactly the width `imageBoxHeight` already sized this
+              // container's height from, so the two can never disagree.
+              // `max-h-full` is the same overflow safety net as the SVG
+              // case above: it only engages at `imageBoxHeight`'s own
+              // height cap, where it shrinks both dimensions together
+              // instead of letting `overflow-hidden` crop the picture.
+              className="block h-auto w-full max-h-full"
               draggable={false}
             />
           )}
