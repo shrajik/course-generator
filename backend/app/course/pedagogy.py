@@ -547,6 +547,34 @@ def information_mapping_brief() -> str:
         "- For a Structure, Process or Classification chunk the diagram or table is the primary "
         "vehicle - the text supports it rather than replacing it."
     )
+    # A real, confirmed client complaint on a shipped course ("What is CLI.
+    # No abbreviation given." / "What is break glass scenario?"): the ONLY
+    # existing instruction to define an unfamiliar term is the `<jargon>`
+    # tag (`learner_brief`'s own "cognitive bridge track" branch, a few
+    # lines below this function), and it fires ONLY when a Learner Profile
+    # with `domain_match_index == 0.0` is configured - a niche, opt-in
+    # setting most courses never touch. Absent that, the EXPERT TRACK branch
+    # actively tells the writer to "use high-level industry terminology
+    # immediately, without glossing it" - so a course with no Learner
+    # Profile at all, or one that correctly marks the audience as already
+    # expert, got literally zero instruction to spell out an acronym or name
+    # a scenario it assumed was common knowledge but wasn't. First-use
+    # acronym expansion and naming an unfamiliar scenario/mechanism is
+    # baseline formal technical writing, independent of audience expertise
+    # (an expert reader still benefits from "CLI" being expanded once), so
+    # this belongs here, unconditional, next to the rest of this function's
+    # already-unconditional rules - not inside the opt-in jargon-tag system.
+    lines.append(
+        "- On the first use of any acronym or abbreviation, spell it out in full with the "
+        'short form in parentheses - for example "command-line interface (CLI)" - even for an '
+        "expert audience; use the short form alone afterward."
+    )
+    lines.append(
+        "- The first time a named scenario, mechanism or procedure is mentioned that is not "
+        "common knowledge outside this specific sub-field (for example a named emergency "
+        "procedure, an internal process name or a vendor-specific feature), give a short "
+        "parenthetical or clause explaining what it is before relying on the name alone."
+    )
     return "\n".join(lines)
 
 

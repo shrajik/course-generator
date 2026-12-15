@@ -46,6 +46,7 @@ def test_supported_operations_match_the_spec():
         "replace_block",
         "replace_image",
         "update_style",
+        "update_visual_spec",
     }
 
 
@@ -624,3 +625,111 @@ def test_replace_block_converting_a_paragraph_into_a_flowchart_image_reuses_the_
     assert updated.content["path"] is None
     assert result.images_to_generate == [paragraph.id]
     assert result.applied == [f"replace_block:{paragraph.id}"]
+
+
+# --- update_visual_spec ------------------------------------------------------
+#
+# Root-cause fix for a real, confirmed client complaint: a chat instruction
+# asking only to resize text/tidy formatting on an existing diagram had no
+# operation that could touch its structured spec, so EDITOR_SYSTEM's own
+# guidance fell back to `replace_image` - a full AI image regeneration that
+# can fail outright ("1 image could not be generated"). This mirrors the
+# manual "Edit diagram"/"Edit visual" modal's own zero-AI-call, deterministic
+# re-render (DocumentService.update_visual_spec), reachable from a chat
+# instruction now too.
+
+
+def _diagram_spec_dict(**overrides) -> dict:
+    spec = {
+        "nodes": [{"id": "a", "label": "Authentication"}, {"id": "b", "label": "Authorization"}],
+        "edges": [{"source": "a", "target": "b"}],
+        "label_scale": 1.0,
+    }
+    spec.update(overrides)
+    return spec
+
+
+def test_update_visual_spec_on_a_diagram_block_queues_the_validated_spec(document, template):
+    image = document.pages[0].blocks[2]
+    image.content["kind"] = "diagram"
+    image.content["diagram_kind"] = "flow_chart"
+    image.content["path"] = "assets/image_001.svg"
+    patch = DocumentPatch.model_validate(
+        {
+            "operations": [
+                {
+                    "type": "update_visual_spec",
+                    "block_id": image.id,
+                    "spec": _diagram_spec_dict(label_scale=1.25),
+                }
+            ]
+        }
+    )
+    result = apply_patch(document, patch, template)
+    assert result.applied == [f"update_visual_spec:{image.id}"]
+    assert result.rejected == []
+    queued = result.visual_specs_to_apply[image.id]
+    assert queued.label_scale == 1.25
+    assert [n.label for n in queued.nodes] == ["Authentication", "Authorization"]
+    # Rendering itself is deferred to the caller (DocumentService.ai_edit) -
+    # apply_patch never touches storage, so the block's own content is
+    # untouched until that render actually runs.
+    assert image.content["path"] == "assets/image_001.svg"
+
+
+def test_update_visual_spec_on_a_concept_experience_block_is_also_accepted(document, template):
+    image = document.pages[0].blocks[2]
+    image.content["kind"] = "concept_experience"
+    patch = DocumentPatch.model_validate(
+        {"operations": [{"type": "update_visual_spec", "block_id": image.id, "spec": _diagram_spec_dict()}]}
+    )
+    result = apply_patch(document, patch, template)
+    assert result.applied == [f"update_visual_spec:{image.id}"]
+
+
+def test_update_visual_spec_on_an_illustration_is_rejected(document, template):
+    """An illustration's `path` is a raster source, not a re-renderable
+    structured spec - same restriction DocumentService._EDITABLE_KINDS
+    already enforces for the manual editor."""
+    image = document.pages[0].blocks[2]
+    image.content["kind"] = "illustration"
+    patch = DocumentPatch.model_validate(
+        {"operations": [{"type": "update_visual_spec", "block_id": image.id, "spec": _diagram_spec_dict()}]}
+    )
+    result = apply_patch(document, patch, template)
+    assert result.applied == []
+    assert len(result.rejected) == 1
+
+
+def test_update_visual_spec_on_a_non_image_block_is_rejected(document, template):
+    paragraph = document.pages[0].blocks[1]
+    patch = DocumentPatch.model_validate(
+        {"operations": [{"type": "update_visual_spec", "block_id": paragraph.id, "spec": _diagram_spec_dict()}]}
+    )
+    result = apply_patch(document, patch, template)
+    assert result.applied == []
+    assert len(result.rejected) == 1
+
+
+def test_update_visual_spec_with_an_invalid_spec_is_rejected_not_raised(document, template):
+    image = document.pages[0].blocks[2]
+    image.content["kind"] = "diagram"
+    patch = DocumentPatch.model_validate(
+        {
+            "operations": [
+                {"type": "update_visual_spec", "block_id": image.id, "spec": {"nodes": "not a list"}}
+            ]
+        }
+    )
+    result = apply_patch(document, patch, template)
+    assert result.applied == []
+    assert len(result.rejected) == 1
+
+
+def test_update_visual_spec_on_an_unknown_block_is_rejected(document, template):
+    patch = DocumentPatch.model_validate(
+        {"operations": [{"type": "update_visual_spec", "block_id": "missing", "spec": _diagram_spec_dict()}]}
+    )
+    result = apply_patch(document, patch, template)
+    assert result.applied == []
+    assert len(result.rejected) == 1

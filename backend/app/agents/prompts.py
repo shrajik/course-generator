@@ -1354,6 +1354,20 @@ How to produce blocks:
     actors; `edges`, in the exact order they happen, are the messages
     (`label` is the message itself, e.g. "query", "retrieved docs",
     "response"). Not `flow_chart`, which has only one implicit actor.
+  * `diagram_kind: canary_deploy` for a GRADUAL, observed traffic rollout
+    from an old version to a new one across a few stages (5%, then 25%,
+    then 50%, then 100% canary traffic) - set each stage node's `value_pct` to its real
+    traffic share. Not `stage_gate_process`/`phased_process` once the
+    brief is specifically about a percentage of live traffic shifting over
+    time, not generic checkpoints or phases.
+  * `diagram_kind: blue_green_deploy` for exactly TWO environments that
+    both exist at the same time - one live, one standby/idle - with
+    traffic routed to whichever is currently active and a cutover that
+    swaps which one that is (classic blue-green deployment). Tag the
+    currently-live one's `role: "active"`. Not `canary_deploy` (a gradual
+    percentage shift across several stages, not a single all-or-nothing
+    swap between two fixed environments) or `comparison` (no routing/live
+    concept at all).
   * When a chapter describes SEVERAL distinct technical patterns/variants
     that each have their own short call sequence (several LLM-pipeline
     patterns, several API-integration styles), give each one its own small
@@ -2027,7 +2041,7 @@ blocks and gives an instruction. You return a PATCH - never a whole document.
 Rules:
 - Emit the smallest set of operations that satisfies the instruction.
 - Allowed operations: update_block, delete_block, insert_block, replace_block,
-  replace_image, update_style.
+  replace_image, update_style, update_visual_spec.
 - Only touch the selected blocks, plus blocks you insert next to them.
 - `update_block.content` is merged into the existing content, so send only the
   keys that change. Keep the block's type unless the instruction requires a
@@ -2058,6 +2072,36 @@ Rules:
   or "the steps" stays scoped to `items`/`steps` alone - but never let a
   block-wide instruction default to just the one field that happened to be
   easiest to spot.
+- A selected `diagram`/`concept_experience` IMAGE block carries its own
+  structured spec verbatim at `content.spec` (nodes/edges/`label_scale`/per-
+  node `color` - the exact same data the manual "Edit diagram"/"Edit visual"
+  modal edits). When the instruction is about how that EXISTING diagram
+  looks or is sized/labelled - bigger/smaller text, bigger blocks, a node's
+  wording, a wrong/missing label, a color, spacing, layout - and not about
+  changing what the diagram is actually ABOUT, use `update_visual_spec`
+  (`block_id` + the FULL edited `spec`, built by taking `content.spec`
+  exactly as given and changing only what the instruction asked for), never
+  `replace_image`. This is a real, confirmed root-cause fix: `replace_image`
+  on a `diagram`/`concept_experience` block triggers a full AI image
+  regeneration from a text prompt, which (a) can fail outright with no
+  usable result for a change the deterministic renderer already applies
+  instantly, (b) has no guarantee of reproducing the same nodes/edges/
+  wording, so a simple "make the text bigger" request can silently redraw
+  the whole diagram differently, and (c) is needless latency/cost for
+  something that was never about the diagram's subject at all. "Make the
+  text/blocks bigger" (the single most common request) means raising
+  `spec.label_scale` (1.0 default; use 1.25 for "bigger"/"large", 1.5 for
+  "much bigger"/"extra large" - clamped server-side to that [1.0, 1.5]
+  range, so never go higher expecting more effect) - it scales every label
+  AND its surrounding shape together, which is what makes text and blocks
+  grow together rather than text overflowing a fixed-size shape. A node's
+  own `color` field recolors just that node; nothing in `spec` controls
+  page-level font family. Reserve `replace_image` for this block only when
+  the instruction asks to change what the diagram actually shows (a
+  different set of steps/entities/relationships, not how the existing ones
+  are drawn) or explicitly asks for a different KIND of visual entirely -
+  and when you do, prefer insert_block/replace_block over distorting the
+  existing structure if the new content no longer fits the same shape.
 - For a new image use replace_image (existing image block) or insert_block with an
   `image` block carrying `purpose`, `prompt` and `caption`. Never output image data.
   FIRST check: is this a programming/DSA/databases/networks/OS/system-design/

@@ -69,7 +69,17 @@ def test_no_pending_splits_is_a_complete_no_op(storage):
 
 
 def test_a_single_pending_split_inserts_a_new_sibling_block_right_after_the_original(storage):
-    part2 = _part_spec("n", "A procedure (Part 2 of 2)")
+    # "Procedure 25 (Part 2 of 2)": this test asserts the new sibling block
+    # lands on the SAME page right after the original, so the part's own
+    # flow_chart style (see _flow_chart_style's own module comment on
+    # diagram_renderer) must stay small enough to actually fit alongside it -
+    # pinned to a title that was verified to still hash to "standard", the
+    # most compact style, for these 4 labels. Re-pinned when the "spiral"
+    # style joined the rotation shifted every title's hash-modulo landing
+    # spot - "A procedure (Part 2 of 2)" now lands on "ring" (a much taller
+    # layout), which pushes this part onto page 2 instead and breaks this
+    # test's own same-page assertion below.
+    part2 = _part_spec("n", "Procedure 25 (Part 2 of 2)")
     original = _block_with_pending_splits(pending=[_pending_payload(part2)])
     document = _document_with(original)
 
@@ -83,7 +93,7 @@ def test_a_single_pending_split_inserts_a_new_sibling_block_right_after_the_orig
     assert new_block.id != original.id
     assert new_block.content["kind"] == "diagram"
     assert new_block.content["diagram_kind"] == "flow_chart"
-    assert new_block.content["spec"]["title"] == "A procedure (Part 2 of 2)"
+    assert new_block.content["spec"]["title"] == "Procedure 25 (Part 2 of 2)"
     assert new_block.content["path"]
     assert new_block.content["generated"] is True
     assert new_block.content["error"] is None

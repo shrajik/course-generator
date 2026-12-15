@@ -470,6 +470,25 @@ class TestRelationshipChainLayout:
         html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
         assert html.count('data-entity-id="hub"') == 1
 
+    def test_duplicate_badge_letters_are_deduplicated_across_one_diagram(self):
+        """Real client-reported bug (IAM course screenshots): "Users" and
+        "Group" both naturally reduce to the same single-letter badge - one
+        from its label's own initial, the other from a planner-supplied
+        `icon="U"` - and showing the IDENTICAL glyph for two different
+        entities in one diagram reads as "these are the same thing". The
+        first entity to claim a glyph keeps it; a later collision falls
+        back to the neutral marker instead of showing the same letter
+        twice."""
+        entities = [
+            VisualEntity(id="users", label="Users (IAM principals)", icon="U"),
+            VisualEntity(id="group", label="Group", icon="U"),
+            VisualEntity(id="role", label="Role"),
+        ]
+        spec = DiagramSpec(kind="concept_experience", representation="hierarchy", entities=entities)
+        html = render_concept_experience_html(spec, TemplateTheme()).decode("utf-8")
+        assert html.count(">U<") == 1
+        assert html.count(">◆<") >= 1  # the later "U" collision falls back to the neutral diamond
+
     def test_a_hub_renders_via_the_circular_concept_map_not_the_old_card_row(self):
         """The same hub shape as above, checked from the chain-layout side:
         a hub must NOT be mistaken for a chain (`_is_linear_chain` returns

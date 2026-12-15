@@ -36,6 +36,21 @@ log = get_logger(__name__)
 # not a guarantee - this is the enforcement backstop). `[S...]` tags are
 # deliberately left completely untouched: they are the real, working
 # citation mechanism and must survive to reach the editor's citation UI.
+#
+# NOT widened to "A" (checked, real distinction, do not "fix" this again
+# without re-reading this comment): an `[A7.2]`-style tag is a genuinely
+# wired-up citation too - `render_artifact_excerpts` (app.schemas.research)
+# populates it with real approved-prior-course material, and the editor's
+# own citation UI (frontend/src/lib/editor/citations.ts's `originOf`,
+# "A" -> "memory"/"Approved earlier material") fully resolves and renders
+# it, exactly like "S". Stripping it here would silently delete a real,
+# working citation rather than a fabricated one - the actual bug behind an
+# "[A14.1]" tag confusing a client in a FINAL exported course is that the
+# exported HTML/PDF render path has no citation UI at all (unlike the
+# editor) and so shows the raw bracket marker verbatim; that is fixed at
+# the render layer (see `strip_citation_markers`/`_strip_render_only_markers`
+# in app.render.html_renderer), not by deleting the citation at the storage
+# layer the editor still depends on.
 _FAKE_CITATION_TAG_RE = re.compile(r"\[G\d+(?:\.\d+)?\]")
 
 
@@ -636,6 +651,36 @@ def _move_example_driven_near_concept(blocks: list[Block]) -> bool:
     return False  # no code/code_cell block in this chapter - nothing to move
 
 
+def move_learning_objectives_next_to_intro(blocks: list[Block]) -> bool:
+    """Real, confirmed client complaint on a shipped course: "Learning
+    objectives should be next to topic introduction. Now it is coming after
+    flowchart." Nothing previously pinned a chapter's LEARNING_OBJECTIVES
+    block to any particular position - it landed wherever the writer
+    model's own block order happened to put it, and in that course a
+    diagram ended up between the opening paragraph and the objectives.
+
+    Moves the chapter's first LEARNING_OBJECTIVES block to directly after
+    its own Introduction section run (heading + section_intro image +
+    opening paragraph, whatever that run actually contains), so it always
+    sits right next to the topic introduction no matter what the writer
+    placed in between. Unconditional - unlike the `_move_*` helpers above,
+    this is not gated on a selected `learning_approach`; it is a structural
+    expectation for every chapter. Mutates `blocks` in place; returns
+    whether anything moved."""
+    intro_idx = _first_index_with_section(blocks, _INTRO_SECTION_KEYS)
+    if intro_idx is None:
+        return False
+    intro_end = _section_run(blocks, intro_idx)[1]
+    for index, block in enumerate(blocks):
+        if block.type is not BlockType.LEARNING_OBJECTIVES:
+            continue
+        if index <= intro_end:
+            return False  # already inside, or directly after, the Introduction
+        _move_run(blocks, index, index + 1, intro_end)
+        return True
+    return False  # no learning_objectives block in this chapter - nothing to move
+
+
 def apply_learning_approach_placement(blocks: list[Block], learning_approaches: tuple[str, ...] | list[str] = ()) -> int:
     """Deterministically repositions blocks that already match a selected
     learning approach's STRUCTURAL PLACEMENT instruction, independent of
@@ -707,6 +752,7 @@ def finish_chapter_blocks(
     """
     if template.blueprint is None:
         tag_section_intro_illustrations(blocks)
+        move_learning_objectives_next_to_intro(blocks)
         apply_learning_approach_placement(blocks, learning_approaches)
         return blocks
     from app.course.templates.blueprint.checks import place_template_visuals
@@ -723,5 +769,6 @@ def finish_chapter_blocks(
     else:
         tag_section_intro_illustrations(blocks)
     place_template_visuals(blocks, template)
+    move_learning_objectives_next_to_intro(blocks)
     apply_learning_approach_placement(blocks, learning_approaches)
     return blocks

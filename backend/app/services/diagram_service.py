@@ -377,6 +377,23 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   id, `label` the message itself (e.g. "query", "retrieved docs",
   "response"). Never use this for a single-actor procedure - that is
   `flow_chart`/`process`.
+- The brief describes a GRADUAL, observed traffic rollout from an old
+  version of a service to a new one across a few stages (5%, then 25%,
+  then 50%, then 100% canary traffic) -> canary_deploy. One node per
+  stage, in order; set each node's `value_pct` (0-100) to the real
+  traffic share on the new version at that stage - never leave it unset,
+  the renderer's own bar needs a real number, not an even guess. Not
+  `stage_gate_process`/`phased_process` once the brief is specifically
+  about a percentage of live traffic shifting over time.
+- The brief describes exactly TWO environments that both exist RIGHT NOW -
+  one live/serving traffic, one standby/idle - with a cutover that swaps
+  which one is active (classic blue-green deployment) -> blue_green_deploy.
+  Exactly two nodes, one per environment; leave `edges` empty. Set the
+  currently-live one's `role` to "active" (the other is read as standby
+  automatically) - never leave both blank, the renderer needs to know which
+  one traffic is routed to. Not `canary_deploy` (a gradual percentage
+  shift across several stages, not a single all-or-nothing swap between
+  two fixed environments).
 - The brief describes SEVERAL (3-5) distinct technical patterns/variants
   that each have their own short call sequence (several LLM-pipeline
   patterns, several API-integration styles) - author each one as its OWN
@@ -637,7 +654,11 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   node's own column from the real edges you give it (no `level` needed);
   any edge whose target doesn't come later is drawn as its own distinct
   return arrow, so a genuine loop-back is always safe to include exactly
-  as it really works, never worked around or dropped.
+  as it really works, never worked around or dropped. This also covers a
+  genuine STATE MACHINE: a state that re-enters or stays in ITSELF (its
+  own internal event, retry, or heartbeat) is a real edge whose `source`
+  and `target` are the SAME node id - draw it exactly that way rather than
+  omitting it; it renders as its own small labelled loop on that state.
 - `radial_flow` is RESTRICTED - do NOT choose it for a fresh diagram, even
   for an ecosystem of interconnected things with no natural top-to-bottom
   order and no one central hub (unlike radial_mindmap). Real, confirmed

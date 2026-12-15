@@ -206,6 +206,17 @@ class WriterAgent:
             if block is None:
                 continue
             block.id = updated[index].id  # keep ids stable
+            if not block.meta.section_key:
+                # The revision model only rewrites `content` - `DraftBlock.
+                # section_key` defaults to "" when it (reasonably) doesn't
+                # bother repeating the unchanged structural categorisation.
+                # Losing it here would silently pull this block out of its
+                # original same-section run, which every section_key-based
+                # placement pass (learning-objectives/learning-approach
+                # positioning) uses to decide where blocks belong - a
+                # surgical *content* fix must never cause a structural
+                # reshuffle of blocks nobody asked to touch.
+                block.meta.section_key = updated[index].meta.section_key
             updated[index] = block
             applied += 1
 

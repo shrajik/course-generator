@@ -451,3 +451,4 @@ async def test_rate_limit_on_the_reviewer_phase_actually_throttles_once_register
     assert limiter.effective_limit == 4
     await concurrency.note_rate_limit("reviewer")
     assert limiter.effective_limit == 2
+

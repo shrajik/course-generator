@@ -10,6 +10,7 @@ from app.course.blocks.normalizer import (
     apply_learning_approach_placement,
     apply_young_audience_apparatus_override,
     draft_to_content,
+    move_learning_objectives_next_to_intro,
     tag_section_intro_illustrations,
     to_sentence_case_heading,
 )
@@ -253,6 +254,22 @@ def test_a_real_source_citation_tag_survives_the_same_filter():
     )
     content = draft_to_content(draft)
     assert "[S1.3]" in content["text"]
+
+
+# A real "[A7.2]"-style artifact citation (app.schemas.research's
+# `render_artifact_excerpts`, resolved by the editor's own citation UI as
+# "Approved earlier material" - frontend/src/lib/editor/citations.ts's
+# `originOf`) must survive this filter exactly like "[S...]" does - it is
+# not a fabricated tag, and stripping it here would silently delete a real
+# citation the editor still depends on, at the one chokepoint that feeds
+# both the editor and the learner-facing export.
+def test_a_real_artifact_citation_tag_survives_the_same_filter():
+    draft = DraftBlock(
+        type=BlockType.PARAGRAPH,
+        text="Use groups/roles to manage permissions by job function [A14.1].",
+    )
+    content = draft_to_content(draft)
+    assert "[A14.1]" in content["text"]
 
 
 # Real, confirmed production inconsistency: a DB scan of generated courses
@@ -515,3 +532,67 @@ class TestApplyLearningApproachPlacement:
         assert apply_learning_approach_placement(
             blocks, ["scenario_based", "situation_based", "hands_on", "example_driven"]
         ) == 0
+
+
+class TestMoveLearningObjectivesNextToIntro:
+    """Root-cause fix for a real, confirmed client complaint on a shipped
+    course: "Learning objectives should be next to topic introduction. Now
+    it is coming after flowchart." - nothing previously pinned a chapter's
+    LEARNING_OBJECTIVES block to any particular position."""
+
+    def test_objectives_after_a_diagram_are_moved_right_after_the_intro(self):
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.IMAGE, "introduction", kind="illustration", illustration_style="section_intro"),
+            _b(BlockType.PARAGRAPH, "introduction", text="topic introduction text"),
+            _b(BlockType.IMAGE, "concept", kind="diagram"),
+            _b(BlockType.LEARNING_OBJECTIVES, "concept", items=["a", "b"]),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+        ]
+        assert move_learning_objectives_next_to_intro(blocks) is True
+        types = [b.type for b in blocks]
+        assert types == [
+            BlockType.HEADING,
+            BlockType.IMAGE,
+            BlockType.PARAGRAPH,
+            BlockType.LEARNING_OBJECTIVES,
+            BlockType.IMAGE,
+            BlockType.PARAGRAPH,
+        ]
+
+    def test_already_directly_after_intro_is_a_no_op(self):
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.PARAGRAPH, "introduction", text="topic introduction text"),
+            _b(BlockType.LEARNING_OBJECTIVES, "concept", items=["a"]),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+        ]
+        before = [b.type for b in blocks]
+        assert move_learning_objectives_next_to_intro(blocks) is False
+        assert [b.type for b in blocks] == before
+
+    def test_objectives_grouped_under_the_intro_s_own_section_key_is_a_no_op(self):
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.PARAGRAPH, "introduction", text="topic introduction text"),
+            _b(BlockType.LEARNING_OBJECTIVES, "introduction", items=["a"]),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+        ]
+        before = [b.type for b in blocks]
+        assert move_learning_objectives_next_to_intro(blocks) is False
+        assert [b.type for b in blocks] == before
+
+    def test_no_learning_objectives_block_is_a_safe_no_op(self):
+        blocks = [
+            _b(BlockType.HEADING, "introduction", text="Intro", level=1),
+            _b(BlockType.PARAGRAPH, "introduction", text="intro text"),
+            _b(BlockType.PARAGRAPH, "concept", text="concept text"),
+        ]
+        assert move_learning_objectives_next_to_intro(blocks) is False
+
+    def test_no_introduction_section_present_is_a_safe_no_op(self):
+        """A custom/uploaded template without an "introduction"/"intro"
+        section key at all must never crash - just nothing to anchor
+        against."""
+        blocks = [_b(BlockType.LEARNING_OBJECTIVES, "custom_section", items=["a"])]
+        assert move_learning_objectives_next_to_intro(blocks) is False

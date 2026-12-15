@@ -164,6 +164,49 @@ def test_a_near_copy_of_an_earlier_block_is_a_duplicate_but_a_paraphrase_is_left
     assert [(issue.block_index, issue.category) for issue in issues] == [(2, "repetition")]
 
 
+# Real, confirmed production case: a client-reviewed course shipped a
+# "Common Mistake" callout's own bullet points restated, phrase for phrase,
+# in a later recap TABLE's Mistake/Symptom/Fix columns - this check could
+# not have caught it either direction before the fix, since a TABLE lives
+# in VISUAL_BLOCK_TYPES, not TEXTUAL_BLOCK_TYPES, and was never compared
+# against anything at all.
+def test_a_table_that_restates_an_earlier_callout_is_also_a_duplicate():
+    callout_text = (
+        "Attaching policies to individual users causes permission sprawl; fix it by attaching to "
+        "groups and managing membership instead of each user directly."
+    )
+    blocks = [
+        _b(BlockType.WARNING, text=callout_text, title="Common Mistake"),
+        _b(
+            BlockType.TABLE,
+            caption="Common beginner pitfalls in IAM",
+            columns=["Mistake", "Symptom", "Fix"],
+            rows=[
+                {"cells": [
+                    "Attaching policies to individual users",
+                    "causes permission sprawl",
+                    "fix it by attaching to groups and managing membership instead of each user directly",
+                ]},
+            ],
+        ),
+    ]
+    issues = _duplicate_text_issues(blocks)
+    assert [(issue.block_index, issue.category) for issue in issues] == [(1, "repetition")]
+
+
+def test_a_table_covering_genuinely_different_content_is_not_flagged():
+    blocks = [
+        _b(BlockType.WARNING, text="Attaching policies to individual users causes permission sprawl.", title="Common Mistake"),
+        _b(
+            BlockType.TABLE,
+            caption="IAM group vs IAM role",
+            columns=["", "IAM Group", "IAM Role"],
+            rows=[{"cells": ["Credentials", "Users use their own credentials", "Temporary credentials via STS"]}],
+        ),
+    ]
+    assert _duplicate_text_issues(blocks) == []
+
+
 def test_the_reviewer_is_given_the_objective_key_concepts_and_research_to_judge_against():
     chapter = BlueprintChapter(
         id="chapter_1", order=1, title="How Plants Make Food",

@@ -341,3 +341,110 @@ async def test_repair_visual_coverage_uses_safe_empty_context_when_unresolvable(
     assert captured["chapter_title"] == ""
     assert captured["section_title"] == ""
     assert captured["key_concept"] == ""
+
+
+# ---------------------------------------------------------------------------
+# retry_failed_visuals - a second, bounded attempt at a block that genuinely
+# FAILED to generate (shows the compact "Visual unavailable" strip - see
+# layout.image_generation_failed). Real, confirmed production case: a
+# client-reviewed course shipped that strip on a learner-facing page, traced
+# to a transient provider rate-limit that never got a second chance.
+# ---------------------------------------------------------------------------
+
+
+def _failed_image(*, block_id: str = "img_failed", chapter_id: str | None = None) -> Block:
+    return Block(
+        id=block_id, type=BlockType.IMAGE,
+        content={"kind": "illustration", "error": "rate limited", "generated": False},
+        meta=BlockMeta(chapter_id=chapter_id) if chapter_id else BlockMeta(),
+    )
+
+
+async def test_retry_failed_visuals_recovers_a_transient_failure(service):
+    from app.course.document.visual_repair import retry_failed_visuals
+    from app.course.templates.registry import load_template
+    from app.schemas.blocks import merge_content
+    from app.services.image_service import ImageService
+
+    async def fake_generate_for_block(self, **kwargs):
+        block = kwargs["block"]
+        block.content = merge_content(
+            block.type, block.content,
+            {"path": "assets/recovered.png", "width": 800, "height": 500, "error": None, "generated": True},
+        )
+        return True
+
+    import pytest as _pytest
+
+    monkeypatch = _pytest.MonkeyPatch()
+    monkeypatch.setattr(ImageService, "generate_for_block", fake_generate_for_block)
+    try:
+        document = CourseDocument(
+            document_id="doc_retry", course_id="crs_retry", course_title="Networking",
+            template_id="technical_v1", meta=DocumentMeta(),
+            pages=[Page(
+                id="page_1", page_number=1, kind="content",
+                blocks=[_heading("Routing"), _paragraph(40), _failed_image()],
+            )],
+        )
+        template = load_template("technical_v1")
+
+        report = await retry_failed_visuals(document, template, images=service.images)
+
+        assert len(report.retried) == 1
+        assert report.still_failed == []
+        image_block = next(b for b in document.pages[0].blocks if b.type is BlockType.IMAGE)
+        assert image_block.content.get("path") == "assets/recovered.png"
+        assert not image_block.content.get("error")
+    finally:
+        monkeypatch.undo()
+
+
+async def test_retry_failed_visuals_leaves_a_permanent_failure_reported_not_hidden(service):
+    from app.course.document.visual_repair import retry_failed_visuals
+    from app.course.templates.registry import load_template
+    from app.services.image_service import ImageService
+
+    async def fake_generate_for_block(self, **kwargs):
+        return False  # every attempt fails again - a genuinely permanent rejection
+
+    import pytest as _pytest
+
+    monkeypatch = _pytest.MonkeyPatch()
+    monkeypatch.setattr(ImageService, "generate_for_block", fake_generate_for_block)
+    try:
+        document = CourseDocument(
+            document_id="doc_retry2", course_id="crs_retry2", course_title="Networking",
+            template_id="technical_v1", meta=DocumentMeta(),
+            pages=[Page(
+                id="page_1", page_number=1, kind="content",
+                blocks=[_heading("Routing"), _paragraph(40), _failed_image()],
+            )],
+        )
+        template = load_template("technical_v1")
+
+        report = await retry_failed_visuals(document, template, images=service.images)
+
+        assert report.retried == []
+        assert len(report.still_failed) == 1
+        image_block = next(b for b in document.pages[0].blocks if b.type is BlockType.IMAGE)
+        assert image_block.content.get("error")  # still flagged, never silently cleared
+    finally:
+        monkeypatch.undo()
+
+
+async def test_retry_failed_visuals_is_a_no_op_with_nothing_to_retry(service):
+    from app.course.document.visual_repair import retry_failed_visuals
+    from app.course.templates.registry import load_template
+
+    document = CourseDocument(
+        document_id="doc_retry3", course_id="crs_retry3", course_title="Networking",
+        template_id="technical_v1", meta=DocumentMeta(),
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=[_heading("Routing"), _paragraph(40)])],
+    )
+    template = load_template("technical_v1")
+
+    report = await retry_failed_visuals(document, template, images=service.images)
+
+    assert report.retried == []
+    assert report.still_failed == []

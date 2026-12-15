@@ -110,6 +110,76 @@ def test_jargon_tags_are_stripped_like_the_pdf_path_already_does():
     assert "Ignoring lags is risky." in all_text
 
 
+def test_richtext_markup_splits_into_separately_formatted_runs():
+    """The editor's inline rich-text formatting (`<b>`/`<i>`/`<u>`/`<s>`/
+    `<sup>`/`<sub>`/`<color c="...">`/`<size pt="...">`/`<font name="...">`
+    - see app.render.richtext) renders as real HTML in the PDF export; a
+    slide deck has no HTML layer, so it must come through as real,
+    independently-formatted OOXML runs instead of literal tag text."""
+    template = load_template("technical_v1")
+    blocks = [
+        Block(
+            type=BlockType.PARAGRAPH,
+            content={"text": 'plain <b>bold</b> and <color c="#ff0000">red</color> text'},
+            style=template.style_for(BlockType.PARAGRAPH),
+        ),
+    ]
+    document = CourseDocument(
+        document_id="doc_pptx_rt", course_id="crs_pptx_rt", course_title="PPTX Richtext Test",
+        template_id="technical_v1",
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=blocks)],
+    )
+    data = _run(PptxService().export_pptx(document))
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor
+
+    prs = Presentation(BytesIO(data))
+    para = prs.slides[0].shapes[0].text_frame.paragraphs[0]
+    runs = {run.text: run for run in para.runs}
+    assert "<" not in para.text
+    assert "plain " in runs and runs["plain "].font.bold is not True
+    assert runs["bold"].font.bold is True
+    assert runs["red"].font.color.rgb == RGBColor.from_string("FF0000")
+
+
+def test_citation_markers_are_stripped_like_the_pdf_path_already_does():
+    """Same defect as `test_jargon_tags_are_stripped_...` above, for the
+    sibling marker: a citation tag ("[S1.3]"/"[G2.5]"/"[A7.2]") resolves
+    only in the editor's own citation UI - a slide deck has no such UI
+    either, so it must get the identical render-boundary cleanup. Real,
+    confirmed production case: a client-reviewed course shipped
+    "...by job function [A14.1]." in a learner-facing page."""
+    template = load_template("technical_v1")
+    blocks = [
+        Block(
+            type=BlockType.PARAGRAPH,
+            content={"text": "Refunds take 30 days [S1.3]."},
+            style=template.style_for(BlockType.PARAGRAPH),
+        ),
+        Block(
+            type=BlockType.PARAGRAPH,
+            content={"text": "Use groups/roles by job function [A14.1]."},
+            style=template.style_for(BlockType.PARAGRAPH),
+        ),
+    ]
+    document = CourseDocument(
+        document_id="doc_pptx_cite", course_id="crs_pptx_cite", course_title="PPTX Citation Test",
+        template_id="technical_v1",
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=blocks)],
+    )
+    data = _run(PptxService().export_pptx(document))
+    from pptx import Presentation
+
+    prs = Presentation(BytesIO(data))
+    all_text = "\n".join(
+        shape.text_frame.text for shape in prs.slides[0].shapes if shape.has_text_frame
+    )
+    assert "[S1.3]" not in all_text
+    assert "[A14.1]" not in all_text
+    assert "Refunds take 30 days." in all_text
+    assert "Use groups/roles by job function." in all_text
+
+
 def test_latex_math_is_rendered_not_left_as_raw_source():
     """Root-cause fix for a real, confirmed bug: a .pptx has no equation-
     object API python-pptx exposes, so a paragraph containing LaTeX math

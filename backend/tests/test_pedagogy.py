@@ -246,6 +246,22 @@ def test_information_mapping_brief_is_unconditional() -> None:
     assert "Classification" not in pedagogy_rules_brief(None)
 
 
+def test_first_use_acronym_expansion_is_unconditional() -> None:
+    """Root-cause fix for a real, confirmed client complaint on a shipped
+    course ("What is CLI. No abbreviation given." / "What is break glass
+    scenario?"): the only pre-existing mechanism for defining an unfamiliar
+    term was the opt-in `<jargon>` tag, gated behind a Learner Profile's
+    cross-domain setting most courses never configure - a course with no
+    profile at all got zero instruction to expand an acronym on first use.
+    Must reach the writer/reviewer prompt even with no Learner Profile set,
+    exactly like the rest of `information_mapping_brief`."""
+    from app.course.pedagogy import information_mapping_brief
+
+    assert "spell it out in full" in information_mapping_brief()
+    assert "spell it out in full" in prompts._rules_brief(_course_input(None))
+    assert "spell it out in full" not in pedagogy_rules_brief(None)
+
+
 def test_slider_defaults_match_the_archetype_table() -> None:
     assert slider_defaults("KG_PRIMARY")["gamification_index"] == 0.9
     assert slider_defaults("HIGHER_ED")["gamification_index"] == 0.0

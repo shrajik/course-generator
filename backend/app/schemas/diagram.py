@@ -202,6 +202,23 @@ DIAGRAM_KINDS = (
     # correction/regeneration can still pin to it, same as `swimlane`.
     "flow_network",
     "radial_flow",
+    # canary_deploy: a real, confirmed gap (the client's own pasted spec
+    # explicitly asked for this and blue_green_deploy by name) - gradual,
+    # OBSERVED traffic shift from an old version to a new one across a few
+    # stages (5% -> 25% -> 50% -> 100%), a genuinely different visual
+    # metaphor (a traffic-split bar per stage - see `_layout_canary_
+    # deploy`) from every other ordered kind here, none of which carry a
+    # real proportion per step. Joins SEQUENTIAL_KINDS below - the stages
+    # happen strictly in this order over time.
+    "canary_deploy",
+    # blue_green_deploy: two environments that exist AT THE SAME TIME (one
+    # live, one standby) with traffic routed to whichever is currently
+    # active - a STRUCTURE (which one is live right now, and the routing
+    # between them), not a time sequence of steps that happen one after
+    # another - same reasoning `hourglass_diagram`'s "two opposing
+    # categorisations, not a time sequence between them" already documents.
+    # Joins RELATIONSHIP_KINDS below.
+    "blue_green_deploy",
 )
 
 # Root-cause fix (kind-selection drift, confirmed twice this session: a
@@ -304,6 +321,10 @@ SEQUENTIAL_KINDS = (
     # bottom (the classic UML sequence-diagram convention) - as sequential
     # as a diagram gets.
     "stage_gate_process", "phased_process", "sequence_diagram",
+    # canary_deploy: see its own comment in DIAGRAM_KINDS above - stages
+    # happen strictly in this order over time (a real, observed traffic
+    # shift), same ordered-chain reasoning as stage_gate_process.
+    "canary_deploy",
 )
 RELATIONSHIP_KINDS = (
     "concept_map", "conceptual", "hierarchy", "schematic", "er_diagram", "matrix", "radial_mindmap", "venn",
@@ -391,6 +412,10 @@ RELATIONSHIP_KINDS = (
     # genuine branch, merge or loop-back), same "a relationship IS its
     # connections" reasoning network_mesh/er_diagram already document.
     "flow_network", "radial_flow",
+    # blue_green_deploy: see its own comment in DIAGRAM_KINDS above - two
+    # environments that both exist right now (one live, one standby), not
+    # a time sequence of steps.
+    "blue_green_deploy",
 )
 # "pyramid" deliberately joins neither tuple, the same reasoning "graph"
 # already documents above: its layers have a top-to-bottom ORDER (narrowest
@@ -568,6 +593,21 @@ def max_nodes_for(kind: str) -> int:
         # realistic exchange between a handful of actors can easily need
         # more messages than actors.
         return 5
+    if kind == "canary_deploy":
+        # A single row that grows wider per stage (see _layout_canary_
+        # deploy) - same "grows wider per node" reasoning gears_process/
+        # puzzle_pieces document above. Confirmed via `validate_rendered_
+        # svg`: 5 is the largest count that still clears MIN_READABLE_PX
+        # at this kind's own box sizing, while 6 already drops below it -
+        # a real canary rollout rarely needs more than a handful of
+        # traffic-percentage checkpoints anyway.
+        return 5
+    if kind == "blue_green_deploy":
+        # The whole point is exactly TWO environments (see _layout_blue_
+        # green_deploy's own docstring) - a third+ card has nowhere
+        # meaningful to go in this shape (no third "colour" in the
+        # convention, no second router arrow drawn for it).
+        return 2
     if kind in ("flow_chart", "process", "data_flow_diagram"):
         # A real, confirmed complaint ("itne bde flow chart ache ni lgte" -
         # a flowchart this big doesn't look good): the generic SEQUENTIAL_
@@ -1679,6 +1719,19 @@ class DiagramSpec(BaseModel):
             # list with no value_pct at all isn't a treemap, just
             # `smart_art`.
             return any(n.value_pct is not None for n in labelled)
+        if kind == "canary_deploy":
+            # The whole point is a GRADUAL, observed traffic shift - needs
+            # at least 2 stages with a real reading each, same "don't fake
+            # a shape the data doesn't have" reasoning gauge_chart/tree_map
+            # already apply above (a single stage has no "gradual" to show
+            # at all).
+            return sum(1 for n in labelled if n.value_pct is not None) >= 2
+        if kind == "blue_green_deploy":
+            # The whole point is exactly two environments - max_nodes_for
+            # already caps this kind at 2, so this only rejects the
+            # degenerate single-node case (one box with no counterpart
+            # isn't a blue-green pair at all).
+            return len(labelled) == 2
         if kind == "phased_process":
             # The whole point is grouping steps into multiple PHASES - at
             # least 2 distinct phases, same "don't fake a shape the data

@@ -58,7 +58,7 @@ from app.course.document.builder import build_document, finalize_toc_page, reflo
 from app.course.document.diagram_compaction import compact_diagrams_for_spacing
 from app.course.document.diagram_splitting import insert_split_diagrams
 from app.course.document.layout import image_generation_failed
-from app.course.document.visual_repair import audit_and_repair_visuals
+from app.course.document.visual_repair import audit_and_repair_visuals, retry_failed_visuals
 from app.services.diagram_diversity import balance_diagram_kinds
 from app.services.diagram_repair import repair_withheld_diagrams
 from app.services.visual_review import VisualReviewService
@@ -1806,6 +1806,24 @@ class CourseService:
                     log.info(
                         "Visual repair for %s: %s page(s) repaired, %s still deficient",
                         record.course_id, len(repair.repaired), len(repair.still_deficient),
+                    )
+                # One bounded extra attempt at every block that genuinely
+                # FAILED to generate (shows the compact "Visual unavailable"
+                # strip) - see app.course.document.visual_repair.
+                # retry_failed_visuals's own module-level comment for the
+                # real, confirmed client-facing bug this fixes (a transient
+                # provider rate-limit that never got a second chance). Run
+                # right here, after every originally-planned visual's first
+                # attempt has already had time to either succeed or
+                # permanently fail.
+                with metrics_phase("visual_retry"):
+                    retry = await retry_failed_visuals(
+                        document, template, images=self.images, job_id=job_id,
+                    )
+                if retry.retried:
+                    log.info(
+                        "Visual retry for %s: %s block(s) recovered, %s still failed",
+                        record.course_id, len(retry.retried), len(retry.still_failed),
                     )
                 # Diagram compaction: a page can still be left with a large
                 # trailing gap even after the above - a flow_chart diagram

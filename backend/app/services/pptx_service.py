@@ -24,6 +24,7 @@ from __future__ import annotations
 import os
 import re
 from collections import Counter
+from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
 
@@ -35,7 +36,8 @@ from pptx.util import Emu, Pt
 
 from app.core.errors import RenderError
 from app.core.logging import get_logger
-from app.render.html_renderer import STATIC_DIR, strip_jargon
+from app.render.html_renderer import STATIC_DIR, strip_citation_markers, strip_jargon
+from app.render.richtext import RichRun, parse_richtext
 from app.schemas.blocks import BlockType
 from app.schemas.document import Block, CourseDocument, Page
 from app.services.storage_service import StorageService, get_storage
@@ -97,6 +99,114 @@ def _set_letter_spacing(run, points: float) -> None:
     standard, stable python-pptx oxml method, not a private hack)."""
     r_pr = run._r.get_or_add_rPr()
     r_pr.set("spc", str(int(round(points * 100))))
+
+
+@dataclass(frozen=True)
+class _RichFormat:
+    """Cumulative inline formatting carried down through nested
+    `app.render.richtext` tags while walking the tree - one immutable
+    instance per recursion level, built via `_RichFormat.apply(tag, attr)`
+    (which returns a NEW instance via `dataclasses.replace`) rather than
+    mutated in place, so a sibling span never leaks a parent's formatting
+    into another sibling."""
+
+    bold: bool = False
+    italic: bool = False
+    underline: bool = False
+    strike: bool = False
+    baseline: int = 0  # OOXML `baseline` units: +30000 ~ superscript, -25000 ~ subscript
+    color: str | None = None
+    size: float | None = None
+    font_name: str | None = None
+
+    def apply(self, tag: str, attr: str) -> "_RichFormat":
+        if tag == "b":
+            return replace(self, bold=True)
+        if tag == "i":
+            return replace(self, italic=True)
+        if tag == "u":
+            return replace(self, underline=True)
+        if tag == "s":
+            return replace(self, strike=True)
+        if tag == "sup":
+            return replace(self, baseline=30000)
+        if tag == "sub":
+            return replace(self, baseline=-25000)
+        if tag == "color":
+            color = _safe_hex_color(attr)
+            return replace(self, color=color) if color else self
+        if tag == "size":
+            size = _safe_pt_size(attr)
+            return replace(self, size=size) if size else self
+        if tag == "font":
+            name = attr.strip()
+            return replace(self, font_name=name) if name else self
+        return self
+
+
+# Same narrow allow-patterns as app.render.richtext's own `_safe_color`/
+# `_safe_pt`/`_safe_font_name` (deliberately duplicated rather than
+# imported: that module's validators return a value ready to go straight
+# into a generated CSS `style="..."` string, which is a different output
+# shape than this module needs - an `RGBColor`/`Pt` object).
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+
+
+def _safe_hex_color(value: str) -> str | None:
+    match = _HEX_COLOR_RE.match(value.strip())
+    return match.group(1) if match else None
+
+
+def _safe_pt_size(value: str) -> float | None:
+    try:
+        size = float(value.strip())
+    except ValueError:
+        return None
+    return size if 1.0 <= size <= 400.0 else None
+
+
+def _apply_richtext_runs(
+    para,
+    text: str,
+    *,
+    base_font_name: str,
+    base_size: float,
+    base_bold: bool,
+    base_italic: bool,
+    base_color: RGBColor,
+) -> None:
+    """Splits `text` into one real pptx run per distinctly-formatted span
+    (per `app.render.richtext`'s tag set), instead of python-pptx's default
+    single run per paragraph - the PDF export already renders this same
+    markup as real HTML (see html_renderer.py's `_render_prose`); a slide
+    deck has no HTML layer, so OOXML run-level formatting is the native
+    equivalent. `sup`/`sub`/strikethrough have no python-pptx `Font`
+    property - set via the same raw-XML `<a:rPr>` approach
+    `_set_letter_spacing` above already uses, not a private hack."""
+
+    def walk(nodes: list, fmt: _RichFormat) -> None:
+        for node in nodes:
+            if isinstance(node, RichRun):
+                walk(node.children, fmt.apply(node.tag, node.attr))
+                continue
+            if not node:
+                continue
+            run = para.add_run()
+            run.text = node
+            run.font.name = fmt.font_name or base_font_name
+            run.font.size = Pt(fmt.size or base_size)
+            run.font.bold = fmt.bold or base_bold
+            run.font.italic = fmt.italic or base_italic
+            run.font.underline = fmt.underline
+            run.font.color.rgb = RGBColor.from_string(fmt.color) if fmt.color else base_color
+            if fmt.strike or fmt.baseline:
+                r_pr = run._r.get_or_add_rPr()
+                if fmt.strike:
+                    r_pr.set("strike", "sngStrike")
+                if fmt.baseline:
+                    r_pr.set("baseline", str(fmt.baseline))
+
+    walk(parse_richtext(text), _RichFormat())
 
 
 def _emu(px: float) -> Emu:
@@ -368,18 +478,26 @@ html,body{{margin:0;padding:0;background:transparent;}}
             para.alignment = overrides.get("align", align)
             if style.line_height:
                 para.line_spacing = style.line_height
-            if overrides.get("bullet"):
-                para.text = f"•  {text}"
-            else:
-                para.text = text
-            run = para.runs[0] if para.runs else para.add_run()
-            run.font.name = font_name
-            run.font.size = Pt(overrides.get("size", style.font_size or default_size))
-            run.font.bold = overrides.get("bold", default_bold or bool(style.font_weight and style.font_weight >= 600))
-            run.font.italic = overrides.get("italic", bool(style.italic))
-            run.font.color.rgb = overrides.get("color", color)
+            prefixed = f"•  {text}" if overrides.get("bullet") else text
+            # `app.render.richtext` tags inside `text` (the editor's inline
+            # rich-text formatting - see that module's own docstring) split
+            # this one paragraph into several real runs, each with its own
+            # bold/italic/underline/strike/sup-sub/colour/size/font on top
+            # of this paragraph's own base style - the PDF export already
+            # renders the identical markup as real HTML; a slide has no
+            # HTML layer, so per-run OOXML formatting is the equivalent.
+            _apply_richtext_runs(
+                para,
+                prefixed,
+                base_font_name=font_name,
+                base_size=overrides.get("size", style.font_size or default_size),
+                base_bold=overrides.get("bold", default_bold or bool(style.font_weight and style.font_weight >= 600)),
+                base_italic=overrides.get("italic", bool(style.italic)),
+                base_color=overrides.get("color", color),
+            )
             if style.letter_spacing:
-                _set_letter_spacing(run, style.letter_spacing)
+                for run in para.runs:
+                    _set_letter_spacing(run, style.letter_spacing)
         return box
 
     async def _add_card_block(self, slide, block: Block, paragraphs: list[tuple[str, dict]]):
@@ -407,7 +525,13 @@ html,body{{margin:0;padding:0;background:transparent;}}
         # defends against - rendered as visible garbage text on every
         # affected slide. Stripped once here, the same way, rather than
         # mutating the stored block.
-        content = strip_jargon(block.content)
+        #
+        # `strip_citation_markers` alongside it for the identical reason: a
+        # citation marker ("[S1.3]"/"[G2.5]"/"[A7.2]") resolves only in the
+        # editor's own citation UI (see that function's own docstring) - a
+        # slide deck has no such UI either, so it needs the same render-
+        # boundary cleanup the PDF path already gets.
+        content = strip_citation_markers(strip_jargon(block.content))
         btype = block.type
 
         if btype == BlockType.HEADING:

@@ -26,7 +26,7 @@ from app.core.concurrency import get_limiter
 from app.core.logging import get_logger
 from app.core.metrics import phase as metrics_phase
 from app.course.document.builder import reflow_document
-from app.course.document.layout import page_visual_fraction
+from app.course.document.layout import image_generation_failed, page_visual_fraction
 from app.course.document.layout_validator import validate_document
 from app.core.ids import block_id as new_block_id
 from app.schemas.blocks import TEXTUAL_BLOCK_TYPES, BlockType
@@ -446,5 +446,103 @@ async def audit_and_repair_visuals(
             len(report.validation_findings),
             report.validation_findings,
         )
+
+    return report
+
+
+class RetryReport(BaseModel):
+    retried: list[dict] = Field(default_factory=list)
+    still_failed: list[dict] = Field(default_factory=list)
+
+
+# Real, confirmed production case: a client-reviewed course shipped the
+# compact "Visual unavailable" strip (see `image_generation_failed`'s own
+# docstring on `layout.py`) on a learner-facing page. Reading the actual
+# generation logs for that failure traced it to a transient Azure OpenAI
+# rate-limit (429) - the exact same recurring rate-limit condition this
+# session diagnosed earlier for slow course generation, here hitting an
+# image request specifically, which `ImageService._draw`'s own bounded,
+# built-in retry (see that method) already absorbs for MOST calls but can
+# still exhaust on an unlucky one. Nothing in the pipeline ever got a
+# SECOND chance at a block that failed this way; once `error` was set, it
+# shipped to the final document exactly as it stood after the first
+# attempt. This is that second chance: one bounded retry, run once per
+# generation job, right where `audit_and_repair_visuals` already runs
+# (after every originally-planned visual has had its first attempt, so a
+# transient failure has had time to clear) - never a new, parallel retry
+# mechanism, the identical `images.generate_for_block` call every other
+# visual in this pipeline goes through, which naturally succeeds this time
+# for a genuinely transient failure and leaves a genuinely permanent one
+# (a hard content-safety rejection even the safety-fallback prompt
+# couldn't clear) exactly as it was - still reported, never hidden.
+MAX_RETRY_FAILED_VISUAL_PASSES = 1
+
+
+async def retry_failed_visuals(
+    document: CourseDocument,
+    template: CourseTemplate,
+    *,
+    images: ImageService,
+    job_id: str = "",
+) -> RetryReport:
+    """One bounded extra attempt at every block that `image_generation_
+    failed` - see this function's own module-level comment just above for
+    why. Mutates `document` in place (re-paginating if anything changed);
+    does not save it - same contract as `audit_and_repair_visuals`."""
+    report = RetryReport()
+    failed_blocks = [
+        block for _page, block in document.iter_blocks() if image_generation_failed(block)
+    ]
+    if not failed_blocks:
+        return report
+
+    context_map = chapter_section_context(document)
+    limiter = get_limiter("visual_retry", images.settings.concurrency_for("visual_repair"))
+
+    async def _retry_one(block: Block) -> tuple[Block, bool]:
+        chapter_title, section_title, key_concept, source_excerpt = context_map.get(
+            block.id, ("", "", "", "")
+        )
+        async with limiter.slot():
+            ok = await images.generate_for_block(
+                course_id=document.course_id,
+                block=block,
+                template=template,
+                course_title=document.course_title,
+                chapter_title=chapter_title,
+                section_title=section_title,
+                key_concept=key_concept,
+                source_excerpt=source_excerpt,
+            )
+        if job_id:
+            # Same freshly-generated-and-validated marker `_plan_and_
+            # generate_one_page` sets above, for the identical reason:
+            # VisualReviewService.review_document runs right after this, in
+            # the same job, and must not spend a redundant vision call on a
+            # visual this pass only just produced.
+            block.content["_qa_job_id"] = job_id
+        return block, ok
+
+    results = await asyncio.gather(*(_retry_one(block) for block in failed_blocks))
+
+    any_recovered = False
+    for block, ok in results:
+        if ok:
+            any_recovered = True
+            report.retried.append({"block_id": block.id, "kind": block.content.get("kind")})
+        else:
+            report.still_failed.append({
+                "block_id": block.id,
+                "reason": block.content.get("error") or "visual generation failed",
+            })
+
+    if any_recovered:
+        # A recovered block's real height is almost always far larger than
+        # the 36pt `MISSING_IMAGE_BOX_HEIGHT` strip it previously occupied -
+        # re-paginating is required, not optional, the same reason `audit_
+        # and_repair_visuals`'s own caller re-checks `image_generation_
+        # failed` before reflowing (see course_service.py's own comment
+        # there).
+        reflow_document(document, template)
 
     return report

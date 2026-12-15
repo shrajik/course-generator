@@ -10,9 +10,18 @@ from app.core.ids import utc_now_iso
 from app.core.logging import get_logger
 from app.course.document.builder import reflow_document
 from app.schemas.blocks import BlockType, merge_content, validate_content
+from app.schemas.diagram import DiagramSpec
 from app.schemas.document import Block, BlockLayout, BlockMeta, BlockStyle, CourseDocument
 from app.schemas.patch import DocumentPatch
 from app.schemas.template import CourseTemplate
+
+# A `diagram`/`concept_experience` IMAGE block is the only kind with a real,
+# re-renderable structured spec behind it (nodes/edges/labels/text_size) -
+# mirrors DocumentService._EDITABLE_KINDS, the manual "Edit diagram"/"Edit
+# visual" modal's own restriction. Kept as a separate literal rather than
+# imported from there: app.services.document_service already imports this
+# module, so the reverse import would be circular.
+_VISUAL_SPEC_EDITABLE_KINDS = ("concept_experience", "diagram")
 
 log = get_logger(__name__)
 
@@ -22,6 +31,14 @@ class PatchResult:
     applied: list[str] = field(default_factory=list)
     rejected: list[dict[str, Any]] = field(default_factory=list)
     images_to_generate: list[str] = field(default_factory=list)
+    # `update_visual_spec` queues its validated spec here rather than
+    # rendering immediately: rendering needs storage I/O (saving the new
+    # SVG/HTML asset) this module deliberately never does itself - same
+    # "validate now, do the real work in the caller" split `images_to_
+    # generate` above already established for `replace_image`. The caller
+    # (DocumentService.ai_edit) renders each one with the exact same
+    # deterministic path the manual visual-spec editor uses.
+    visual_specs_to_apply: dict[str, DiagramSpec] = field(default_factory=dict)
     # Per-block_id list of content keys whose VALUE actually changed for an
     # `update_block` operation - distinct from `applied`, which only records
     # that the operation ran. A real, confirmed bug this closes: a block
@@ -132,6 +149,25 @@ def apply_patch(
                 )
                 block.meta.updated_at = utc_now_iso()
                 result.applied.append(f"update_style:{block.id}")
+
+            elif op_type == "update_visual_spec":
+                located = _locate(document, operation.block_id)
+                if located is None:
+                    _reject(result, operation, "block not found")
+                    continue
+                page, index = located
+                block = document.pages[page].blocks[index]
+                kind = block.content.get("kind")
+                if block.type is not BlockType.IMAGE or kind not in _VISUAL_SPEC_EDITABLE_KINDS:
+                    _reject(result, operation, "block is not an editable diagram/concept visual")
+                    continue
+                try:
+                    spec = DiagramSpec.model_validate(operation.spec)
+                except Exception as exc:  # noqa: BLE001 - surfaced as a rejection, not a crash
+                    _reject(result, operation, f"invalid visual spec: {exc}")
+                    continue
+                result.visual_specs_to_apply[block.id] = spec
+                result.applied.append(f"update_visual_spec:{block.id}")
 
             elif op_type == "delete_block":
                 located = _locate(document, operation.block_id)

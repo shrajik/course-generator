@@ -103,8 +103,32 @@ class PlannerAgent:
             chapter.id = f"chapter_{index}"
             chapter.order = index
             chapter.title = toc_item.title
-            if not chapter.sections and toc_item.sections:
-                chapter.sections = [ChapterSection(title=s) for s in toc_item.sections]
+            if toc_item.sections:
+                # A real, confirmed bug (client-reported: "I think TOC editing
+                # will not consider while generation"): this used to be `if
+                # not chapter.sections and toc_item.sections`, so the user's
+                # edited section list (added/renamed/removed/reordered via
+                # TocEditor.tsx) was only ever honoured when the AI's own
+                # planned chapter happened to have NO sections of its own -
+                # which, since the planner's whole job is to produce sections,
+                # is essentially never. The AI's sections silently won every
+                # time, no matter what the user had just edited. The user's
+                # TOC is supposed to be authoritative for the whole chapter
+                # (see this function's own docstring) - that has to include
+                # its sections, not just its title/order. Reconciled the same
+                # way chapters are just above: one section per TOC entry, in
+                # order, keeping the AI's summary/key_points when a section of
+                # that title still exists (title renamed-in-place keeps
+                # nothing extra, which is correct - it's a new ask), else bare.
+                by_section_title = {
+                    s.title.strip().lower(): s for s in chapter.sections if s.title
+                }
+                chapter.sections = [
+                    by_section_title.get(
+                        section_title.strip().lower(), ChapterSection(title=section_title)
+                    ).model_copy(update={"title": section_title})
+                    for section_title in toc_item.sections
+                ]
             if not chapter.objective:
                 chapter.objective = f"Understand and apply the core ideas of {toc_item.title}."
             if not chapter.research_questions:

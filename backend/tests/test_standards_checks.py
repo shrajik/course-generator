@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from app.agents.reviewer import _pedagogy_issues, _standards_issues
+from app.agents.reviewer import (
+    _bullet_infographic_issues,
+    _diagram_context_issues,
+    _pedagogy_issues,
+    _standards_issues,
+)
 from app.course.design_models import design_issues
 from app.schemas.blocks import BlockType
 from app.schemas.design import DesignModels
@@ -163,3 +168,149 @@ def test_a_decorative_image_is_exported_with_empty_alt_text():
     )
     html = render_document_html(document, load_template("technical_v1"), asset_prefix="../")
     assert 'alt=""' in html and "A pretty swirl" not in html
+
+
+# --- explanatory context around a diagram/flowchart ---------------------------
+
+
+_LONG_PARAGRAPH = (
+    "Before a request is granted, the system checks the caller's identity, "
+    "evaluates every attached policy and only then returns a decision."
+)
+_SHORT_PARAGRAPH = "See below."
+
+
+def _diagram(**content) -> Block:
+    content.setdefault("kind", "diagram")
+    return _b(BlockType.IMAGE, **content)
+
+
+def test_runs_unconditionally_even_without_a_learner_profile_or_design_model():
+    blocks = [_b(BlockType.HEADING, text="A", level=2), _diagram(), _b(BlockType.HEADING, text="B", level=2)]
+    assert _diagram_context_issues(blocks) == []  # no safe target, not that it's silently approved
+
+
+def test_a_diagram_with_a_substantial_paragraph_before_it_is_not_flagged():
+    blocks = [_b(BlockType.PARAGRAPH, text=_LONG_PARAGRAPH), _diagram()]
+    assert _diagram_context_issues(blocks) == []
+
+
+def test_a_diagram_with_a_substantial_paragraph_after_it_is_not_flagged():
+    blocks = [_diagram(), _b(BlockType.PARAGRAPH, text=_LONG_PARAGRAPH)]
+    assert _diagram_context_issues(blocks) == []
+
+
+def test_a_diagram_after_a_too_short_paragraph_is_flagged_at_the_paragraph():
+    blocks = [_b(BlockType.PARAGRAPH, text=_SHORT_PARAGRAPH), _diagram()]
+    issues = _diagram_context_issues(blocks)
+    assert len(issues) == 1
+    assert issues[0].severity == "major"
+    assert issues[0].block_index == 0  # the paragraph, never the diagram's own index
+
+
+def test_a_diagram_before_a_too_short_paragraph_is_flagged_at_the_paragraph():
+    blocks = [_diagram(), _b(BlockType.PARAGRAPH, text=_SHORT_PARAGRAPH)]
+    issues = _diagram_context_issues(blocks)
+    assert len(issues) == 1
+    assert issues[0].block_index == 1
+
+
+def test_a_diagram_flanked_only_by_headings_has_no_safe_surgical_target_and_is_skipped():
+    """No adjacent block is even TEXTUAL_BLOCK_TYPES - a surgical revision can
+    only REPLACE an existing block, never insert a new paragraph, so there is
+    nothing safe to point this at (see _diagram_context_issues's own
+    docstring)."""
+    blocks = [
+        _b(BlockType.HEADING, text="A", level=2), _diagram(),
+        _b(BlockType.HEADING, text="B", level=2),
+    ]
+    assert _diagram_context_issues(blocks) == []
+
+
+def test_a_concept_experience_visual_is_also_checked():
+    blocks = [_diagram(kind="concept_experience"), _b(BlockType.PARAGRAPH, text=_SHORT_PARAGRAPH)]
+    assert len(_diagram_context_issues(blocks)) == 1
+
+
+def test_a_photographic_illustration_is_never_flagged():
+    blocks = [_diagram(kind="illustration"), _b(BlockType.PARAGRAPH, text=_SHORT_PARAGRAPH)]
+    assert _diagram_context_issues(blocks) == []
+
+
+def test_a_decorative_diagram_is_never_flagged():
+    blocks = [_diagram(decorative=True), _b(BlockType.PARAGRAPH, text=_SHORT_PARAGRAPH)]
+    assert _diagram_context_issues(blocks) == []
+
+
+def test_a_diagram_at_the_very_start_or_end_of_the_chapter_only_checks_its_one_real_neighbour():
+    blocks = [_diagram(), _b(BlockType.PARAGRAPH, text=_LONG_PARAGRAPH)]
+    assert _diagram_context_issues(blocks) == []
+    blocks = [_b(BlockType.PARAGRAPH, text=_LONG_PARAGRAPH), _diagram()]
+    assert _diagram_context_issues(blocks) == []
+
+
+# --- bullets that should be infographics ---------------------------------------
+
+
+def _bullets_block(*items: str, numbered: bool = False) -> Block:
+    if numbered:
+        text = "\n".join(f"{i}. {item}" for i, item in enumerate(items, start=1))
+    else:
+        text = "\n".join(f"- {item}" for item in items)
+    return _b(BlockType.PARAGRAPH, text=text)
+
+
+def test_nothing_is_checked_for_a_course_that_never_opted_in_either():
+    # Unconditional, same as _diagram_context_issues - no profile/design needed.
+    blocks = [_bullets_block("Principal", "Action", "Resource", "Effect")]
+    assert len(_bullet_infographic_issues(blocks)) == 1
+
+
+def test_a_short_bulleted_list_of_named_items_is_flagged_as_an_infographic_candidate():
+    blocks = [_bullets_block("Principal", "Action", "Resource", "Effect")]
+    issues = _bullet_infographic_issues(blocks)
+    assert len(issues) == 1
+    assert issues[0].block_index == 0
+    assert "honeycomb" in issues[0].suggestion
+    assert "Principal" in issues[0].suggestion and "Effect" in issues[0].suggestion
+
+
+def test_a_numbered_short_list_is_flagged_with_chevron_process_instead():
+    blocks = [_bullets_block("Validate input", "Check permissions", "Log request", numbered=True)]
+    issues = _bullet_infographic_issues(blocks)
+    assert len(issues) == 1
+    assert "chevron_process" in issues[0].suggestion
+
+
+def test_an_ordinary_paragraph_with_no_bullets_is_never_flagged():
+    blocks = [_b(BlockType.PARAGRAPH, text=_LONG_PARAGRAPH)]
+    assert _bullet_infographic_issues(blocks) == []
+
+
+def test_a_paragraph_with_just_one_incidental_dash_is_never_flagged():
+    blocks = [_b(BlockType.PARAGRAPH, text="This step - the critical one - must run first, then the rest follow.")]
+    assert _bullet_infographic_issues(blocks) == []
+
+
+def test_a_bulleted_list_of_full_sentences_is_never_flagged():
+    """Real explanatory steps (long sentences), not short named items - converting
+    these to a diagram would paraphrase/compress real content, which this check
+    must never risk."""
+    blocks = [_bullets_block(
+        "Open the configuration file and locate the database connection section",
+        "Update the hostname to match your new server's address",
+        "Restart the service so the new configuration takes effect",
+    )]
+    assert _bullet_infographic_issues(blocks) == []
+
+
+def test_too_few_or_too_many_bullet_items_is_never_flagged():
+    blocks = [_bullets_block("Only one item")]
+    assert _bullet_infographic_issues(blocks) == []
+    blocks = [_bullets_block(*[f"Item {i}" for i in range(7)])]
+    assert _bullet_infographic_issues(blocks) == []
+
+
+def test_only_paragraph_blocks_are_checked_not_learning_objectives_or_summary():
+    blocks = [_objectives("Principal", "Action", "Resource", "Effect")]
+    assert _bullet_infographic_issues(blocks) == []

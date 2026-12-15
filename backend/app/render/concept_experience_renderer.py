@@ -185,7 +185,51 @@ def _header_html(spec: DiagramSpec, theme: TemplateTheme) -> str:
     return "".join(parts)
 
 
+# The currently-rendering diagram's own entity-id -> badge-glyph map (see
+# `_build_badge_map`) - a contextvar for the same reason `_diagram_neutral_
+# role` above is one: dozens of call sites hand `_entity_icon_char` just the
+# entity, never the whole diagram, so a sibling-aware dedup can't be a
+# parameter without threading it through every one of them. Defaults to
+# empty, so any caller that builds a card directly (every existing test
+# that doesn't go through `render_concept_experience_html`) keeps the exact
+# per-entity glyph `_entity_icon_char` would compute on its own.
+_diagram_badge_map: "ContextVar[dict[str, str]]" = ContextVar("_diagram_badge_map", default={})
+
+
+def _build_badge_map(entities: list[VisualEntity]) -> dict[str, str]:
+    """One badge glyph per entity, but never the SAME glyph for two
+    different entities in one diagram. Real production case: an IAM
+    diagram's "Users" and "Group" principals both naturally reduce to "U"
+    (one from its own label's initial, one from a planner-supplied
+    `icon="U"`), and a diagram with "Testing" and "Resource ARN scope"
+    both landed on "T" - two unrelated nodes showing the IDENTICAL
+    single-letter badge reads as "these are the same thing", which is
+    worse than no badge at all, and was the client's own complaint ("Top
+    level texts and arrow mistake"/"Unable to understand the flow").
+    First entity to claim a glyph keeps it; any later entity that would
+    collide falls back to the neutral "◆" rather than inventing a
+    different, equally arbitrary letter that could itself mislead."""
+    taken: set[str] = set()
+    result: dict[str, str] = {}
+    for entity in entities:
+        char = _entity_icon_char_for(entity)
+        if char != "◆" and char in taken:
+            char = "◆"
+        taken.add(char)
+        result[entity.id] = char
+    return result
+
+
 def _entity_icon_char(entity: VisualEntity) -> str:
+    """The badge glyph for `entity` within the diagram currently being
+    rendered - the de-duplicated result from `_build_badge_map` when one is
+    installed (see `render_concept_experience_html`), else falls back to
+    this entity's own standalone computation (`_entity_icon_char_for`)."""
+    mapped = _diagram_badge_map.get().get(entity.id)
+    return mapped if mapped is not None else _entity_icon_char_for(entity)
+
+
+def _entity_icon_char_for(entity: VisualEntity) -> str:
     """A card/column/panel is never bare/iconless - if the planner didn't
     supply an icon, a coloured initial-letter avatar stands in so it still
     reads as a deliberate, finished piece of UI. Only for an alphabetic
@@ -1055,13 +1099,73 @@ def _concept_flow_height_estimate(entities: list[VisualEntity], relationships) -
             height += 36.0
         return height
 
-    level_h = _slot_width(busiest, compact=120, wide=190)
-    height = len(levels) * level_h
+    height = sum(_flow_level_card_height(level_entities) for level_entities in levels)
     height += max(len(levels) - 1, 0) * 52.0  # stem+arrowhead row between levels
     for level_entities in levels:
         if any(e.id in back_edge_sources for e in level_entities):
             height += 36.0  # the back-edge badge row under this level
     return height
+
+
+# `.cev-flow-level .cev-card`'s own max-width (220px) minus its own 18px
+# left+right padding (`.cev-card`'s own rule) - the real wrap width a
+# property line draws within.
+_CEV_FLOW_CARD_INNER_W = 184.0
+# A card's own fixed chrome before any property line at all: icon badge +
+# its own margin, the label's own first line, `.cev-card`'s own 14px top+
+# bottom padding and `.cev-props`' own top margin - measured against this
+# representation's real rendered output (see this function's own docstring
+# for the root cause this corrects).
+_CEV_FLOW_CARD_CHROME_H = 92.0
+_CEV_FLOW_LABEL_LINE_H = 20.0
+# `.cev-props`' own 13px font-size at this module's standard ~1.3
+# line-height convention (`_CMP_CELL_LINE_HEIGHT`, defined further down this
+# file - inlined as a literal here, not referenced by name, purely so this
+# constant can sit next to its siblings above instead of after that one).
+_CEV_FLOW_PROP_LINE_H = 13.0 * 1.3
+
+
+def _flow_level_card_height(entities: list[VisualEntity]) -> float:
+    """Wrap-aware per-level card-height estimate for
+    `_concept_flow_height_estimate` - the same root-cause fix
+    `_comparison_table_height`'s own docstring describes for an identical
+    bug class, applied here instead of there.
+
+    Root-cause fix (real, confirmed case: a client-reported IAM diagram -
+    "Users"/"Group"/"Role" principals, each carrying 2-3 real properties
+    like `credentials: password / API keys` - rendered with its lower
+    levels clipped/overlapping, matching the client's own "unable to
+    understand the flow" complaint): the previous estimate blended every
+    entity's label+properties into ONE character count, then interpolated
+    a single height between a 120px floor and a 190px CEILING via
+    `_slot_width` - so a level whose entities each draw 2-3 SEPARATE
+    `.cev-prop` lines (every property is its own line, never one flowing
+    paragraph `_slot_width`'s interpolation could safely approximate) was
+    capped at 190px regardless of how many property lines it actually drew.
+    The real rendered card was taller than that reserved for it, so either
+    `natural_height` stayed under `_MAX_HEIGHT` (no shrink applied at all -
+    scale 1.0) or the computed shrink scale still undershot how much
+    smaller the markup actually needed to be - both leave the real render
+    spilling past the fixed-height box `render_concept_experience_html`'s
+    own CSS transform was supposed to fit it inside.
+
+    Returns the TALLEST entity's own estimated height in this level - every
+    card in a `.cev-flow-level` row stretches to its row's tallest card via
+    plain flexbox `align-items:stretch` (that class sets no override), the
+    same "uniform row" convention `_layout_icon_grid`'s own module-level
+    docstring documents for its sibling diagram-renderer pipeline."""
+    tallest = _CEV_FLOW_CARD_CHROME_H
+    for entity in entities:
+        label = entity.label.strip()
+        label_lines = _cmp_lines_for(label, _CEV_FLOW_CARD_INNER_W) if label else 1
+        height = _CEV_FLOW_CARD_CHROME_H + max(label_lines - 1, 0) * _CEV_FLOW_LABEL_LINE_H
+        for key, value in entity.properties.items():
+            text = f"{key}: {value}".strip(": ")
+            if not text:
+                continue
+            height += _cmp_lines_for(text, _CEV_FLOW_CARD_INNER_W) * _CEV_FLOW_PROP_LINE_H
+        tallest = max(tallest, height)
+    return tallest
 
 
 def _flow_links_html(
@@ -2594,6 +2698,7 @@ def render_concept_experience_html(spec: DiagramSpec, theme: TemplateTheme) -> b
     docstrings for why and the exact, narrow scope of what each changes."""
     theme, neutral_role = _diagram_accent_theme(spec, theme)
     token = _diagram_neutral_role.set(neutral_role)
+    badge_token = _diagram_badge_map.set(_build_badge_map(spec.entities))
     try:
         representation = spec.representation.strip()
         renderer = _REPRESENTATION_RENDERERS.get(representation) or _render_object
@@ -2605,6 +2710,7 @@ def render_concept_experience_html(spec: DiagramSpec, theme: TemplateTheme) -> b
             body = body.replace(b'<div class="cev-root">', b'<div class="cev-root cev-style-flow">', 1)
     finally:
         _diagram_neutral_role.reset(token)
+        _diagram_badge_map.reset(badge_token)
     width, natural_height, capped_height, scale = _fit_scale(spec)
     if scale >= 1.0:
         return body
@@ -2744,6 +2850,20 @@ _CMP_ROW_PAD_Y = 18.0  # .cev-cmp-cell's own 9px top+bottom padding
 _CMP_ROW_MIN_H = 40.0  # a single short line still needs at least this much
 
 
+def _cmp_lines_for(text: str, width: float) -> int:
+    """How many lines `text` wraps onto at `width` px, assuming this
+    module's own `_CMP_CELL_FONT`/`_CMP_CHAR_WIDTH_RATIO` body-text sizing -
+    shared by every wrap-aware height estimate in this module (originally
+    `_comparison_table_height`'s own nested helper; `_flow_level_card_height`
+    reuses it unchanged rather than re-deriving the same character-width
+    arithmetic a second time, see that function's own docstring for the real
+    bug this sharing fixes)."""
+    if not text:
+        return 1
+    chars_per_line = max(int(width / (_CMP_CELL_FONT * _CMP_CHAR_WIDTH_RATIO)), 1)
+    return max(1, math.ceil(len(text) / chars_per_line))
+
+
 def _comparison_table_height(entities: list[VisualEntity]) -> float:
     """Wrap-aware row-height estimate for `_comparison_table_html`'s table,
     shared by `_render_comparison` and `_render_object`'s matching
@@ -2782,17 +2902,11 @@ def _comparison_table_height(entities: list[VisualEntity]) -> float:
     col_w = max((_INNER_WIDTH - corner_w) / num_cols - 20.0, 40.0)  # minus .cev-cmp-cell's own h-padding
     row_label_w = max(corner_w - 24.0, 40.0)  # minus .cev-cmp-row-label's own h-padding
 
-    def lines_for(text: str, width: float) -> int:
-        if not text:
-            return 1
-        chars_per_line = max(int(width / (_CMP_CELL_FONT * _CMP_CHAR_WIDTH_RATIO)), 1)
-        return max(1, math.ceil(len(text) / chars_per_line))
-
     total = 0.0
     for key in keys:
-        row_label_lines = lines_for(key, row_label_w)
+        row_label_lines = _cmp_lines_for(key, row_label_w)
         value_lines = max(
-            (lines_for(e.properties.get(key, "").strip() or "—", col_w) for e in entities),
+            (_cmp_lines_for(e.properties.get(key, "").strip() or "—", col_w) for e in entities),
             default=1,
         )
         row_lines = max(row_label_lines, value_lines)

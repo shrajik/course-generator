@@ -82,17 +82,18 @@ async def test_a_large_trailing_gap_is_closed_by_compacting_the_next_pages_diagr
     # Key table underneath it either) needs more steps than the old ring
     # design did before gap-only compaction has real room to help -
     # confirmed empirically against the current geometry, not guessed.
-    # title="A procedure 0": a plain sequential flow_chart now also rotates
+    # title="A procedure 11": a plain sequential flow_chart now also rotates
     # through several alt visual styles (see _flow_chart_style's own
     # module comment on diagram_renderer) - this title+node-count
     # combination is pinned because it was verified to still hash to
     # "standard", the one style this test's own height assumptions above
     # are about; a style flip isn't a bug, but this test's specific numbers
     # are, so it needs the layout they were actually measured against.
-    # Re-pinned when the "chain" style was added to the rotation (adding a
-    # style shifts every title's hash-modulo landing spot, same as the
-    # "banner"/"scurve"/"ring" additions before it).
-    document = _document(first_page_fill=100.0, n_nodes=6, title="A procedure 0")
+    # Re-pinned when the "spiral" style joined the rotation (adding a style
+    # shifts every title's hash-modulo landing spot, same as the "chain"/
+    # "banner"/"scurve"/"ring" additions before it) - "A procedure 0" no
+    # longer lands on "standard".
+    document = _document(first_page_fill=100.0, n_nodes=6, title="A procedure 11")
 
     report = await compact_diagrams_for_spacing(document, template, storage=storage)
 

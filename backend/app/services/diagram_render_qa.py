@@ -68,6 +68,7 @@ from app.render.diagram_renderer import (
     _PHASE_STEP_LABEL_SIZE,
     _CONVERGE_LABEL_SIZE,
     _SEQ_LABEL_SIZE,
+    _COMPARISON_TABLE_CELL_SIZE,
 )
 from app.schemas.document import CONTENT_WIDTH
 
@@ -1121,6 +1122,18 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         # gears_process's own circled step numbers already aren't checked
         # against either.
         label_base_size = _SEQ_LABEL_SIZE
+    elif kind == "comparison":
+        # A real table (see _layout_comparison): header=18.0, row
+        # label=17.0, cell=16.5 at their own un-shrunk base sizes - the
+        # smallest of the three (the plain body cell text) is the
+        # conservative floor, same rule as every other multi-size kind
+        # above. Needed now that this kind can genuinely grow past
+        # CANVAS_WIDTH for a many-column table (see _layout_comparison's
+        # own docstring) - every other kind here already has its own real
+        # floor registered; this kind used to silently fall through to the
+        # generic LABEL_SIZE=19.0 default only because its canvas, before
+        # that fix, never actually grew past CANVAS_WIDTH either.
+        label_base_size = _COMPARISON_TABLE_CELL_SIZE
     else:
         # iceberg/feedback_loop_process/input_process_output all draw
         # their node content through `_node_block` at LABEL_SIZE, same as

@@ -229,6 +229,7 @@ SUPPORTED = {
     "replace_block",
     "replace_image",
     "update_style",
+    "update_visual_spec",
 }
 
 

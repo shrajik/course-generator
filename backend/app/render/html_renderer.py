@@ -27,6 +27,7 @@ from markupsafe import Markup, escape
 
 from app.course.document.builder import SOURCES_SECTION_KEY
 from app.course.document.layout import image_box_height
+from app.render.richtext import richtext_to_html
 from app.schemas.blocks import BlockType
 from app.course.document.code_cell import (
     cell_parts,
@@ -215,6 +216,81 @@ def strip_jargon(value: Any) -> Any:
     return value
 
 
+# A citation marker ("[S1.3]", "[G2.5]", "[A7.2]" - see app.schemas.research's
+# `render_source_excerpts`/`render_knowledge_excerpts`/
+# `render_artifact_excerpts`) is, exactly like a jargon tag just above, a
+# *content* marker meant for the interactive EDITOR's own citation UI
+# (frontend/src/components/blocks/CitationBadge.tsx turns it into a
+# clickable, labelled badge) - never for a learner reading a static PDF/HTML
+# export, which has no such UI at all and would otherwise show the raw
+# bracket text verbatim. A real, confirmed production case: a client-
+# reviewed course shipped "...by job function [A14.1]." in a "Pro tip"
+# callout, with the client asking "What is A14.1?" - the citation itself is
+# perfectly legitimate (it resolves correctly in the editor), the export
+# path is simply the wrong audience for it. Stripped here, at the render
+# boundary only (mirroring `strip_jargon` immediately above, never the
+# stored Course Document itself, which the editor still needs the real
+# marker in).
+_CITATION_MARKER = re.compile(r"\s?\[[A-Z]\d+(?:\.\d+)?\]")
+
+
+def strip_citation_markers(value: Any) -> Any:
+    """Remove citation markers from a string, or from every string nested
+    inside a list or dict - same shape and same never-mutate-the-original
+    contract as `strip_jargon` above."""
+    if isinstance(value, str):
+        return _CITATION_MARKER.sub("", value)
+    if isinstance(value, list):
+        return [strip_citation_markers(item) for item in value]
+    if isinstance(value, dict):
+        return {key: strip_citation_markers(item) for key, item in value.items()}
+    return value
+
+
+def _strip_render_only_markers(value: Any) -> Any:
+    """The combined render-boundary cleanup every learner-facing text value
+    needs: jargon tags AND citation markers, neither of which belong in a
+    static export. Used at every external call site instead of
+    `strip_jargon` alone - see that function's own docstring and
+    `strip_citation_markers`'s for why each exists independently (the
+    editor/course-player still needs jargon tags; citation markers resolve
+    only in the editor's own UI) and are only ever composed here, at render
+    time.
+
+    Deliberately does NOT also render richtext markup (see `_render_prose`
+    below for that) - this function's one other caller
+    (`inline_fragments[path]`, a concept_experience/toc block) is already a
+    complete, pre-built, trusted raw HTML fragment, not user-authored
+    prose; running it through `richtext_to_html`'s leaf-text escaping would
+    HTML-escape that fragment's own `<div>`/`<span>` markup into visible
+    `&lt;div&gt;` text, breaking the inlined diagram entirely - a real,
+    confirmed regression caught by this module's own test suite."""
+    return strip_citation_markers(strip_jargon(value))
+
+
+def _render_prose(value: Any) -> Any:
+    """Like `_strip_render_only_markers`, plus a final step rendering
+    inline richtext markup (`<b>`/`<i>`/`<color c="...">`/etc. - see
+    app.render.richtext) into real HTML instead of stripping it: unlike
+    jargon/citations, bold/italic/font/color formatting is meant to survive
+    the export, not be removed from it. Scoped to genuine user-authored
+    prose only (`Block.content`/ordinary paragraphs) - never Sources
+    reference lines (those go through `_linkify`'s own separate escaping,
+    which would double-escape or mis-scan a Markup-wrapped string) and
+    never a pre-built HTML fragment (see `_strip_render_only_markers`'s own
+    docstring for why).
+
+    `richtext_to_html` always returns a `Markup` (even when a value has no
+    richtext tags at all), which is exactly what lets this one choke point
+    keep covering every block type's `content`/`paragraphs` with no
+    template changes needed - Jinja's `{{ para }}` already renders a
+    `Markup` unescaped (the same mechanism `_linkify` uses for Sources
+    paragraphs), and `richtext_to_html` does its own leaf-text escaping
+    first, so a plain string with no markup renders byte-identically to
+    Jinja's own default autoescape."""
+    return richtext_to_html(_strip_render_only_markers(value))
+
+
 def _code_context(block: Block) -> dict[str, Any]:
     """A static code block is drawn as the cell's code box - without a Run
     button, status or output."""
@@ -313,7 +389,7 @@ def _source_paragraphs(block: Block) -> list[str | Markup]:
     each paragraph's URL (if any) renders as a real link. Only ever called
     for `block.meta.section_key == SOURCES_SECTION_KEY` (see its call site),
     so this never changes how an ordinary chapter paragraph renders."""
-    return [_linkify(strip_jargon(part)) for part in _paragraphs(block)]
+    return [_linkify(_strip_render_only_markers(part)) for part in _paragraphs(block)]
 
 
 def _image_src(block: Block, asset_prefix: str) -> str | None:
@@ -404,7 +480,7 @@ def render_document_html(
                         # template's own sections (Concept/Process/Case/How
                         # It Works/Technical Example/Best Practices/Common
                         # Mistakes all use this exact pairing).
-                        "paragraphs": strip_jargon(_paragraphs(paragraph)),
+                        "paragraphs": _render_prose(_paragraphs(paragraph)),
                         "image_src": _image_src(block, asset_prefix),
                         "image_width": round(block.layout.width, 2),
                         "image_height": round(block.layout.height, 2),
@@ -438,20 +514,20 @@ def render_document_html(
             if block.content.get("kind") in ("concept_experience", "toc") and path in inline_fragments:
                 # Generated fragments are built from the same AI text, so they
                 # can carry the marker too.
-                inline_html = strip_jargon(inline_fragments[path])
+                inline_html = _strip_render_only_markers(inline_fragments[path])
             blocks.append(
                 {
                     "type": block.type.value,
                     # One choke point: every block type reads its text from
-                    # `content` or `paragraphs`, so stripping both covers
+                    # `content` or `paragraphs`, so rendering both covers
                     # headings, tables, quizzes, lists, exercises and captions
                     # without touching each branch of the Jinja template.
-                    "content": strip_jargon(block.content),
+                    "content": _render_prose(block.content),
                     "css": _css(block, theme),
                     "paragraphs": (
                         _source_paragraphs(block)
                         if block.meta.section_key == SOURCES_SECTION_KEY
-                        else strip_jargon(_paragraphs(block))
+                        else _render_prose(_paragraphs(block))
                     ),
                     "image_src": _image_src(block, asset_prefix),
                     "inline_html": inline_html,

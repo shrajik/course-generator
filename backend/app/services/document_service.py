@@ -267,6 +267,33 @@ class DocumentService:
         if images_failed:
             reflow_document(document, template)
 
+        # `update_visual_spec` operations: render each validated spec
+        # `apply_patch` already queued (see PatchResult.visual_specs_to_
+        # apply's own docstring for why rendering is deferred to here
+        # rather than done inside apply_patch itself) with the exact same
+        # deterministic path the manual "Edit diagram"/"Edit visual" modal
+        # uses. A render failure leaves the block's previous, working
+        # visual untouched (never corrupted mid-write) and is reported
+        # rather than silently claimed as a success - same contract as
+        # images_failed just above.
+        visual_specs_failed: list[str] = []
+        if result.visual_specs_to_apply:
+            for block_id, spec in result.visual_specs_to_apply.items():
+                found = document.find_block(block_id)
+                if found is None:
+                    continue
+                _, block = found
+                kind = block.content.get("kind")
+                try:
+                    self._render_and_apply_visual_spec(document, template, block, kind, spec)
+                except Exception:  # noqa: BLE001 - reported, never a 500 or a corrupted block
+                    log.exception(
+                        "update_visual_spec render failed for %s - leaving its previous visual untouched",
+                        block_id,
+                    )
+                    visual_specs_failed.append(block_id)
+            reflow_document(document, template)
+
         if result.changed:
             await self._save_document(document)
             log.info(
@@ -284,6 +311,7 @@ class DocumentService:
             applied_operations=result.applied,
             rejected_operations=result.rejected,
             images_failed=images_failed,
+            visual_specs_failed=visual_specs_failed,
             changed_fields=result.changed_fields,
             pages=len(document.pages),
         )
@@ -432,19 +460,17 @@ class DocumentService:
         svg_bytes, width, height = render_diagram_svg(spec, template.theme)
         return "svg", svg_bytes, width, height
 
-    async def update_visual_spec(
-        self, document_id: str, block_id: str, spec_update: dict
-    ) -> UpdateConceptVisualSpecResponse:
-        """Re-render a `concept_experience` or `diagram` block from an
-        edited copy of its own spec - a label/color/node-order fix, not a
-        new concept, so this never calls the AI planner. Same renderer each
-        kind's own generation path already uses (`render_concept_experience_
-        html`/`render_diagram_svg`), so the result is exactly as reliable;
-        `reflow_document` repositions any later block if this one's height
-        changed, the same way a freshly generated visual already does."""
-        document, template, block, kind, spec = await self._load_editable_block(
-            document_id, block_id, spec_update
-        )
+    def _render_and_apply_visual_spec(
+        self, document: CourseDocument, template, block, kind: str, spec: DiagramSpec
+    ) -> None:
+        """Render `spec` and merge the result into `block.content` - the one
+        piece of `update_visual_spec` that doesn't need the document reloaded
+        or the block re-located, so `ai_edit`'s `update_visual_spec` patch
+        operation (already holding both, from its own single load) can reuse
+        it directly instead of a second, racing load-modify-save of the same
+        document. Mutates `block`/`document` in place; does not reflow or
+        save - the caller decides when (both current callers reflow/save
+        once, after every change in a batch has been applied, not per-block)."""
         extension, raw_bytes, width, height = self._render_spec(kind, spec, template)
         relative = self.storage.save_asset(document.course_id, raw_bytes, extension=extension)
         block.content = merge_content(
@@ -460,6 +486,21 @@ class DocumentService:
                 "spec": spec.model_dump(mode="json"),
             },
         )
+
+    async def update_visual_spec(
+        self, document_id: str, block_id: str, spec_update: dict
+    ) -> UpdateConceptVisualSpecResponse:
+        """Re-render a `concept_experience` or `diagram` block from an
+        edited copy of its own spec - a label/color/node-order fix, not a
+        new concept, so this never calls the AI planner. Same renderer each
+        kind's own generation path already uses (`render_concept_experience_
+        html`/`render_diagram_svg`), so the result is exactly as reliable;
+        `reflow_document` repositions any later block if this one's height
+        changed, the same way a freshly generated visual already does."""
+        document, template, block, kind, spec = await self._load_editable_block(
+            document_id, block_id, spec_update
+        )
+        self._render_and_apply_visual_spec(document, template, block, kind, spec)
         reflow_document(document, template)
         document.touch()
         await self._save_document(document)

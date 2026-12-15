@@ -26,25 +26,30 @@ from app.services.diagram_style_diversity import (
 )
 
 # Two real titles whose own flow_chart `_flow_chart_style` hash, with a
-# fixed set of 4 linear labels, both naturally land on "step_cards" -
-# found by brute-force search (guaranteed to exist within 9 tries by pure
-# pigeonhole, since there are only 8 possible style outputs), not luck.
+# fixed set of 4 linear labels, both naturally land on "zigzag" - found by
+# brute-force search (guaranteed to exist by pure pigeonhole, since there
+# are only 9 possible style outputs). Re-found after adding the new
+# "spiral" style shifted every title's own hash-modulo pick (the style
+# tuple it divides against grew from 8 to 9 items) - the previous pair
+# ("Procedure 3"/"Procedure 4", both "step_cards") no longer collide
+# post-change, confirmed by _assert_fixtures_still_collide below, which
+# exists for exactly this "this file's own fixtures silently went stale"
+# scenario.
 _FLOW_LABELS = ["Start", "Step A", "Step B", "End"]
-_FLOW_TITLE_A = "Procedure 3"
-_FLOW_TITLE_B = "Procedure 4"
+_FLOW_TITLE_A = "Procedure 2"
+_FLOW_TITLE_B = "Procedure 14"
 
 # Two real titles whose own smart_art `_smart_art_style` hash, with a
 # fixed set of 5 labels, both naturally land on "arrow_wheel" - same
 # brute-force guarantee (12 eligible styles at node_count=5, found well
-# within 12 tries). Re-found after adding the new "fan_wheel" style shifted
-# every title's own hash-modulo pick (the eligible-styles list it divides
-# against grew from 11 to 12 items) - the previous pair ("Concepts 0"/
-# "Concepts 6", both "pinwheel") no longer collide post-change, confirmed
-# by _assert_fixtures_still_collide below, which exists for exactly this
-# "this file's own fixtures silently went stale" scenario.
+# within 50 tries). Re-found because the previous pair ("Concepts 0"/
+# "Concepts 4") had already gone stale from an earlier, separate smart_art
+# style change in this same codebase - confirmed by _assert_fixtures_
+# still_collide below, which exists for exactly this "this file's own
+# fixtures silently went stale" scenario.
 _SMART_ART_LABELS = ["A", "B", "C", "D", "E"]
 _SMART_ART_TITLE_A = "Concepts 0"
-_SMART_ART_TITLE_B = "Concepts 4"
+_SMART_ART_TITLE_B = "Concepts 45"
 
 
 def _assert_fixtures_still_collide() -> None:
@@ -55,8 +60,8 @@ def _assert_fixtures_still_collide() -> None:
     test in this file failing for a confusing, unrelated-looking reason."""
     key_a = _FLOW_TITLE_A + "|" + "|".join(_FLOW_LABELS)
     key_b = _FLOW_TITLE_B + "|" + "|".join(_FLOW_LABELS)
-    assert _flow_chart_style(key_a, allow_standard_only=False) == "step_cards"
-    assert _flow_chart_style(key_b, allow_standard_only=False) == "step_cards"
+    assert _flow_chart_style(key_a, allow_standard_only=False) == "zigzag"
+    assert _flow_chart_style(key_b, allow_standard_only=False) == "zigzag"
     key_a2 = _SMART_ART_TITLE_A + "|" + "|".join(_SMART_ART_LABELS)
     key_b2 = _SMART_ART_TITLE_B + "|" + "|".join(_SMART_ART_LABELS)
     assert _smart_art_style(key_a2, node_count=5) == "arrow_wheel"
@@ -185,7 +190,7 @@ def test_apply_style_diversity_reassigns_a_colliding_second_flow_chart():
     changed = _apply_style_diversity("course_x", spec_b)
     assert changed is True
     assert spec_b.style_override != ""
-    assert spec_b.style_override != "step_cards"
+    assert spec_b.style_override != "zigzag"
     # The override actually takes effect in the renderer's own dispatch -
     # not just a field that sits there unused.
     key_b = spec_b.title + "|" + "|".join(n.label for n in spec_b.nodes)

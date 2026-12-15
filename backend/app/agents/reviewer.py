@@ -351,6 +351,8 @@ class ReviewerAgent:
         review.issues.extend(style_issues(blocks, style))
         review.issues.extend(design_issues(blocks, design))
         review.issues.extend(_standards_issues(blocks, effective_profile, design))
+        review.issues.extend(_diagram_context_issues(blocks))
+        review.issues.extend(_bullet_infographic_issues(blocks))
 
         return deterministic
 
@@ -852,6 +854,178 @@ def _visual_balance_issues(blocks: list[Block]) -> list[str]:
     return issues
 
 
+# A paragraph this short reads as a stray caption fragment, not the real
+# lead-in sentence the client's own complaint asked for ("a brief
+# explanatory sentence... before or after the diagram").
+_MIN_DIAGRAM_CONTEXT_WORDS = 8
+
+
+def _diagram_context_issues(blocks: list[Block]) -> list[ReviewIssue]:
+    """Client-reported complaint: "wherever block diagrams or flowcharts are
+    included, a brief explanatory sentence should ideally be provided before
+    or after the diagram to help readers understand it... this context is
+    missing in a few places." Runs unconditionally - unlike `_pedagogy_
+    issues`/`_standards_issues`, which only apply to a course that opted into
+    a learner profile/design model - because a diagram dropped onto the page
+    with no surrounding prose at all is a basic content-quality gap every
+    course should be held to, not a standards preference some courses never
+    agreed to.
+
+    Flags a genuine structured diagram/flowchart/SmartArt (`image` block
+    with `kind` `diagram` or `concept_experience` - deliberately never a
+    photographic `illustration`, which this complaint was never aimed at,
+    and never a `decorative` image, which carries no content to explain) when
+    NEITHER its immediately preceding nor its immediately following block in
+    reading order is a real textual block (`TEXTUAL_BLOCK_TYPES` - a bare
+    heading or callout doesn't count as the explanatory sentence the client
+    asked for) carrying at least `_MIN_DIAGRAM_CONTEXT_WORDS` words.
+
+    The flagged `block_index` is deliberately the NEAREST adjacent textual
+    block, never the diagram's own index: `Reviewer.review_to_notes` feeds
+    this straight into `WriterAgent._revise_blocks`'s surgical path, which can
+    only REPLACE an existing block at a given index (see `BlockReplacement`'s
+    own docstring) - it can never insert a brand new one. Pointing at the
+    diagram itself would have the revision model either leave it alone (the
+    issue never actually gets fixed) or overwrite the diagram block's own
+    content with prose (destroying the diagram to "fix" the complaint about
+    it). Expanding an existing adjacent paragraph to add the lead-in sentence
+    is the only fix this mechanism can safely make - so when neither neighbour
+    is even a textual-type block to expand (a diagram boxed in by headings/
+    other visuals on both sides), this deterministic check has no safe
+    surgical target and is silently skipped rather than flagged - a genuinely
+    isolated diagram like that is rare, and forcing it through here would
+    mean either a wrong fix or (via `missing_required_blocks`) an expensive
+    whole-chapter rewrite over one sentence, which this reviewer's own
+    `revise_chapter` docstring says to avoid wherever a cheaper fix exists."""
+    issues: list[ReviewIssue] = []
+    last = len(blocks) - 1
+    for index, block in enumerate(blocks):
+        if block.type is not BlockType.IMAGE:
+            continue
+        if (block.content.get("kind") or "") not in ("diagram", "concept_experience"):
+            continue
+        if block.content.get("decorative"):
+            continue
+        prev_block = blocks[index - 1] if index > 0 else None
+        next_block = blocks[index + 1] if index < last else None
+        prev_ok = (
+            prev_block is not None and prev_block.type in TEXTUAL_BLOCK_TYPES
+            and _block_word_count(prev_block) >= _MIN_DIAGRAM_CONTEXT_WORDS
+        )
+        next_ok = (
+            next_block is not None and next_block.type in TEXTUAL_BLOCK_TYPES
+            and _block_word_count(next_block) >= _MIN_DIAGRAM_CONTEXT_WORDS
+        )
+        if prev_ok or next_ok:
+            continue
+        if prev_block is not None and prev_block.type in TEXTUAL_BLOCK_TYPES:
+            target_index = index - 1
+        elif next_block is not None and next_block.type in TEXTUAL_BLOCK_TYPES:
+            target_index = index + 1
+        else:
+            continue
+        issues.append(
+            ReviewIssue(
+                severity="major",
+                category="clarity",
+                block_index=target_index,
+                description=(
+                    "The diagram/flowchart next to this paragraph has no explanatory sentence "
+                    "introducing or explaining it - a reader lands on the figure with no lead-in."
+                ),
+                suggestion=(
+                    "Expand this paragraph to add a short sentence that introduces or explains "
+                    "the diagram/flowchart right next to it, so it isn't dropped in with no context."
+                ),
+            )
+        )
+    return issues
+
+
+# A bullet/numbered list line: an optional leading marker (-, *, a bullet
+# character, or "1."/"1)"), then the item's own text. Group 1 is the marker
+# (its first character tells `_bullet_infographic_issues` whether the author
+# already signalled a real order), group 2 is the item text.
+_BULLET_LINE_RE = re.compile(r"^\s*((?:[-*•])|(?:\d{1,2}[.)]))\s+(.+?)\s*$")
+_MIN_INFOGRAPHIC_ITEMS = 2
+_MAX_INFOGRAPHIC_ITEMS = 6
+_MAX_INFOGRAPHIC_ITEM_WORDS = 8
+
+
+def _bullet_infographic_issues(blocks: list[Block]) -> list[ReviewIssue]:
+    """Client-reported complaint: "Some bullet points could be better
+    presented as infographics to improve visual appeal and readability.
+    However, they are still being displayed as plain text in certain
+    sections." Runs unconditionally, same reasoning as
+    `_diagram_context_issues` just above.
+
+    Flags a `paragraph` block whose ENTIRE text is nothing but a short
+    (2-6 line) bulleted/numbered list, where every item is itself SHORT (at
+    most `_MAX_INFOGRAPHIC_ITEM_WORDS` words) - the exact shape the writer's
+    own prompt already calls out as a `smart_art`/`honeycomb`/
+    `chevron_process` candidate ("a SHORT list (2-6) of named items"), just
+    never actually converted this time. Deliberately narrow: a paragraph
+    that merely contains one incidental dash, or a numbered list of full
+    SENTENCES (real explanatory steps, not short named items), is left
+    alone - converting prose-as-steps into a diagram would paraphrase or
+    compress real content, which this check must never risk; only a block
+    that is unambiguously ALREADY just a bare list of short names/labels
+    qualifies, so turning it into a diagram is a pure presentation change,
+    never a content change. `LEARNING_OBJECTIVES`/`REFLECTION`/`SUMMARY`
+    are deliberately out of scope - those are purpose-built structural
+    checklists every course is expected to show as a plain list, not
+    candidates for this complaint.
+
+    `block_index` points at the paragraph's own index - unlike
+    `_diagram_context_issues`, this fix genuinely replaces THIS block (not
+    an adjacent one), which `BlockReplacement` already supports (`revision_
+    user`'s own prompt explicitly allows a type change "if the reviewer
+    explicitly asked for it" - this issue's `suggestion` does exactly
+    that). The suggested `diagram_kind` is chosen deterministically here,
+    not left to the revision model's own judgement: `chevron_process` when
+    the items are numbered (the author already signalled a real order),
+    `honeycomb` otherwise (the writer's own documented fallback for "no
+    item has a genuine icon-able identity" - safe for arbitrary short
+    labels this check can't itself tell apart from a true smart_art
+    candidate)."""
+    issues: list[ReviewIssue] = []
+    for index, block in enumerate(blocks):
+        if block.type is not BlockType.PARAGRAPH:
+            continue
+        text = str(block.content.get("text", ""))
+        lines = [line for line in text.splitlines() if line.strip()]
+        if not lines:
+            continue
+        matches = [_BULLET_LINE_RE.match(line) for line in lines]
+        if not all(matches):
+            continue
+        if not (_MIN_INFOGRAPHIC_ITEMS <= len(matches) <= _MAX_INFOGRAPHIC_ITEMS):
+            continue
+        items = [match.group(2).strip() for match in matches]
+        if any(len(item.split()) > _MAX_INFOGRAPHIC_ITEM_WORDS for item in items):
+            continue
+        numbered = matches[0].group(1)[0].isdigit()
+        diagram_kind = "chevron_process" if numbered else "honeycomb"
+        issues.append(
+            ReviewIssue(
+                severity="major",
+                category="clarity",
+                block_index=index,
+                description=(
+                    "This block is just a short bulleted list of named items, displayed as "
+                    "plain text - it would read far more clearly as a small infographic."
+                ),
+                suggestion=(
+                    f'Convert this "paragraph" block into an "image" block with '
+                    f'image_kind="diagram", diagram_kind="{diagram_kind}". Keep every item\'s '
+                    f"exact wording as its own node label - never drop, merge, or invent an item. "
+                    f"The items are: {'; '.join(items)}."
+                ),
+            )
+        )
+    return issues
+
+
 # ---------------------------------------------------------------------------
 # teacher checks: the reviewer's per-section verdicts, made actionable
 # ---------------------------------------------------------------------------
@@ -995,6 +1169,81 @@ def _duplicate_text_issues(blocks: list[Block]) -> list[ReviewIssue]:
                 )
                 break
         seen.append((index, runs))
+    issues.extend(_table_restates_earlier_text_issues(blocks))
+    return issues
+
+
+def _table_text(block: Block) -> str:
+    """A table's caption + every column header + every cell, flattened into
+    one string."""
+    content = block.content
+    parts = [str(content.get("caption") or "")]
+    parts.extend(str(c) for c in content.get("columns") or [])
+    for row in content.get("rows") or []:
+        cells = row.get("cells") if isinstance(row, dict) else getattr(row, "cells", [])
+        parts.extend(str(cell) for cell in (cells or []))
+    return " ".join(parts)
+
+
+# A TABLE restating an earlier callout/paragraph needs a DIFFERENT technique
+# from `_runs_of`'s contiguous-5-word-run check above, not just a wider type
+# filter on the same one (checked, real finding, do not "simplify" this
+# back to one shared function without re-reading this comment): the exact
+# same facts, reorganised from flowing prose into discrete table cells
+# (connective words like "Symptom-"/"Fix-"/colons/semicolons dropped, each
+# clause split across its own cell), breaks almost every contiguous 5-word
+# run even when the underlying wording is otherwise identical - confirmed
+# directly: a real client-reported duplicate ("Common Mistake" callout
+# restated in a later Mistake/Symptom/Fix table) measured only ~0.39 run
+# overlap, the correctness threshold, well under `_DUP_SHARE`. A plain
+# bag-of-words Jaccard-style overlap survives that reordering, since it
+# never depends on word ADJACENCY - only real content words, filtered
+# through the same `_DUP_WORD_RE` tokenizer, so "symptom"/"fix" column
+# headers (both already present in the callout's own prose) don't
+# artificially count against the match.
+_TABLE_DUP_WORD_SHARE = 0.6
+_TABLE_DUP_MIN_WORDS = 8
+
+
+def _significant_words(text: str) -> set[str]:
+    return set(_DUP_WORD_RE.findall(text.lower()))
+
+
+def _table_restates_earlier_text_issues(blocks: list[Block]) -> list[ReviewIssue]:
+    """A TABLE whose own words mostly already appeared in an earlier
+    TEXTUAL_BLOCK_TYPES block is very likely the same content restated, not
+    a genuinely new comparison/reference table - see this function's own
+    module-level comment above for why this needs its own, different
+    technique from the contiguous-run check just above."""
+    seen_words: list[tuple[int, set[str]]] = []
+    issues: list[ReviewIssue] = []
+    for index, block in enumerate(blocks):
+        if block.type is BlockType.TABLE:
+            table_words = _significant_words(_table_text(block))
+            if len(table_words) >= _TABLE_DUP_MIN_WORDS:
+                for earlier, earlier_words in seen_words:
+                    shared = len(table_words & earlier_words) / len(table_words)
+                    if shared >= _TABLE_DUP_WORD_SHARE:
+                        issues.append(
+                            ReviewIssue(
+                                severity="major",
+                                category="repetition",
+                                block_index=index,
+                                description=(
+                                    f"This table restates block {earlier}'s own content instead of "
+                                    "adding something new."
+                                ),
+                                suggestion=(
+                                    "Replace it with a table that compares or extends what block "
+                                    f"{earlier} already said, or remove it."
+                                ),
+                            )
+                        )
+                        break
+        if block.type in TEXTUAL_BLOCK_TYPES:
+            words = _significant_words(str(block.content.get("text") or ""))
+            if len(words) >= _TABLE_DUP_MIN_WORDS:
+                seen_words.append((index, words))
     return issues
 
 

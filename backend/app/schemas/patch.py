@@ -107,6 +107,34 @@ class UpdateStyleOp(BaseModel):
     style: dict[str, Any]
 
 
+class UpdateVisualSpecOp(BaseModel):
+    """A `diagram`/`concept_experience` block's own structured spec (nodes,
+    edges, labels, colors, `text_size`) - the SAME zero-AI-call, deterministic
+    re-render the manual "Edit diagram"/"Edit visual" modal already uses
+    (`DocumentService.update_visual_spec`, behind `PUT .../visual-spec`).
+
+    Root-cause fix for a real, confirmed bug: a chat instruction asking only
+    to resize text or tidy spacing on an existing diagram had no operation
+    that could touch its structured spec at all, so EDITOR_SYSTEM's own
+    guidance fell back to `replace_image` - a full AI image-regeneration
+    call that can fail outright ("1 image could not be generated"), is
+    unnecessary network/latency cost for a change the deterministic renderer
+    already does instantly, and risks silently drifting the diagram's actual
+    content (nodes/edges/labels) since a prompt-driven regeneration has no
+    guarantee of reproducing the same structure. `spec` is the FULL edited
+    spec (not a partial patch - same contract as the modal's own PUT body),
+    validated into a real `DiagramSpec` by the patcher before being queued
+    for rendering; `EDITOR_SYSTEM` now prefers this operation over
+    `replace_image` whenever the instruction is about sizing, labels, colors
+    or layout rather than the diagram's actual subject/content."""
+
+    model_config = _AI
+
+    type: Literal["update_visual_spec"] = "update_visual_spec"
+    block_id: str
+    spec: dict[str, Any]
+
+
 PatchOperation = Annotated[
     Union[
         UpdateBlockOp,
@@ -115,6 +143,7 @@ PatchOperation = Annotated[
         ReplaceBlockOp,
         ReplaceImageOp,
         UpdateStyleOp,
+        UpdateVisualSpecOp,
     ],
     Field(discriminator="type"),
 ]
@@ -126,6 +155,7 @@ SUPPORTED_OPERATIONS = (
     "replace_block",
     "replace_image",
     "update_style",
+    "update_visual_spec",
 )
 
 
@@ -169,6 +199,13 @@ class AiEditResponse(BaseModel):
     # working image restored instead of being left blank, and the chat
     # reply should say so plainly rather than repeating "applied".
     images_failed: list[str] = Field(default_factory=list)
+    # Mirrors `images_failed` above, for `update_visual_spec` instead of
+    # `replace_image`: a block listed here had a validated spec queued (so
+    # `applied_operations` already says "update_visual_spec:block_id"), but
+    # the deterministic render itself raised - the block's previous,
+    # working visual is left untouched rather than corrupted, and the chat
+    # reply should say the edit didn't take rather than repeating "applied".
+    visual_specs_failed: list[str] = Field(default_factory=list)
     # Per-block_id list of content keys that actually changed value for an
     # `update_block` operation (see PatchResult.changed_fields's own
     # docstring for the real bug this closes) - lets the caller say exactly
