@@ -7910,6 +7910,21 @@ _CHAIN_BOOKEND_W = 42.0
 _CHAIN_LABEL_SIZE = 16.5
 _CHAIN_DETAIL_SIZE = 13.5
 _CHAIN_CORNER_R = 14.0
+# Width is NOT overridable here, same reasoning as step_cards'
+# _MIN_STEP_CARD_CARD_H: block_w is one global constant used to compute
+# per_row/row_w/the bookend-hugging x-offsets for every row BEFORE any
+# individual block is drawn. Height, though, fits this style's own
+# existing "uniform row" convention exactly like step_cards (a row's
+# block_h already = max(every block's own natural content height) +
+# padding) - an override is one more candidate in that same max().
+_MIN_CHAIN_BLOCK_H = _CHAIN_HEADER_H + 40.0
+_MAX_CHAIN_BLOCK_H = 700.0
+
+
+def _clamp_chain_height_override(node: DiagramNode) -> float | None:
+    if node.height is None:
+        return None
+    return min(_MAX_CHAIN_BLOCK_H, max(_MIN_CHAIN_BLOCK_H, node.height))
 
 
 def _rounded_top_rect_path(x: float, y: float, w: float, h: float, r: float) -> str:
@@ -7972,8 +7987,6 @@ def _layout_process_chain(
     if count == 0:
         return [], 0.0
 
-    label_size = _scaled_font_size(_CHAIN_LABEL_SIZE)
-    detail_size = _scaled_font_size(_CHAIN_DETAIL_SIZE)
     block_w = _CHAIN_BLOCK_W
     inner_w = block_w - 28.0
     gap_x = _CHAIN_GAP_X
@@ -7985,10 +7998,16 @@ def _layout_process_chain(
     # Measure every block's own body height before placing any of them -
     # the same "measure, then place" order every other variable-height
     # stack in this module (ribbon, step_cards, zigzag, banner, scurve)
-    # already follows.
+    # already follows. font_size is per-block (width isn't - see
+    # _MIN_CHAIN_BLOCK_H's own comment).
     block_lines: list[tuple[list[str], list[str]]] = []
     body_text_h: list[float] = []
+    block_fonts: list[tuple[float, float]] = []
     for node in nodes:
+        node_font = _clamp_node_font_override(node, _CHAIN_LABEL_SIZE)
+        label_size = _scaled_font_size(node_font)
+        detail_size = _scaled_font_size(node_font * (_CHAIN_DETAIL_SIZE / _CHAIN_LABEL_SIZE))
+        block_fonts.append((label_size, detail_size))
         label_lines = _wrap(node.label, font_size=label_size, width=inner_w, max_lines=999, bold=True) or ["—"]
         detail_lines = _wrap(node.detail, font_size=detail_size, width=inner_w, max_lines=999)
         block_lines.append((label_lines, detail_lines))
@@ -8030,12 +8049,23 @@ def _layout_process_chain(
             # from.
             row_start_x = MARGIN + _CHAIN_BOOKEND_W + (usable_w - row_w) / 2
         body_h = max(body_text_h[index : index + row_count], default=0.0) + 24.0
-        block_h = _CHAIN_HEADER_H + body_h
+        natural_block_h = _CHAIN_HEADER_H + body_h
+        # A per-node height override is one more candidate in the SAME
+        # max() this row already uses to equalise natural content height -
+        # the whole row grows together, exactly step_cards' own "uniform
+        # row" convention above.
+        row_overrides = [
+            h for h in (
+                _clamp_chain_height_override(nodes[i]) for i in range(index, index + row_count)
+            ) if h is not None
+        ]
+        block_h = max([natural_block_h, *row_overrides])
         block_top = y
         row_centers: list[tuple[float, float, float, float]] = []
         for col in range(row_count):
             node = nodes[index]
             label_lines, detail_lines = block_lines[index]
+            label_size, detail_size = block_fonts[index]
             x = row_start_x + col * (block_w + gap_x)
             cx = x + block_w / 2
             role = _process_role(node)
@@ -8080,7 +8110,8 @@ def _layout_process_chain(
                     weight=400, color=theme.muted_color, font_family=theme.font_family,
                 )
                 parts.append(detail_svg)
-            node_elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+            node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+            node_elements.append(f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>')
             row_centers.append((cx, block_top + block_h / 2, block_w / 2, block_h / 2))
             index += 1
 

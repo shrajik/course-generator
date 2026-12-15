@@ -5438,6 +5438,85 @@ def test_flow_chart_scurve_style_node_without_an_override_is_pixel_identical_to_
     assert a_h == pytest.approx(b_h, abs=0.5)
 
 
+def test_flow_chart_chain_style_respects_a_manual_font_and_height_override():
+    """chain (`_layout_process_chain`): width is NOT overridable (block_w
+    is one global constant used to compute per_row/the bookend-hugging
+    x-offsets for every row - see _MIN_CHAIN_BLOCK_H's own comment), but
+    font_size and height both are - same "uniform row" convention as
+    step_cards: a bigger font or an explicit height request on one block
+    grows the WHOLE ROW together."""
+    nodes = [
+        DiagramNode(id="a", label="Step one", font_size=25.0),
+        DiagramNode(id="b", label="Step two"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="chain")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    from app.render.diagram_renderer import _CHAIN_LABEL_SIZE
+
+    assert _node_font_size(text, "a") == pytest.approx(25.0, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(_CHAIN_LABEL_SIZE, abs=0.1)
+    a_w, a_h = _process_box_rect(text, "a")
+    b_w, b_h = _process_box_rect(text, "b")
+    assert a_w == pytest.approx(b_w, abs=0.5)
+    assert a_h == pytest.approx(b_h, abs=0.5)
+
+    nodes2 = [
+        DiagramNode(id="tall", label="Step one", height=400.0),
+        DiagramNode(id="short", label="Step two"),
+    ]
+    spec2 = DiagramSpec(kind="flow_chart", nodes=nodes2, edges=[], style_override="chain")
+    svg_bytes2, _w2, _h2 = render_diagram_svg(spec2, TemplateTheme())
+    text2 = svg_bytes2.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes2, kind="flow_chart") == []
+    _tall_w, tall_h = _process_box_rect(text2, "tall")
+    _short_w, short_h = _process_box_rect(text2, "short")
+    assert tall_h == pytest.approx(400.0, abs=0.5)
+    assert short_h == pytest.approx(400.0, abs=0.5), "sibling in the same row must grow to match (uniform row)"
+
+
+def test_flow_chart_chain_style_height_override_never_shrinks_below_the_content_s_own_need():
+    """A height override smaller than the row's own natural content height
+    must be floored at that natural height, same rule step_cards already
+    has - never letting a card (or its row siblings) shrink below what
+    their own text needs."""
+    nodes = [
+        DiagramNode(id="tall_text", label="A fairly long multi-word process step label", height=10.0),
+        DiagramNode(id="other", label="Next step"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="chain")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    _width, height = _process_box_rect(text, "tall_text")
+    assert height > 60.0, "height override must never shrink the block below what its own text needs"
+
+
+def test_flow_chart_chain_style_node_without_an_override_is_pixel_identical_to_before():
+    """Regression guard: a chain node with no font_size/height set
+    anywhere renders at exactly the same auto-fit size and default font
+    as before this override feature existed."""
+    from app.render.diagram_renderer import _CHAIN_LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="a", label="Step one"),
+        DiagramNode(id="b", label="Step two"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="chain")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "a") == pytest.approx(_CHAIN_LABEL_SIZE, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(_CHAIN_LABEL_SIZE, abs=0.1)
+    a_w, a_h = _process_box_rect(text, "a")
+    b_w, b_h = _process_box_rect(text, "b")
+    assert a_w == pytest.approx(b_w, abs=0.5)
+    assert a_h == pytest.approx(b_h, abs=0.5)
+
+
 def test_concept_map_focal_node_is_chosen_by_real_connectivity_not_declared_level():
     """Reproduces the reported bug exactly: the declared level==0 node had
     only 1 real edge while a DIFFERENT node was actually the best-connected
