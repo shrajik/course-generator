@@ -4655,13 +4655,15 @@ def _node_font_size(text: str, node_id: str) -> float:
     attribute - the value a per-node font-size override actually drives
     (works for both a process box's `<rect>`-wrapped text and a decision
     diamond's `<polygon>`-wrapped text, since both draw a single `<text>`
-    per node). Prefers a start-anchored text (ribbon's own label, drawn
-    with anchor="start" - see _layout_process_ribbon) over a middle-
-    anchored one, since ribbon ALSO draws a small fixed-size badge-number
-    `<text text-anchor="middle">` earlier in the same group that is never
-    the override-driven element; standard/tree/decision_tree draw only
-    one, middle-anchored, label text per node, so the fallback below
-    still finds it exactly as before this ribbon-specific distinction was
+    per node). Prefers a `<text>` with at least one child `<tspan>` -
+    every real label is drawn via this module's own `_text()`/`_fit_
+    boxed_text()` helpers, which ALWAYS wrap lines in `<tspan>`, whereas
+    ribbon's and step_cards' own small fixed-size step-number badges are
+    hand-written `<text>N</text>` with no tspan at all - without this,
+    the badge (drawn earlier in the same group) would be picked up
+    instead of the actual label it sits beside. standard/tree/
+    decision_tree draw only one tspan-wrapped label text per node, so the
+    fallback below still finds it exactly as before this distinction was
     needed."""
     root = ET.fromstring(text)
     for group in root.iter():
@@ -4669,7 +4671,7 @@ def _node_font_size(text: str, node_id: str) -> float:
             continue
         texts = [el for el in group.iter() if _local_name(el.tag) == "text"]
         for el in texts:
-            if el.get("text-anchor") == "start":
+            if any(_local_name(child.tag) == "tspan" for child in el):
                 return float(el.get("font-size"))
         if texts:
             return float(texts[0].get("font-size"))
@@ -5069,6 +5071,88 @@ def test_flow_chart_ribbon_style_node_without_an_override_is_pixel_identical_to_
     assert _node_font_size(text, "b") == pytest.approx(LABEL_SIZE, abs=0.1)
     a_w, a_h = _decision_diamond_extent(text, "a")
     b_w, b_h = _decision_diamond_extent(text, "b")
+    assert a_w == pytest.approx(b_w, abs=0.5)
+    assert a_h == pytest.approx(b_h, abs=0.5)
+
+
+def test_flow_chart_step_cards_style_respects_a_manual_font_and_height_override():
+    """step_cards (`_layout_process_step_cards`): width is NOT overridable
+    here (card_w is one global constant shared by every card in the
+    diagram, used to compute per_row/row_w/cx BEFORE any card is drawn -
+    see `_MIN_STEP_CARD_CARD_H`'s own comment), but font_size and height
+    both are - a bigger font or an explicit height request on one card
+    grows the WHOLE ROW together (this style's own pre-existing "uniform
+    row" convention: every card on a row already shares one card_h, sized
+    to whichever card's content needs the most room)."""
+    from app.render.diagram_renderer import _STEP_CARD_LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="a", label="Step one", font_size=26.0),
+        DiagramNode(id="b", label="Step two"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="step_cards")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "a") == pytest.approx(26.0, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(_STEP_CARD_LABEL_SIZE, abs=0.1)
+    # Same row - both cards share the one, now-taller card_h the bigger
+    # font forced (this style's own uniform-row rule, unchanged).
+    a_w, a_h = _process_box_rect(text, "a")
+    b_w, b_h = _process_box_rect(text, "b")
+    assert a_w == pytest.approx(b_w, abs=0.5)
+    assert a_h == pytest.approx(b_h, abs=0.5)
+
+    nodes2 = [
+        DiagramNode(id="tall", label="Step one", height=400.0),
+        DiagramNode(id="short", label="Step two"),
+    ]
+    spec2 = DiagramSpec(kind="flow_chart", nodes=nodes2, edges=[], style_override="step_cards")
+    svg_bytes2, _w2, _h2 = render_diagram_svg(spec2, TemplateTheme())
+    text2 = svg_bytes2.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes2, kind="flow_chart") == []
+    _tall_w, tall_h = _process_box_rect(text2, "tall")
+    _short_w, short_h = _process_box_rect(text2, "short")
+    assert tall_h == pytest.approx(400.0, abs=0.5)
+    assert short_h == pytest.approx(400.0, abs=0.5), "sibling in the same row must grow to match (uniform row)"
+
+
+def test_flow_chart_step_cards_style_height_override_never_shrinks_below_the_content_s_own_need():
+    """A height override smaller than the row's own natural content height
+    must be floored at that natural height, never letting it shrink a
+    card (or its row siblings) below what their own text needs."""
+    nodes = [
+        DiagramNode(id="tall_text", label="A fairly long multi-word process step label", height=10.0),
+        DiagramNode(id="other", label="Next step"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="step_cards")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    _width, height = _process_box_rect(text, "tall_text")
+    assert height > 100.0, "height override must never shrink the card below what its own text needs"
+
+
+def test_flow_chart_step_cards_style_node_without_an_override_is_pixel_identical_to_before():
+    """Regression guard: a step_cards node with no font_size/height set
+    anywhere renders at exactly the same auto-fit size and default font
+    as before this override feature existed."""
+    from app.render.diagram_renderer import _STEP_CARD_LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="a", label="Step one"),
+        DiagramNode(id="b", label="Step two"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="step_cards")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "a") == pytest.approx(_STEP_CARD_LABEL_SIZE, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(_STEP_CARD_LABEL_SIZE, abs=0.1)
+    a_w, a_h = _process_box_rect(text, "a")
+    b_w, b_h = _process_box_rect(text, "b")
     assert a_w == pytest.approx(b_w, abs=0.5)
     assert a_h == pytest.approx(b_h, abs=0.5)
 

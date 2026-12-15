@@ -7220,6 +7220,24 @@ _STEP_CARD_ROW_ARROW_GAP = 8.0
 _STEP_CARD_LABEL_SIZE = 18.0
 _STEP_CARD_DETAIL_SIZE = 14.5
 _STEP_CARD_HEADER_H = 78.0
+# A per-node width override has no honest meaning here (unlike ribbon's
+# independent single-column bars): card_w is one GLOBAL constant shared by
+# every card in the diagram, used to compute per_row/row_w/cx BEFORE any
+# individual card is drawn - widening one card would misalign every card
+# after it in its row. Height, though, fits this style's own existing
+# "uniform row" convention (see _layout_process_step_cards's own comment:
+# a row's card_h already = max(every card's own natural content height) +
+# padding) - an override simply becomes one more candidate in that same
+# max(), so the whole row grows together exactly as it already does for
+# an unusually long label, never shrinking any sibling card.
+_MIN_STEP_CARD_CARD_H = _STEP_CARD_HEADER_H + 60.0
+_MAX_STEP_CARD_CARD_H = 700.0
+
+
+def _clamp_step_card_height_override(node: DiagramNode) -> float | None:
+    if node.height is None:
+        return None
+    return min(_MAX_STEP_CARD_CARD_H, max(_MIN_STEP_CARD_CARD_H, node.height))
 _STEP_CARD_ICON_R = 24.0
 _STEP_CARD_NUM_R = 13.0
 _STEP_CARD_CORNER_R = 14.0
@@ -7266,8 +7284,6 @@ def _layout_process_step_cards(
     if count == 0:
         return [], 0.0
 
-    label_size = _scaled_font_size(_STEP_CARD_LABEL_SIZE)
-    detail_size = _scaled_font_size(_STEP_CARD_DETAIL_SIZE)
     card_w = _STEP_CARD_W
     inner_w = card_w - 32.0
     gap_x, gap_y = _STEP_CARD_GAP_X, _STEP_CARD_GAP_Y * gap_scale
@@ -7280,9 +7296,19 @@ def _layout_process_step_cards(
     # `_layout_chevron_process`'s own fixed-width chevrons already follow
     # for width. max_lines is deliberately unbounded (999) for the same
     # "grow, never truncate" reason every shape in this module follows.
+    # Per-node width is NOT overridable here (see _MIN_STEP_CARD_CARD_H's
+    # own comment on why), but font_size is - each card measures its own
+    # text at its own resolved font, feeding the SAME row-wide max() that
+    # already equalises natural content height, so a bigger font on one
+    # card still grows the whole row together rather than overflowing it.
     card_lines: list[tuple[list[str], list[str]]] = []
     card_text_h: list[float] = []
+    card_fonts: list[tuple[float, float]] = []  # (label_size, detail_size) per node
     for node in nodes:
+        node_font = _clamp_node_font_override(node, _STEP_CARD_LABEL_SIZE)
+        label_size = _scaled_font_size(node_font)
+        detail_size = _scaled_font_size(node_font * (_STEP_CARD_DETAIL_SIZE / _STEP_CARD_LABEL_SIZE))
+        card_fonts.append((label_size, detail_size))
         label_lines = _wrap(node.label, font_size=label_size, width=inner_w, max_lines=999, bold=True) or ["—"]
         detail_lines = _wrap(node.detail, font_size=detail_size, width=inner_w, max_lines=999)
         card_lines.append((label_lines, detail_lines))
@@ -7302,7 +7328,17 @@ def _layout_process_step_cards(
         row_w = row_count * card_w + (row_count - 1) * gap_x
         row_start_x = MARGIN + (CANVAS_WIDTH - 2 * MARGIN - row_w) / 2
         body_h = max(card_text_h[index : index + row_count], default=0.0) + 30.0
-        card_h = header_h + body_h
+        natural_card_h = header_h + body_h
+        # A per-node height override is one more candidate in the SAME
+        # max() this row already uses to equalise natural content height -
+        # the whole row grows together (never shrinks any sibling card),
+        # exactly this style's own existing "uniform row" convention.
+        row_overrides = [
+            h for h in (
+                _clamp_step_card_height_override(nodes[i]) for i in range(index, index + row_count)
+            ) if h is not None
+        ]
+        card_h = max([natural_card_h, *row_overrides])
         card_top = y
         for col in range(row_count):
             node = nodes[index]
@@ -7358,6 +7394,7 @@ def _layout_process_step_cards(
                 f'<text x="{num_cx:.1f}" y="{num_cy + 4.5:.1f}" font-size="13" font-weight="800" '
                 f'fill="{stroke}" text-anchor="middle" font-family="{escape(theme.font_family)}">{index + 1}</text>'
             )
+            label_size, detail_size = card_fonts[index]
             text_top = card_top + header_h + 16.0
             label_svg, label_h = _text(
                 cx, text_top + label_size * 0.85, label_lines, font_size=label_size, weight=700,
@@ -7370,7 +7407,8 @@ def _layout_process_step_cards(
                     font_size=detail_size, weight=400, color=theme.muted_color, font_family=theme.font_family,
                 )
                 parts.append(detail_svg)
-            node_elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+            node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+            node_elements.append(f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>')
             centers.append((cx, card_top + card_h / 2, card_w / 2, card_h / 2))
             header_cys.append(header_cy)
             index += 1
