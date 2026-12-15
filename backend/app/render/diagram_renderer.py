@@ -7742,6 +7742,15 @@ _SCURVE_CONNECTOR_H = 60.0
 _SCURVE_ARROW_HALF_W = 36.0
 _SCURVE_NUMBER_SIZE = 34.0
 _SCURVE_CORNER_R = 20.0
+# Width is NOT overridable here - every card deliberately spans the SAME
+# fixed full-bleed width (card_w = CANVAS_WIDTH - 2*MARGIN, not an
+# auto-fit value) as this style's own visual identity, and the connector
+# chevron between cards is centred on that one shared width - the same
+# "one global width every row depends on" reasoning banner's own band_w
+# already documents. Height has no shared-row grouping (one card per
+# node, stacked independently, unlike step_cards), so it is safe per-node.
+_MIN_SCURVE_CARD_H = 2 * _SCURVE_PAD_X + 2 * _SCURVE_ICON_R
+_MAX_SCURVE_CARD_H = 600.0
 
 
 def _layout_process_scurve(
@@ -7770,8 +7779,6 @@ def _layout_process_scurve(
     if count == 0:
         return [], 0.0
 
-    label_size = _scaled_font_size(_SCURVE_LABEL_SIZE)
-    detail_size = _scaled_font_size(_SCURVE_DETAIL_SIZE)
     number_size = _scaled_font_size(_SCURVE_NUMBER_SIZE)
     card_x = MARGIN
     card_w = CANVAS_WIDTH - 2 * MARGIN
@@ -7785,8 +7792,15 @@ def _layout_process_scurve(
     # Measure every card's own height before placing any of them - the
     # same "measure, then place" order every other variable-height stack
     # in this module (ribbon, step_cards, zigzag, banner) already follows.
-    cards: list[tuple[list[str], list[str], float]] = []
+    # font_size is per-card (the big corner number is unaffected - see
+    # _MIN_SCURVE_CARD_H's own comment on why width stays fixed); height
+    # is one more candidate alongside the card's own natural content need,
+    # never allowed to shrink below it.
+    cards: list[tuple[list[str], list[str], float, float, float]] = []
     for node in nodes:
+        node_font = _clamp_node_font_override(node, _SCURVE_LABEL_SIZE)
+        label_size = _scaled_font_size(node_font)
+        detail_size = _scaled_font_size(node_font * (_SCURVE_DETAIL_SIZE / _SCURVE_LABEL_SIZE))
         label_lines = _wrap(node.label, font_size=label_size, width=text_w, max_lines=999, bold=True) or ["—"]
         detail_lines = _wrap(node.detail, font_size=detail_size, width=text_w, max_lines=999)
         text_h = len(label_lines) * label_size * LINE_HEIGHT
@@ -7796,16 +7810,20 @@ def _layout_process_scurve(
         # at the top, below the icon's own row) and the big corner number
         # sitting below it - never let the number's own reserved strip
         # overlap the text, regardless of which one is taller.
-        card_h = max(
+        ideal_card_h = max(
             2 * _SCURVE_PAD_X + 2 * _SCURVE_ICON_R,
             2 * _SCURVE_PAD_X + text_h + number_size + 20.0,
         )
-        cards.append((label_lines, detail_lines, card_h))
+        card_h = (
+            ideal_card_h if node.height is None
+            else max(ideal_card_h, min(_MAX_SCURVE_CARD_H, max(_MIN_SCURVE_CARD_H, node.height)))
+        )
+        cards.append((label_lines, detail_lines, card_h, label_size, detail_size))
 
     elements: list[str] = []
     y = top
     for index, node in enumerate(nodes):
-        label_lines, detail_lines, card_h = cards[index]
+        label_lines, detail_lines, card_h, label_size, detail_size = cards[index]
         role = _process_role(node)
         if role in ("start", "end"):
             fill, stroke = _node_colors(node, role)
@@ -7861,7 +7879,8 @@ def _layout_process_scurve(
                 weight=400, color=detail_color, font_family=theme.font_family, anchor="start",
             )
             parts.append(detail_svg)
-        elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+        node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+        elements.append(f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>')
         y += card_h
 
         if index < count - 1:
