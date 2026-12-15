@@ -10815,9 +10815,21 @@ def _layout_periodic_table(
                 f'<rect x="{MARGIN:.1f}" y="{cursor_y - 11:.1f}" width="14" height="14" rx="3" '
                 f'fill="{swatch_color}" stroke="{theme.border_color}" stroke-width="1"/>'
             )
+            legend_font = _scaled_font_size(12.5)
+            legend_text = f"{element.symbol} ({element.name}) — {node.detail.strip()}"
+            # A highlight's own free-text `detail` previously went straight
+            # into one unbounded `_text` line with no wrapping at all - a
+            # genuinely long note (unlike every other kind's own detail/
+            # label text, all of which already wrap) ran straight off the
+            # canvas edge uncaught. `_wrap` here is the same safeguard
+            # every other kind's own text already gets.
+            legend_lines = _wrap(
+                legend_text, font_size=legend_font, width=CANVAS_WIDTH - 2 * MARGIN - 22.0,
+                max_lines=6,
+            )
             label_svg, label_h = _text(
-                MARGIN + 22, cursor_y, [f"{element.symbol} ({element.name}) — {node.detail.strip()}"],
-                font_size=_scaled_font_size(12.5), weight=500, color=theme.text_color,
+                MARGIN + 22, cursor_y, legend_lines,
+                font_size=legend_font, weight=500, color=theme.text_color,
                 font_family=theme.font_family, anchor="start",
             )
             elements.append(label_svg)
@@ -10959,10 +10971,26 @@ def _layout_graph(spec: DiagramSpec, *, theme: TemplateTheme, top: float) -> tup
     else:
         for index, category in enumerate(categories):
             cx = scale_x(index) + slot_width / 2
+            # A category name as ordinary as "Containerizationability" (no
+            # hyphen to break on) confirmed-broke mid-word here - unlike
+            # the fixed-row-width kinds elsewhere in this module,
+            # `slot_width` genuinely can't grow (it's shared, geometric
+            # bar-position spacing, not a box this one label owns), so the
+            # safe fix is to shrink THIS category's own font (same 0.75px
+            # step `_fit_boxed_text` already uses) until its longest
+            # unbreakable run fits - never affecting the bars/other labels.
+            tick_font = _GRAPH_TICK_LABEL_SIZE
+            longest_run = _longest_unbreakable_run(category)
+            if longest_run > 0:
+                while tick_font > 9.0:
+                    chars_per_line = max(int(slot_width / (tick_font * _SANS_RATIO)), 6)
+                    if longest_run <= chars_per_line:
+                        break
+                    tick_font -= 0.75
             label_svg, _ = _text(
                 cx, plot_bottom + _GRAPH_TICK_LABEL_SIZE + 4,
-                _wrap(category, font_size=_GRAPH_TICK_LABEL_SIZE, width=slot_width),
-                font_size=_GRAPH_TICK_LABEL_SIZE, weight=400, color=theme.muted_color,
+                _wrap(category, font_size=tick_font, width=slot_width),
+                font_size=tick_font, weight=400, color=theme.muted_color,
                 font_family=theme.font_family,
             )
             elements.append(label_svg)

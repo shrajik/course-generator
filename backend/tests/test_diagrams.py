@@ -8380,6 +8380,28 @@ def test_graph_is_usable_requires_matching_series_and_category_lengths():
     ).is_usable()
 
 
+def test_graph_bar_category_label_shrinks_font_rather_than_breaking_mid_word():
+    """Real, confirmed bug: a category name as ordinary as
+    "Containerizationability" (no hyphen to break on) broke mid-word
+    ("Containerizat"/"ionability") against a narrow `slot_width` - unlike
+    the fixed-row-width kinds elsewhere in this module, a bar chart's
+    slot_width is shared geometric bar-position spacing that can't grow
+    for one label, so the fix shrinks that one category's own font
+    instead. Confirmed via a direct repro with the fix disabled."""
+    theme = load_template("technical").theme
+    spec = DiagramSpec(
+        kind="graph", title="t", graph_type="bar",
+        categories=["Containerizationability", "B", "C", "D", "E", "F"],
+        series=[GraphSeries(label="S1", values=[10, 20, 30, 40, 50, 60])],
+    )
+    svg_bytes, _w, _h = render_diagram_svg(spec, theme)
+    text = svg_bytes.decode("utf-8")
+    issues = [i for i in validate_rendered_svg(svg_bytes, kind="graph") if i.kind != "shared_edge_segment"]
+    assert issues == []
+    tspans = re.findall(r"<tspan[^>]*>([^<]*)</tspan>", text)
+    assert "Containerizationability" in tspans
+
+
 def test_graph_is_usable_rejects_an_unknown_graph_type():
     assert not DiagramSpec(
         kind="graph", graph_type="scatter", categories=["A"], series=[GraphSeries(label="s", values=[1])]
@@ -14505,6 +14527,28 @@ def test_periodic_table_highlight_overrides_fill_and_adds_a_legend_entry():
     assert "#fbbf24" in svg
     assert "Highly reactive alkali metal" in svg
     assert "Na (Sodium)" in svg
+
+
+def test_periodic_table_long_highlight_detail_wraps_instead_of_overflowing():
+    """Real, confirmed bug: the highlight legend's own `detail` text used
+    to go straight into one unbounded `<text>` line with no wrapping call
+    at all (every other kind's own detail/label text already wraps) - a
+    genuinely long note ran straight off the canvas edge, uncaught by
+    validate_rendered_svg. Confirmed via a direct repro with the fix
+    disabled (one single long <tspan> instead of several wrapped ones)."""
+    theme = load_template("technical").theme
+    long_detail = (
+        "A long highlight detail describing iron's role in hemoglobin and "
+        "industrial steel manufacturing at considerable length so it must wrap"
+    )
+    spec = DiagramSpec(kind="periodic_table", nodes=[DiagramNode(id="Fe", detail=long_detail)])
+    svg_bytes, _w, _h = render_diagram_svg(spec, theme)
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="periodic_table") == []
+    assert "…" not in text
+    tspans = re.findall(r"<tspan[^>]*>([^<]*)</tspan>", text)
+    legend_tspans = [t for t in tspans if "Fe (Iron)" in t or t in long_detail or any(w in t for w in long_detail.split())]
+    assert len(legend_tspans) > 1, f"expected the legend detail to wrap across multiple tspans, got {legend_tspans!r}"
 
 
 def test_periodic_table_unknown_highlight_id_is_ignored_not_an_error():
