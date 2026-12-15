@@ -4978,6 +4978,115 @@ def test_chain_block_width_widens_for_an_ordinary_long_word_with_no_override_at_
     )
 
 
+def test_hierarchy_box_width_widens_for_an_ordinary_long_word_with_no_override_at_all():
+    """Same pre-existing-bug-class fix as step_cards'/chain's own tests
+    above, found independently on _layout_hierarchy: _node_block's own
+    `width` is always the CALLER's own fixed parameter (never auto-grown
+    by _node_block itself - see its own comment on why), so hierarchy's
+    box_w=190 constant carried the identical risk. "Implementation" (14
+    characters) already broke mid-word here at the plain default, with no
+    font_size override anywhere - _widen_fixed_row_width_for_unbreakable_
+    words (now wired into _layout_hierarchy's own box_w) is the fix."""
+    nodes = [
+        DiagramNode(id="root", label="CEO", level=0),
+        DiagramNode(id="a", label="Implementation", level=1),
+        DiagramNode(id="b", label="VP Sales", level=1),
+    ]
+    edges = [DiagramEdge(source="root", target="a"), DiagramEdge(source="root", target="b")]
+    spec = DiagramSpec(kind="hierarchy", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="hierarchy") == []
+
+    fragments = _node_label_fragments(text, "a")
+    _assert_no_fragment_is_a_mid_word_break(fragments, "Implementation")
+    assert "Implementation" in fragments
+
+
+def test_er_diagram_entity_width_widens_for_an_ordinary_long_word_with_no_override_at_all():
+    """Same pre-existing-bug-class fix, found independently on
+    _layout_er: _ER_ENTITY_W was a flat constant feeding _node_block,
+    with the same risk - a 24-character single word ("Containerization
+    ability") broke as "Containeriz"/"ationabilit"/"y" at the plain
+    default, confirmed via a direct repro with the fix disabled."""
+    nodes = [
+        DiagramNode(id="a", label="Containerizationability"),
+        DiagramNode(id="b", label="Entity B"),
+    ]
+    edges = [DiagramEdge(source="a", target="b", label="has")]
+    spec = DiagramSpec(kind="er_diagram", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="er_diagram") == []
+
+    fragments = _node_label_fragments(text, "a")
+    _assert_no_fragment_is_a_mid_word_break(fragments, "Containerizationability")
+    assert "Containerizationability" in fragments
+
+
+def test_canary_deploy_box_width_widens_for_an_ordinary_long_word_with_no_override_at_all():
+    """Same pre-existing-bug-class fix, found independently on
+    _layout_canary_deploy: _CANARY_BOX_W was a flat constant feeding
+    _node_block, with the same risk - confirmed via a direct repro with
+    the fix disabled."""
+    nodes = [
+        DiagramNode(id="n0", label="Containerizationability"),
+        DiagramNode(id="n1", label="Step 1"),
+        DiagramNode(id="n2", label="Step 2"),
+        DiagramNode(id="n3", label="Step 3"),
+    ]
+    spec = DiagramSpec(kind="canary_deploy", title="t", nodes=nodes)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="canary_deploy")
+    assert [i for i in issues if i.kind != "text_too_small_after_scaling"] == []
+
+    fragments = _node_label_fragments(text, "n0")
+    _assert_no_fragment_is_a_mid_word_break(fragments, "Containerizationability")
+    assert "Containerizationability" in fragments
+
+
+def test_blue_green_deploy_card_width_widens_for_an_ordinary_long_word_with_no_override_at_all():
+    """Same pre-existing-bug-class fix, found independently on
+    _layout_blue_green_deploy: _BLUE_GREEN_CARD_W was a flat constant
+    feeding _node_block, with the same risk - confirmed via a direct
+    repro with the fix disabled (rendered as the two separate fragments
+    'Containerizationabilit'/'y', and validate_rendered_svg did not even
+    flag it, since that QA pass does not itself check for mid-word
+    breaks)."""
+    nodes = [
+        DiagramNode(id="n0", label="Containerizationability"),
+        DiagramNode(id="n1", label="Step 1"),
+    ]
+    spec = DiagramSpec(kind="blue_green_deploy", title="t", nodes=nodes)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="blue_green_deploy") == []
+
+    fragments = _node_label_fragments(text, "n0")
+    _assert_no_fragment_is_a_mid_word_break(fragments, "Containerizationability")
+    assert "Containerizationability" in fragments
+
+
+def test_org_chart_box_width_widens_for_an_ordinary_long_word_with_no_override_at_all():
+    """Same pre-existing-bug-class fix, found independently on
+    _layout_org_chart: its own box_w=190 constant fed _fit_boxed_text's
+    own shrink-to-11px-min_size loop, which still fell back to an
+    ellipsis truncation for a 24-character word once even min_size wasn't
+    enough - confirmed via a direct repro with the fix disabled."""
+    nodes = [
+        DiagramNode(id="lead", label="Project Director", level=0),
+        DiagramNode(id="eng", label="Containerizationability", level=1, detail="John Smith"),
+    ]
+    edges = [DiagramEdge(source="lead", target="eng")]
+    spec = DiagramSpec(kind="org_chart", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="org_chart") == []
+    assert "…" not in text
+    assert "Containerizationability" in text
+
+
 def test_node_block_font_override_with_no_override_is_unaffected_by_the_word_break_cap():
     """Regression guard: a diagram with no font_size override at all must
     render at exactly the same default size as before this safety cap

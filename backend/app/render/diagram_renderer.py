@@ -6371,6 +6371,35 @@ def _widen_fixed_row_width_for_unbreakable_words(
     return min(_MAX_FIXED_ROW_CARD_W, needed)
 
 
+def _node_block_reserved_w(
+    nodes: list[DiagramNode], *, icon_badge: bool = False, badge: bool = False,
+) -> float:
+    """The worst-case icon-gutter `_node_block` could reserve for ANY of
+    `nodes` - mirrors its own `reserved_w` formula exactly (`has_icon or
+    numbered_icon_circle` -> `2 * _ICON_BADGE_RADIUS + 14.0`, a bare
+    `badge` -> `28.0`, neither -> `0.0`), so a caller computing its own
+    shared row width via `_widen_fixed_row_width_for_unbreakable_words`
+    passes the SAME inner-text-width budget `_node_block` will actually
+    draw at. Takes the max across every node (not just one) because a row
+    sharing one width must stay wide enough even for the ONE sibling that
+    happens to carry an icon, not just the "typical" node in that row.
+    `icon_badge` mirrors the caller's own fixed `icon_badge=` kwarg to
+    `_node_block`; `badge` is True when the caller always passes a
+    non-empty `badge=` string (e.g. `canary_deploy`'s own `badge=str(
+    index + 1)`) - a real, confirmed gap this parameter fixes: a caller
+    passing a plain step-number badge with no icon still reserves 28px
+    for it, which this helper previously always treated as 0."""
+    worst = 0.0
+    for node in nodes:
+        has_icon = bool(node.icon)
+        numbered_icon_circle = icon_badge and not has_icon and badge
+        if has_icon or numbered_icon_circle:
+            worst = max(worst, 2 * _ICON_BADGE_RADIUS + 14.0)
+        elif badge:
+            worst = max(worst, 28.0)
+    return worst
+
+
 def _draw_process_box(
     node: DiagramNode, *, cx: float, cy: float, width: float, height: float, theme: TemplateTheme,
     colors: tuple[str, str], base_size: float = STANDARD_FLOWCHART_LABEL_SIZE,
@@ -8888,7 +8917,21 @@ def _layout_hierarchy(
         rows.setdefault(max(node.level, 0), []).append(node)
     levels = sorted(rows)
 
-    box_w = 190.0
+    # A real, confirmed bug: box_w was a flat constant regardless of its
+    # own labels, the same defect as step_cards'/chain's own identical one
+    # (see _widen_fixed_row_width_for_unbreakable_words's own docstring) -
+    # an everyday word ("Implementation") already broke mid-word with no
+    # font_size override involved at all, since _node_block's width is
+    # always the CALLER's own parameter, never auto-grown by _node_block
+    # itself (see its own comment on why). `_node_block_reserved_w` is the
+    # worst-case icon-gutter this row's own nodes could need (a node
+    # WITHOUT an icon still shares the same row width as a sibling that
+    # has one).
+    reserved_w = _node_block_reserved_w(nodes)
+    box_w = _widen_fixed_row_width_for_unbreakable_words(
+        nodes, default_width=190.0, default_font=LABEL_SIZE,
+        detail_font_fraction=DETAIL_SIZE / LABEL_SIZE, padding=2 * BOX_PADDING + reserved_w,
+    )
     row_gap = 56.0
 
     # Canvas width (and therefore each row's own centred starting x) needs
@@ -9348,8 +9391,22 @@ def _layout_er(
     def is_relationship(n: DiagramNode) -> bool:
         return n.shape_role.strip().lower() == "relationship"
 
+    # A real, confirmed bug: _ER_ENTITY_W was a flat constant regardless of
+    # its own labels, the same defect as step_cards'/chain's own identical
+    # one (see _widen_fixed_row_width_for_unbreakable_words's own
+    # docstring) - an everyday word ("Containerizationability") already
+    # broke mid-word via _node_block with no font_size override involved
+    # at all. Only entity nodes feed this (relationship diamonds use their
+    # own _ER_DIAMOND_W/_draw_diamond, which already has its own shrink-
+    # to-fit safety net).
+    entity_w = _widen_fixed_row_width_for_unbreakable_words(
+        [n for n in main_nodes if not is_relationship(n)], default_width=_ER_ENTITY_W,
+        default_font=LABEL_SIZE, detail_font_fraction=DETAIL_SIZE / LABEL_SIZE,
+        padding=2 * BOX_PADDING + _node_block_reserved_w(main_nodes),
+    )
+
     def own_width(n: DiagramNode) -> float:
-        return _ER_DIAMOND_W if is_relationship(n) else _ER_ENTITY_W
+        return _ER_DIAMOND_W if is_relationship(n) else entity_w
 
     def fan_width(n: DiagramNode) -> float:
         attrs = attrs_by_parent.get(n.id, [])
@@ -9386,10 +9443,10 @@ def _layout_er(
             main_bottom = max(main_bottom, main_top + _ER_DIAMOND_H)
         else:
             svg, height = _node_block(
-                node, x=cx - _ER_ENTITY_W / 2, y=main_top, width=_ER_ENTITY_W, theme=theme, box_shape="sharp"
+                node, x=cx - entity_w / 2, y=main_top, width=entity_w, theme=theme, box_shape="sharp"
             )
             elements.append(svg)
-            positions[node.id] = (cx, main_top + height / 2, _ER_ENTITY_W, height)
+            positions[node.id] = (cx, main_top + height / 2, entity_w, height)
             main_bottom = max(main_bottom, main_top + height)
 
         attrs = attrs_by_parent.get(node.id, [])
@@ -15196,7 +15253,19 @@ def _layout_canary_deploy(
     if count == 0:
         return [], CANVAS_WIDTH, 0.0
 
-    box_w = _CANARY_BOX_W
+    # A real, confirmed bug: _CANARY_BOX_W was a flat constant regardless
+    # of its own labels, the same defect as step_cards'/chain's own
+    # identical one (see _widen_fixed_row_width_for_unbreakable_words's
+    # own docstring) - an everyday word ("Containerizationability")
+    # already broke mid-word via _node_block with no font_size override
+    # involved at all. badge=True: every card below gets a plain step-
+    # number badge (`badge=str(index + 1)`), which _node_block itself
+    # always reserves 28px for.
+    box_w = _widen_fixed_row_width_for_unbreakable_words(
+        nodes, default_width=_CANARY_BOX_W, default_font=LABEL_SIZE,
+        detail_font_fraction=DETAIL_SIZE / LABEL_SIZE,
+        padding=2 * BOX_PADDING + _node_block_reserved_w(nodes, badge=True),
+    )
     gap_x = _CANARY_GAP_X
     total_w = count * box_w + (count - 1) * gap_x
     canvas_w = max(CANVAS_WIDTH, total_w + 2 * MARGIN)
@@ -15294,7 +15363,10 @@ def _layout_blue_green_deploy(
 
     active_index = next((i for i, n in enumerate(nodes) if _is_active(n)), count - 1)
 
-    card_w = _BLUE_GREEN_CARD_W
+    card_w = _widen_fixed_row_width_for_unbreakable_words(
+        nodes, default_width=_BLUE_GREEN_CARD_W, default_font=LABEL_SIZE,
+        detail_font_fraction=DETAIL_SIZE / LABEL_SIZE, padding=2 * BOX_PADDING,
+    )
     gap_x = _BLUE_GREEN_CARD_GAP
     total_w = count * card_w + max(count - 1, 0) * gap_x
     canvas_w = max(CANVAS_WIDTH, total_w + 2 * MARGIN)
@@ -15450,7 +15522,23 @@ def _layout_org_chart(
         rows.setdefault(max(node.level, 0), []).append(node)
     levels = sorted(rows)
 
-    box_w = 190.0
+    # A real, confirmed bug: this box_w was a flat constant regardless of
+    # its own labels, like step_cards'/chain's own identical defect (see
+    # _widen_fixed_row_width_for_unbreakable_words's own docstring) - an
+    # everyday technical term ("Containerization", "Internationalization")
+    # could force _fit_boxed_text's own shrink-to-11px-min_size loop to
+    # exhaust and fall back to an ellipsis truncation rather than wrap.
+    # `default_font=11.0` (not _ORG_CHART_LABEL_SIZE) is deliberate: that
+    # loop can shrink EITHER the title or role line down to its own
+    # min_size=11.0 independently before giving up, so 11.0 is the real
+    # worst-case font this box ever needs to stay wide enough for.
+    # padding=32.0 = the 20.0 this box's own call below subtracts from
+    # box_w for `_fit_boxed_text`'s `width=` PLUS that function's own
+    # internal `2 * padding` (6.0 each side, its own default) - the real
+    # usable text width is `box_w - 20.0 - 12.0`, not just `box_w - 20.0`.
+    box_w = _widen_fixed_row_width_for_unbreakable_words(
+        nodes, default_width=190.0, default_font=11.0, detail_font_fraction=1.0, padding=32.0,
+    )
     box_h = 72.0
     row_gap = 50.0
     gap_x = 24.0
