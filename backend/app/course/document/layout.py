@@ -697,6 +697,21 @@ def estimate_height(block: Block) -> float:
         )
         return total + 8
 
+    if t is BlockType.LIST:
+        # Unlike LEARNING_OBJECTIVES/REFLECTION, a LIST block's optional
+        # `title` is plain bolded body text (see course.html.j2), not a
+        # fixed-height colour-accent label bar - so it costs `th(title)`
+        # like any other line of text, not a flat 26.0.
+        total = 2 * pad
+        if content.get("title"):
+            total += th(content["title"]) + 6
+        if content.get("intro"):
+            total += th(content["intro"]) + 6
+        total += _list_height(
+            content.get("items") or [], font_size=font_size, width=width, lh=lh
+        )
+        return total + 8
+
     # Unknown type - be generous.
     return th(content.get("text")) + 40
 
@@ -708,6 +723,7 @@ def estimate_height(block: Block) -> float:
 _SPLITTABLE_LIST_KEYS: dict[BlockType, str] = {
     BlockType.LEARNING_OBJECTIVES: "items",
     BlockType.REFLECTION: "items",
+    BlockType.LIST: "items",
     BlockType.SUMMARY: "key_takeaways",
     # Root-cause fix for a real, confirmed bug: a QUIZ block with enough
     # questions to exceed a full page was never splittable at all (missing
@@ -814,7 +830,13 @@ def _split_list(block: Block, key: str, available: float) -> tuple[Block, Block]
     for cut in range(len(items) - 1, 0, -1):
         head = _clone(block, {**block.content, key: items[:cut]}, continued=False)
         if _fits(head, available):
-            tail_content = {**block.content, key: items[cut:], "title": ""}
+            # Real, confirmed gap this closes: only "title" was ever cleared
+            # here, so a LEARNING_OBJECTIVES/REFLECTION/LIST block with an
+            # `intro` sentence repeated that same sentence a second time,
+            # right before the continuation fragment's items - the same
+            # "a continued block must not re-show what the reader already
+            # saw" contract "title" already gets, just missed for `intro`.
+            tail_content = {**block.content, key: items[cut:], "title": "", "intro": ""}
             if key == "key_takeaways":
                 tail_content["next_steps"] = block.content.get("next_steps") or []
                 head.content["next_steps"] = []

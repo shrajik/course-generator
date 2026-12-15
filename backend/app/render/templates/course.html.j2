@@ -350,6 +350,23 @@
       {% if c.get('intro') %}<p>{{ c.get('intro') }}</p>{% endif %}
       {% if c.get('items') %}<ul>{% for item in c.get('items') %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
 
+    {%- elif b.type == 'list' -%}
+      {# A generic mid-chapter enumeration (see app.schemas.blocks.BlockType.LIST's
+         own docstring) - plain bolded text for its optional title, not the
+         colour-accent ".label" bar above, since this is ordinary body
+         content, not a distinct pedagogical callout like Learning
+         Objectives. `ordered` (false by default) switches between a real
+         <ol> and <ul> so the browser/PDF renderer's own native hanging
+         indent keeps every item's number/bullet and wrapped text aligned -
+         exactly the alignment a plain "1. ... 2. ... 3. ..." paragraph
+         could never give, since it is just one run-on sentence. #}
+      {% if c.get('title') %}<p><strong>{{ c.get('title') }}</strong></p>{% endif %}
+      {% if c.get('intro') %}<p>{{ c.get('intro') }}</p>{% endif %}
+      {% if c.get('items') %}
+        {% if c.get('ordered') %}<ol>{% for item in c.get('items') %}<li>{{ item }}</li>{% endfor %}</ol>
+        {% else %}<ul>{% for item in c.get('items') %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
+      {% endif %}
+
     {%- else -%}
       {% for para in b.paragraphs %}<p>{{ para }}</p>{% endfor %}
     {%- endif -%}

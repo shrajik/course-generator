@@ -45,6 +45,7 @@ export const BLOCK_REGISTRY: Record<BlockType, ComponentType<BlockViewProps>> = 
   learning_objectives: ListBlock,
   challenge: ExerciseBlock,
   reflection: ListBlock,
+  list: ListBlock,
 };
 
 export function getBlockRenderer(type: BlockType): ComponentType<BlockViewProps> {

@@ -71,7 +71,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.core.concurrency import get_limiter
 from app.core.config import Settings
 from app.core.logging import get_logger
-from app.schemas.blocks import TEXTUAL_BLOCK_TYPES
+from app.schemas.blocks import TEXT_BEARING_BLOCK_TYPES, extractable_text
 from app.schemas.document import Block
 from app.schemas.draft import StructuralFinding
 from app.schemas.research import ChapterResearch
@@ -169,9 +169,9 @@ def check_source_overlap(
     flagged: set[int] = set()
     findings: list[StructuralFinding] = []
     for index, block in enumerate(blocks):
-        if block.type not in TEXTUAL_BLOCK_TYPES:
+        if block.type not in TEXT_BEARING_BLOCK_TYPES:
             continue
-        block_runs = _runs_of(str(block.content.get("text") or ""))
+        block_runs = _runs_of(extractable_text(block.type, block.content))
         if len(block_runs) < _MIN_RUNS:
             continue
         for item in corpus:
@@ -256,9 +256,9 @@ def _candidate_blocks(
     budget is spent where layer 1 cannot already see."""
     candidates = []
     for index, block in enumerate(blocks):
-        if index in already_flagged or block.type not in TEXTUAL_BLOCK_TYPES:
+        if index in already_flagged or block.type not in TEXT_BEARING_BLOCK_TYPES:
             continue
-        text = str(block.content.get("text") or "").strip()
+        text = extractable_text(block.type, block.content).strip()
         if len(text.split()) < _WEB_CHECK_MIN_WORDS:
             continue
         candidates.append((index, text))

@@ -30,6 +30,7 @@ export const BLOCK_LABELS: Record<BlockType, string> = {
   learning_objectives: "Learning Objectives",
   challenge: "Challenge",
   reflection: "Reflection",
+  list: "List",
 };
 
 /** Block types whose primary styling is typography rather than a panel. */
@@ -44,6 +45,7 @@ export const TEXT_BLOCK_TYPES: BlockType[] = [
   "summary",
   "learning_objectives",
   "reflection",
+  "list",
   "case_study",
   "exercise",
   "challenge",
@@ -192,6 +194,7 @@ const DEFAULT_CONTENT: Record<BlockType, BlockContent> = {
     difficulty: "hard",
   },
   reflection: { title: "Reflection", items: ["A question to sit with."], intro: "" },
+  list: { title: "", items: ["First point", "Second point"], intro: "", ordered: false },
 };
 
 const DEFAULT_HEIGHT: Partial<Record<BlockType, number>> = {
@@ -207,6 +210,7 @@ const DEFAULT_HEIGHT: Partial<Record<BlockType, number>> = {
   summary: 140,
   learning_objectives: 120,
   reflection: 110,
+  list: 90,
   case_study: 200,
   story: 140,
 };
@@ -229,6 +233,7 @@ export const INSERTABLE_TYPES: BlockType[] = [
   "summary",
   "learning_objectives",
   "reflection",
+  "list",
   "case_study",
   "story",
   "divider",

@@ -120,7 +120,7 @@
   "allowed_block_types": [
     "heading", "paragraph", "image", "quote", "callout", "code", "code_cell", "table", "quiz",
     "exercise", "case_study", "story", "tip", "warning", "summary", "divider",
-    "learning_objectives", "challenge", "reflection"
+    "learning_objectives", "challenge", "reflection", "list"
   ],
   "required_block_types": [
     "heading", "paragraph", "learning_objectives", "exercise", "quiz", "summary"
@@ -168,6 +168,7 @@
     "summary": { "font_size": 14.5, "background": "#f1f5f9", "border_color": "#e2e8f0", "border_radius": 10, "padding": 18 },
     "divider": { "border_color": "#e2e8f0" },
     "learning_objectives": { "font_size": 14.5, "background": "#f8fafc", "border_color": "#e2e8f0", "border_radius": 10, "padding": 18 },
-    "reflection": { "font_size": 14.5, "background": "#faf5ff", "border_color": "#e9d5ff", "border_radius": 10, "padding": 18, "accent_color": "#7c3aed" }
+    "reflection": { "font_size": 14.5, "background": "#faf5ff", "border_color": "#e9d5ff", "border_radius": 10, "padding": 18, "accent_color": "#7c3aed" },
+    "list": { "font_size": 15, "font_weight": 400, "line_height": 1.65, "color": "#1f2937", "align": "left" }
   }
 }

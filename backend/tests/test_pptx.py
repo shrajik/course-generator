@@ -70,6 +70,58 @@ def test_text_blocks_produce_real_text_runs():
     assert "A real paragraph of prose." in all_text
 
 
+def test_ordered_list_block_renders_real_numbering_not_bullets():
+    """A BlockType.LIST with ordered=True must produce literal "1.", "2.",
+    "3." numbering in the exported deck - not a generic bullet character,
+    which would lose the "order matters" meaning the editor/PDF both keep."""
+    template = load_template("technical_v1")
+    block = Block(
+        type=BlockType.LIST,
+        content={"items": ["Configure the policy", "Attach the role", "Verify access"], "ordered": True},
+        style=template.style_for(BlockType.LIST),
+    )
+    document = CourseDocument(
+        document_id="doc_pptx_list", course_id="crs_pptx_list", course_title="PPTX List Test",
+        template_id="technical_v1",
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=[block])],
+    )
+    data = _run(PptxService().export_pptx(document))
+    from pptx import Presentation
+
+    prs = Presentation(BytesIO(data))
+    all_text = "\n".join(
+        shape.text_frame.text for shape in prs.slides[0].shapes if shape.has_text_frame
+    )
+    assert "1." in all_text and "Configure the policy" in all_text
+    assert "2." in all_text and "Attach the role" in all_text
+    assert "3." in all_text and "Verify access" in all_text
+
+
+def test_unordered_list_block_still_renders_bullets():
+    """ordered=False (the default) must keep the existing bullet-character
+    behavior unchanged for a generic LIST block."""
+    template = load_template("technical_v1")
+    block = Block(
+        type=BlockType.LIST,
+        content={"items": ["Alpha", "Beta"], "ordered": False},
+        style=template.style_for(BlockType.LIST),
+    )
+    document = CourseDocument(
+        document_id="doc_pptx_list2", course_id="crs_pptx_list2", course_title="PPTX List Test 2",
+        template_id="technical_v1",
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=[block])],
+    )
+    data = _run(PptxService().export_pptx(document))
+    from pptx import Presentation
+
+    prs = Presentation(BytesIO(data))
+    all_text = "\n".join(
+        shape.text_frame.text for shape in prs.slides[0].shapes if shape.has_text_frame
+    )
+    assert "Alpha" in all_text
+    assert "Beta" in all_text
+
+
 def test_jargon_tags_are_stripped_like_the_pdf_path_already_does():
     """Root-cause fix for a real, confirmed bug: `<jargon term="...">...
     </jargon>` is the interactive course player's own tappable-term marker

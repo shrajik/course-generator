@@ -46,6 +46,11 @@ class DraftBlock(BaseModel):
     text: str = ""
     items: list[str] = Field(default_factory=list)
     intro: str = ""
+    # Only meaningful for type == "list" (see BlockType.LIST/ListContent's
+    # own docstring) - every other block ignores this. True for a sequence
+    # where the order itself matters (do X, then Y, then Z); False (default)
+    # for an unordered set of related points.
+    ordered: bool = False
     takeaway: str = ""
     attribution: str = ""
     variant: str = ""

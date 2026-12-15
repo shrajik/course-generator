@@ -20,6 +20,7 @@ export const BLOCK_TYPES = [
   "learning_objectives",
   "challenge",
   "reflection",
+  "list",
 ] as const;
 
 export type BlockType = (typeof BLOCK_TYPES)[number];

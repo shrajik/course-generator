@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 
 from app.ingestion.retrieval import tokenize
 from app.schemas.audit import KIND_SEVERITY, SEVERITY_ORDER, AuditFinding, ClaimVerdict, Evidence
-from app.schemas.blocks import TEXTUAL_BLOCK_TYPES, BlockType
+from app.schemas.blocks import TEXTUAL_BLOCK_TYPES, BlockType, extractable_text
 from app.schemas.document import CourseDocument
 from app.services.source_service import SourceLibrary
 
@@ -40,7 +40,7 @@ CITED_SUPPORTED_AT = 0.35
 EXCERPT_CHARS = 400
 PASSAGES_PER_SENTENCE = 3
 
-_AUDITED_TYPES = TEXTUAL_BLOCK_TYPES | {BlockType.CALLOUT}
+_AUDITED_TYPES = TEXTUAL_BLOCK_TYPES | {BlockType.CALLOUT, BlockType.LIST}
 _REF_TOKEN_RE = re.compile(r"[SG]\d+\.\d+")
 _BRACKET_RE = re.compile(r"\[([^\]]*?[SG]\d+\.\d+[^\]]*?)\]")
 _TAG_RE = re.compile(r"</?jargon[^>]*>", re.IGNORECASE)
@@ -88,7 +88,7 @@ def collect_audit_blocks(document: CourseDocument) -> list[AuditBlock]:
                 continue
             if block.type not in _AUDITED_TYPES:
                 continue
-            text = str(block.content.get("text") or "").strip()
+            text = extractable_text(block.type, block.content).strip()
             if text:
                 blocks.append(AuditBlock(block.id, page.page_number, chapter, text))
     return blocks

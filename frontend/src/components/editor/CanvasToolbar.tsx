@@ -125,7 +125,13 @@ export function CanvasToolbar() {
 
       <IconButton
         aria-label="Insert list block"
-        onClick={() => editor.insertBlock("learning_objectives", block?.id ?? null)}
+        // Previously inserted a `learning_objectives` block - a real,
+        // confirmed mismatch: that is a specific pedagogical callout
+        // ("Learning Objectives"), not what a user means by this generic
+        // toolbar button while writing ordinary body content. `list` (see
+        // app.schemas.blocks.BlockType.LIST) is the actual bulleted/
+        // numbered list block meant for exactly this.
+        onClick={() => editor.insertBlock("list", block?.id ?? null)}
       >
         <List size={13} />
       </IconButton>

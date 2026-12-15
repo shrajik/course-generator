@@ -72,7 +72,7 @@ PX_TO_EMU = 9525
 _DEFAULT_TEXT_COLOR = "1A1A1A"
 _DEFAULT_FONT = "Calibri"
 
-_LIST_BLOCK_TYPES = {BlockType.LEARNING_OBJECTIVES, BlockType.REFLECTION}
+_LIST_BLOCK_TYPES = {BlockType.LEARNING_OBJECTIVES, BlockType.REFLECTION, BlockType.LIST}
 
 # Visual card treatment for block types with no native OOXML/interactive
 # equivalent (there is no "quiz widget"/"code cell" shape in the PowerPoint
@@ -317,7 +317,11 @@ class PptxService:
                 "bold", default_bold or bool(style.font_weight and style.font_weight >= 600)
             )
             italic = overrides.get("italic", bool(style.italic))
-            prefix = "•  " if overrides.get("bullet") else ""
+            prefix = (
+                f"{overrides['number']}.  "
+                if overrides.get("number")
+                else ("•  " if overrides.get("bullet") else "")
+            )
             lines_html.append(
                 f'<p style="margin:0 0 6px 0;font-size:{size}px;'
                 f'font-weight:{700 if bold else 400};'
@@ -478,7 +482,12 @@ html,body{{margin:0;padding:0;background:transparent;}}
             para.alignment = overrides.get("align", align)
             if style.line_height:
                 para.line_spacing = style.line_height
-            prefixed = f"•  {text}" if overrides.get("bullet") else text
+            if overrides.get("number"):
+                prefixed = f"{overrides['number']}.  {text}"
+            elif overrides.get("bullet"):
+                prefixed = f"•  {text}"
+            else:
+                prefixed = text
             # `app.render.richtext` tags inside `text` (the editor's inline
             # rich-text formatting - see that module's own docstring) split
             # this one paragraph into several real runs, each with its own
@@ -575,7 +584,18 @@ html,body{{margin:0;padding:0;background:transparent;}}
                 paras.append((title, {"bold": True, "size": (block.style.font_size or 16.0) + 2}))
             if content.get("intro"):
                 paras.append((content["intro"], {}))
-            paras += [(item, {"bullet": True}) for item in items]
+            # BlockType.LIST's own `ordered` flag (see ListContent's
+            # docstring) - learning_objectives/reflection never set it, so
+            # they keep today's exact bullet-char behaviour unchanged. A
+            # real counterpart to the `<ol>`/`<ul>` choice course.html.j2
+            # now makes for the same content - a sequence where order is
+            # part of the meaning gets real "1.", "2.", ... numbers here
+            # too, not just a bullet character, the same distinction
+            # `_add_textbox`'s "number" override (below) exists to draw.
+            if content.get("ordered"):
+                paras += [(item, {"number": i + 1}) for i, item in enumerate(items)]
+            else:
+                paras += [(item, {"bullet": True}) for item in items]
             await self._add_textbox(slide, block, paras or [("", {})])
 
         elif btype == BlockType.STORY:

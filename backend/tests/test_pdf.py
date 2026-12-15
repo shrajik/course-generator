@@ -55,6 +55,7 @@ def _document_with_every_block_type() -> CourseDocument:
         BlockType.DIVIDER: {},
         BlockType.LEARNING_OBJECTIVES: {"items": ["objective"]},
         BlockType.REFLECTION: {"items": ["Why?"]},
+        BlockType.LIST: {"items": ["First point", "Second point"], "ordered": True},
     }
     template = load_template("technical_v1")
     blocks = [

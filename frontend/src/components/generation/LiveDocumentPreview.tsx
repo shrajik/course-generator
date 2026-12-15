@@ -362,20 +362,24 @@ function FlowBlock({ block, documentId }: { block: Block; documentId: string }) 
 
     case "summary":
     case "learning_objectives":
-    case "reflection": {
+    case "reflection":
+    case "list": {
       const items = asStringArray(content.items ?? content.key_takeaways);
+      const ListTag = block.type === "list" && content.ordered ? "ol" : "ul";
       return (
         <div className="gen-block-in mt-4">
           {content.title ? (
             <p className="text-[13.5px] font-semibold text-ink">{asString(content.title)}</p>
           ) : null}
-          <ul className="mt-2 list-disc space-y-1 pl-5 text-[13px] leading-[1.6] text-ink-700">
+          <ListTag
+            className={`mt-2 space-y-1 pl-5 text-[13px] leading-[1.6] text-ink-700 ${ListTag === "ol" ? "list-decimal" : "list-disc"}`}
+          >
             {items.map((item, index) => (
               <li key={index}>
                 <CitedText value={item} />
               </li>
             ))}
-          </ul>
+          </ListTag>
         </div>
       );
     }

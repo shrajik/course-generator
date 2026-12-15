@@ -575,6 +575,22 @@ def information_mapping_brief() -> str:
         "procedure, an internal process name or a vendor-specific feature), give a short "
         "parenthetical or clause explaining what it is before relying on the name alone."
     )
+    # Real, confirmed client complaint: numbered points ("1. ... 2. ... 3. ...")
+    # spelled out as literal text inside a paragraph/callout's `text` field
+    # render as one run-on sentence with no hanging indent, so a wrapped
+    # line - or any explanation that belongs to one specific point - never
+    # visually lines up under its own number the way a real list does.
+    lines.append(
+        "- Never spell out a numbered or bulleted breakdown as literal text inside a "
+        "paragraph/callout/quote/tip/warning block (e.g. \"1. Managed policies ... 2. Inline "
+        "policies ...\") - use a `list` block instead whenever a chapter needs to enumerate "
+        "several related points mid-chapter: put the lead-in sentence (if any) in its `intro` "
+        "field and each point as one entry in `items`. Set `ordered: true` only when the "
+        "sequence itself is part of the meaning (first do X, then Y, then Z); leave it false "
+        "for an unordered set of related points. This is distinct from `learning_objectives`/"
+        "`reflection` (a fixed pedagogical role, not a general-purpose list) and from "
+        "`exercise`'s own `steps` (a hands-on task's instructions, not prose)."
+    )
     return "\n".join(lines)
 
 

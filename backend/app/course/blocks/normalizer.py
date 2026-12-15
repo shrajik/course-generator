@@ -330,6 +330,18 @@ def _draft_to_content(draft: DraftBlock) -> dict[str, Any]:
             "intro": _first(draft.intro, draft.text),
         }
 
+    if t is BlockType.LIST:
+        # Unlike LEARNING_OBJECTIVES/REFLECTION, `title` genuinely defaults
+        # to "" (not a fixed heading) - a mid-chapter enumeration usually
+        # needs no title at all; the lead-in sentence belongs in `intro`
+        # instead (rendered as a plain paragraph right above the list).
+        return {
+            "title": draft.title,
+            "items": draft.items or draft.steps or draft.key_takeaways,
+            "intro": _first(draft.intro, draft.text),
+            "ordered": draft.ordered,
+        }
+
     # Unknown-but-registered type: pass the obvious fields through.
     return {"text": draft.text, "title": draft.title, "items": draft.items}
 
@@ -763,6 +775,108 @@ def normalize_draft_blocks(
     return finish_chapter_blocks(blocks, template, learning_approaches)
 
 
+# Real, confirmed client complaint: a model can still spell a breakdown out
+# as literal "1. ... 2. ... 3. ..." text inside a paragraph/callout's `text`
+# field despite the explicit writer-prompt rule against it (see
+# app.course.pedagogy.information_mapping_brief) - this is the deterministic
+# defense-in-depth that catches it anyway, the same "prompt rule + guaranteed
+# mechanical guard" pattern this codebase already uses for Title Case
+# headings and formal definitions. Only these types ever carry a single
+# free-form `text` string a model could stuff an enumeration into -
+# HEADING/LIST/EXERCISE/etc. either have no such field or already have a
+# real `items`/`steps` array of their own.
+_INLINE_ENUM_SPLITTABLE_TYPES = {
+    BlockType.PARAGRAPH,
+    BlockType.CALLOUT,
+    BlockType.QUOTE,
+    BlockType.TIP,
+    BlockType.WARNING,
+    BlockType.STORY,
+}
+
+# A number, a period, then real whitespace - NOT immediately followed by
+# another digit (so "1. 5 users" can still match marker "1." but a decimal
+# like "1.5" - no space after the dot - never does) and NOT itself preceded
+# by a digit (so "12.5" is never misread as marker "2." sitting inside it).
+_INLINE_NUMBERED_MARKER_RE = re.compile(r"(?<!\d)(\d+)\.\s+(?!\d)")
+
+# Below this many markers, a lone "1. ..." is far more likely to be an
+# ordinary sentence (a step number, a section reference) than a model
+# dumping a real multi-point enumeration into prose - conservative on
+# purpose, since a false split is worse than leaving a genuine two-point
+# list as plain prose.
+_MIN_INLINE_LIST_ITEMS = 3
+
+
+def _inline_numbered_items(text: str) -> tuple[str, list[str]] | None:
+    """`(intro, items)` if `text` is a run-on "1. ... 2. ... 3. ..." - the
+    exact literal numbering is also required to be sequential starting at 1
+    (not just "any 3+ numbers"), since real prose mentioning version/section
+    numbers out of order should never be mistaken for an enumeration. `None`
+    for ordinary prose, or anything genuinely too ambiguous to split safely
+    (an "item" that would come out blank - e.g. two markers back to back)."""
+    matches = list(_INLINE_NUMBERED_MARKER_RE.finditer(text))
+    if len(matches) < _MIN_INLINE_LIST_ITEMS:
+        return None
+    numbers = [int(m.group(1)) for m in matches]
+    if numbers != list(range(1, len(numbers) + 1)):
+        return None
+    items: list[str] = []
+    for i, match in enumerate(matches):
+        start = match.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        item = text[start:end].strip()
+        if not item:
+            return None
+        items.append(item)
+    intro = text[: matches[0].start()].strip()
+    return intro, items
+
+
+def split_inline_enumerations(blocks: list[Block]) -> list[Block]:
+    """Mechanically convert a "1. ... 2. ... 3. ..." run-on paragraph/callout
+    into a real intro + BlockType.LIST pair - see `_INLINE_ENUM_SPLITTABLE_TYPES`
+    and `_inline_numbered_items` for the detection rule and why this exists.
+
+    A PARAGRAPH whose ENTIRE text was the enumeration (no lead-in sentence)
+    is replaced outright by the LIST block, rather than left behind as a
+    content-free paragraph box - a plain paragraph has nothing else worth
+    keeping (no title/variant), unlike a CALLOUT/TIP/WARNING/STORY, which
+    always keeps its own block (even with an empty `text`) so its
+    title/styling is never silently discarded."""
+    result: list[Block] = []
+    for block in blocks:
+        if block.type not in _INLINE_ENUM_SPLITTABLE_TYPES:
+            result.append(block)
+            continue
+        parsed = _inline_numbered_items(str(block.content.get("text") or ""))
+        if parsed is None:
+            result.append(block)
+            continue
+        intro, items = parsed
+        list_block = Block(
+            type=BlockType.LIST,
+            content={"title": "", "items": items, "intro": "", "ordered": True},
+            style=block.style.model_copy(deep=True),
+            layout=block.layout.model_copy(deep=True),
+            meta=block.meta.model_copy(deep=True),
+        )
+        if not intro and block.type is BlockType.PARAGRAPH:
+            result.append(list_block)
+            continue
+        head = Block(
+            id=block.id,
+            type=block.type,
+            content={**block.content, "text": intro},
+            style=block.style.model_copy(deep=True),
+            layout=block.layout.model_copy(deep=True),
+            meta=block.meta.model_copy(deep=True),
+        )
+        result.append(head)
+        result.append(list_block)
+    return result
+
+
 def finish_chapter_blocks(
     blocks: list[Block],
     template: CourseTemplate,
@@ -775,6 +889,8 @@ def finish_chapter_blocks(
     place the rule names, and when the template forbids decorative pictures
     any section-opening illustration is dropped (and none is derived).
     """
+    if template.is_allowed(BlockType.LIST):
+        blocks = split_inline_enumerations(blocks)
     if template.blueprint is None:
         tag_section_intro_illustrations(blocks)
         move_learning_objectives_next_to_intro(blocks)

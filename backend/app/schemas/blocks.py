@@ -38,6 +38,19 @@ class BlockType(str, Enum):
     LEARNING_OBJECTIVES = "learning_objectives"
     CHALLENGE = "challenge"
     REFLECTION = "reflection"
+    # A generic bulleted/numbered list for the MIDDLE of ordinary chapter
+    # prose - e.g. "AWS IAM policy types: 1. Managed 2. Inline 3. ..." - the
+    # one enumeration shape every OTHER list-shaped block type
+    # (learning_objectives/reflection/summary/exercise/case_study) is
+    # deliberately scoped away from, since each of those names a specific
+    # pedagogical role. Before this existed, a writer wanting to enumerate
+    # something mid-chapter had no block whose content model held an
+    # `items` array, so it had no choice but to spell the numbering out as
+    # literal "1. ... 2. ... 3. ..." text inside a PARAGRAPH/CALLOUT's single
+    # `text` string - real, confirmed client complaint: that renders as one
+    # run-on sentence with no hanging indent, so a wrapped line (or any
+    # per-point explanation) does not visually align under its own number.
+    LIST = "list"
 
     @classmethod
     def values(cls) -> list[str]:
@@ -51,6 +64,18 @@ TEXTUAL_BLOCK_TYPES = {
     BlockType.WARNING,
     BlockType.STORY,
 }
+
+# TEXTUAL_BLOCK_TYPES plus BlockType.LIST, for the few checks (plagiarism,
+# fact-checking) whose charter is "every piece of generated prose", not just
+# blocks shaped as a single `text` string - see `extractable_text` below,
+# which is what actually reads a LIST block's `items` for them. LIST is kept
+# out of TEXTUAL_BLOCK_TYPES itself so every other caller (reading-time
+# estimates, pacing heuristics, style-guide scans, "likely restated content"
+# detection) that unconditionally does `block.content.get("text")` on a
+# TEXTUAL_BLOCK_TYPES block keeps working exactly as before - a LIST block
+# has no `text` field at all, so including it there would make every one of
+# those silently read an empty string instead of raising anything.
+TEXT_BEARING_BLOCK_TYPES = TEXTUAL_BLOCK_TYPES | {BlockType.LIST}
 
 # A block that carries real visual weight on the page (as opposed to text
 # that merely mentions or introduces a visual) - shared between the reviewer
@@ -404,6 +429,13 @@ class ListContent(_Content):
     title: str = ""
     items: list[str] = Field(default_factory=list)
     intro: str = ""
+    # Only meaningful for BlockType.LIST (learning_objectives/reflection
+    # always render as bullets, unaffected by this field's presence). False
+    # (default) renders `items` as a bulleted <ul>; True renders a numbered
+    # <ol> - for a sequence where the order itself is part of the meaning
+    # (e.g. "first configure X, then Y, then Z"), as opposed to an
+    # unordered set of related points.
+    ordered: bool = False
 
 
 CONTENT_MODELS: dict[BlockType, type[_Content]] = {
@@ -426,6 +458,7 @@ CONTENT_MODELS: dict[BlockType, type[_Content]] = {
     BlockType.LEARNING_OBJECTIVES: ListContent,
     BlockType.CHALLENGE: ExerciseContent,
     BlockType.REFLECTION: ListContent,
+    BlockType.LIST: ListContent,
 }
 
 
@@ -448,6 +481,20 @@ def merge_content(
     """Shallow merge then re-validate; used when applying editor patches."""
     merged = {**(current or {}), **(patch or {})}
     return validate_content(block_type, merged)
+
+
+def extractable_text(block_type: BlockType, content: dict[str, Any]) -> str:
+    """The one span of prose a plagiarism/fact-check pass should read for
+    this block - see TEXT_BEARING_BLOCK_TYPES' own docstring for why this
+    exists instead of every caller doing `content.get("text")` directly. A
+    BlockType.LIST block has no `text` field at all (its content is
+    `items`); every other TEXT_BEARING_BLOCK_TYPES member has exactly one
+    `text` string, unchanged. Joined with ". " (not a bare space) so two
+    adjacent items never fuse into what looks like one run-on sentence to a
+    downstream word/sentence-boundary check."""
+    if block_type == BlockType.LIST:
+        return ". ".join(str(item).strip() for item in content.get("items", []) if str(item).strip())
+    return str(content.get("text") or "")
 
 
 def register_block_type(name: str, model: type[_Content]) -> BlockType:  # pragma: no cover
