@@ -5264,6 +5264,93 @@ def test_flow_chart_zigzag_style_node_without_an_override_is_pixel_identical_to_
     assert a_h == pytest.approx(b_h, abs=0.5)
 
 
+def test_flow_chart_banner_style_respects_a_manual_font_and_height_override():
+    """banner (`_layout_process_banner`): width is NOT overridable (band_w
+    is one shared constant the background arrow silhouette ALSO depends
+    on - see _MIN_BANNER_BAND_H's own comment), but unlike step_cards
+    there is no shared-row grouping here (one row per node, stacked
+    independently), so height IS safely per-node, same as font_size."""
+    nodes = [
+        DiagramNode(id="a", label="Start"),
+        DiagramNode(id="bigger", label="Review", height=160.0, font_size=24.0),
+        DiagramNode(id="untouched", label="Approve"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="banner")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    _width, height = _process_box_rect(text, "bigger")
+    assert height == pytest.approx(160.0, abs=0.5)
+    assert _node_font_size(text, "bigger") == pytest.approx(24.0, abs=0.1)
+
+    from app.render.diagram_renderer import _BANNER_LABEL_SIZE
+
+    _default_width, default_height = _process_box_rect(text, "untouched")
+    assert default_height < 100.0
+    assert _node_font_size(text, "untouched") == pytest.approx(_BANNER_LABEL_SIZE, abs=0.1)
+
+
+def test_flow_chart_banner_style_height_override_is_clamped_and_never_shrinks_below_need():
+    """Both ends of banner's own clamp range, plus the "never shrinks
+    below content" floor - same combined check pattern used for the
+    other styles above."""
+    from app.render.diagram_renderer import (
+        _MAX_BANNER_BAND_H,
+        _MAX_NODE_FONT_OVERRIDE,
+        _MIN_NODE_FONT_OVERRIDE,
+    )
+
+    nodes = [
+        DiagramNode(id="tiny", label="Start", height=1.0, font_size=1.0),
+        DiagramNode(id="huge", label="Review", height=99999.0, font_size=999.0),
+        DiagramNode(
+            id="tall_text",
+            label="A fairly long multi-word process step label",
+            detail="And an equally long supporting detail sentence that wraps across several lines",
+            height=10.0,
+        ),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="banner")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    _tiny_w, tiny_h = _process_box_rect(text, "tiny")
+    assert tiny_h > 0  # floored at its own small natural content need, never literally 1px
+    assert _node_font_size(text, "tiny") == pytest.approx(_MIN_NODE_FONT_OVERRIDE, abs=0.1)
+
+    _huge_w, huge_h = _process_box_rect(text, "huge")
+    assert huge_h == pytest.approx(_MAX_BANNER_BAND_H, abs=0.5)
+    assert _node_font_size(text, "huge") == pytest.approx(_MAX_NODE_FONT_OVERRIDE, abs=0.1)
+
+    _tall_w, tall_h = _process_box_rect(text, "tall_text")
+    assert tall_h > 50.0, "height override must never shrink the band below what its own text needs"
+
+
+def test_flow_chart_banner_style_node_without_an_override_is_pixel_identical_to_before():
+    """Regression guard: a banner node with no height/font_size set
+    anywhere renders at exactly the same auto-fit size and default font
+    as before this override feature existed."""
+    from app.render.diagram_renderer import _BANNER_LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="a", label="Step one"),
+        DiagramNode(id="b", label="Step two"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="banner")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "a") == pytest.approx(_BANNER_LABEL_SIZE, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(_BANNER_LABEL_SIZE, abs=0.1)
+    a_w, a_h = _process_box_rect(text, "a")
+    b_w, b_h = _process_box_rect(text, "b")
+    assert a_w == pytest.approx(b_w, abs=0.5)
+    assert a_h == pytest.approx(b_h, abs=0.5)
+
+
 def test_concept_map_focal_node_is_chosen_by_real_connectivity_not_declared_level():
     """Reproduces the reported bug exactly: the declared level==0 node had
     only 1 real edge while a DIFFERENT node was actually the best-connected

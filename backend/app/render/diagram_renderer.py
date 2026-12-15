@@ -7605,6 +7605,15 @@ _BANNER_PAD = 20.0
 _BANNER_ICON_ZONE = 90.0
 _BANNER_ICON_R = 26.0
 _BANNER_ARROW_NOTCH = 28.0
+# Width is NOT overridable here - band_w is one shared constant every row
+# AND the big background arrow silhouette both depend on, computed once
+# before any row is measured (see this function's own "measure, then
+# place" comment) - the same reason step_cards' card_w is global. Height
+# IS safe per-row (unlike step_cards, there is no shared-row grouping
+# here - one row per node, stacked independently), floored at the row's
+# own natural need the same way ribbon/zigzag already are.
+_MIN_BANNER_BAND_H = 2 * _BANNER_ICON_R + 16.0
+_MAX_BANNER_BAND_H = 500.0
 
 
 def _layout_process_banner(
@@ -7635,8 +7644,6 @@ def _layout_process_banner(
     if not nodes:
         return [], 0.0
 
-    label_size = _scaled_font_size(_BANNER_LABEL_SIZE)
-    detail_size = _scaled_font_size(_BANNER_DETAIL_SIZE)
     band_w = CANVAS_WIDTH - 2 * MARGIN - _BANNER_ICON_ZONE
     text_w = band_w - 2 * _BANNER_PAD
     gap = _BANNER_GAP * gap_scale
@@ -7644,18 +7651,28 @@ def _layout_process_banner(
     # Measure every row's own height before placing any of them - the same
     # "measure, then place" order every other variable-height stack in this
     # module (ribbon, step_cards, zigzag, gauge_chart) already follows.
-    rows: list[tuple[list[str], list[str], float]] = []
+    # font_size is per-row here (width isn't - see _MIN_BANNER_BAND_H's
+    # own comment); height is one more candidate alongside the row's own
+    # natural content need, never allowed to shrink below it.
+    rows: list[tuple[list[str], list[str], float, float, float]] = []
     for index, node in enumerate(nodes):
+        node_font = _clamp_node_font_override(node, _BANNER_LABEL_SIZE)
+        label_size = _scaled_font_size(node_font)
+        detail_size = _scaled_font_size(node_font * (_BANNER_DETAIL_SIZE / _BANNER_LABEL_SIZE))
         heading = f"{index + 1:02d}  {node.label.strip() or '—'}"
         label_lines = _wrap(heading, font_size=label_size, width=text_w, max_lines=999, bold=True)
         detail_lines = _wrap(node.detail, font_size=detail_size, width=text_w, max_lines=999)
         text_h = len(label_lines) * label_size * LINE_HEIGHT
         if detail_lines:
             text_h += 6.0 + len(detail_lines) * detail_size * LINE_HEIGHT
-        band_h = max(2 * _BANNER_ICON_R + 16.0, text_h + 2 * _BANNER_PAD)
-        rows.append((label_lines, detail_lines, band_h))
+        ideal_band_h = max(2 * _BANNER_ICON_R + 16.0, text_h + 2 * _BANNER_PAD)
+        band_h = (
+            ideal_band_h if node.height is None
+            else max(ideal_band_h, min(_MAX_BANNER_BAND_H, max(_MIN_BANNER_BAND_H, node.height)))
+        )
+        rows.append((label_lines, detail_lines, band_h, label_size, detail_size))
 
-    total_h = sum(h for _, _, h in rows) + gap * (len(rows) - 1)
+    total_h = sum(h for _, _, h, _, _ in rows) + gap * (len(rows) - 1)
     bottom = top + total_h
 
     arrow_left = MARGIN + band_w * 0.55
@@ -7672,7 +7689,7 @@ def _layout_process_banner(
 
     y = top
     for index, node in enumerate(nodes):
-        label_lines, detail_lines, band_h = rows[index]
+        label_lines, detail_lines, band_h, label_size, detail_size = rows[index]
         role = _process_role(node)
         if role in ("start", "end"):
             band_fill, stroke = _node_colors(node, role)
@@ -7710,7 +7727,8 @@ def _layout_process_banner(
                 f'filter="url(#{_SHADOW_FILTER_ID})"/>'
             )
             parts.append(_sheen_overlay_circle(icon_cx, band_cy, _BANNER_ICON_R))
-        elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+        node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+        elements.append(f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>')
         y += band_h + gap
 
     return elements, (y - gap - top)
