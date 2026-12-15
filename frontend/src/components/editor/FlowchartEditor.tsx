@@ -19,16 +19,96 @@
  * editor (ConceptVisualFieldsEditor) for its simpler flat field list.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { IconButton } from "@/components/ui/IconButton";
 import { Modal } from "@/components/ui/Modal";
 import { ApiError } from "@/lib/api/client";
 import { getDocument, previewVisualSpec, reconstructDiagramSpec, updateDiagramSpec } from "@/lib/api/documents";
+import { SelectionBox, type HandleId } from "@/components/editor/SelectionBox";
 import { blankEdge, blankNode, dropDanglingEdges, moveItem, nextNodeId } from "@/lib/editor/flowchartSpec";
 import { useEditor } from "@/lib/editor/store";
 import type { DiagramEdge, DiagramNode, FlowchartSpec } from "@/lib/types/document";
+
+/** Kinds whose layout actually respects DiagramNode.width/height/
+ * font_size (see diagram_renderer.py's `_layout_standard_flowchart`,
+ * `_layout_flow_chart_tree`, `_layout_decision_tree` and their shared
+ * `_clamp_node_size_override`/`_clamp_node_font_override`) - the
+ * per-shape resize overlay AND the per-node "Shape text size" control
+ * are offered ONLY for these, so a person is never shown a control that
+ * silently does nothing once saved. flow_chart/process share the SAME
+ * underlying kind - whichever of its several visual styles the content's
+ * own title+labels hash happens to pick (standard column vs. tree), both
+ * now respect this. */
+const NODE_RESIZE_SUPPORTED_KINDS = new Set(["flow_chart", "process", "decision_tree"]);
+/** Mirrors diagram_renderer.py's own `_MIN_NODE_FONT_OVERRIDE`/
+ * `_MAX_NODE_FONT_OVERRIDE` - purely for clamping the numeric input's
+ * own +/- buttons here; the backend clamp is still the authoritative
+ * one regardless of what this UI lets someone type. */
+const MIN_NODE_FONT_OVERRIDE = 12;
+const MAX_NODE_FONT_OVERRIDE = 32;
+/** Mirrors diagram_renderer.py's own STANDARD_FLOWCHART_LABEL_SIZE - the
+ * size every node already draws at when font_size is unset, so the +/-
+ * stepper below has a starting point to step up/down from the very
+ * first click rather than jumping straight to some arbitrary value. */
+const STANDARD_NODE_FONT_SIZE = 19;
+
+/** Mirrors diagram_renderer.py's own `_MIN_NODE_OVERRIDE_W`/
+ * `_MIN_NODE_OVERRIDE_H` - the backend clamp is the authoritative one;
+ * this floor only keeps the LIVE drag overlay (computed instantly,
+ * before the debounced server re-render lands) from ever visually
+ * collapsing to nothing mid-drag. */
+const MIN_NODE_OVERRIDE_UNITS_W = 120;
+const MIN_NODE_OVERRIDE_UNITS_H = 50;
+const MIN_NODE_OVERLAY_PX = 40;
+
+interface NodeBoxMeasurement {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  scaleX: number;
+  scaleY: number;
+  unitsWidth: number;
+  unitsHeight: number;
+}
+
+/** Finds the one rendered shape for `nodeId` inside the live SVG preview
+ * (its `<g data-node-id>` wrapper's own `.diagram-box` rect/polygon - see
+ * diagram_renderer.py's matching comment on that attribute) and returns
+ * both its on-screen position/size (container-relative CSS px, for
+ * positioning the resize overlay) and its real SVG-user-unit size (for
+ * seeding a drag with the box's ACTUAL current size, override or not).
+ * `getScreenCTM()` already accounts for the viewBox-to-CSS-pixel scale
+ * the preview's own `[&_svg]:w-full` stretch applies, so this stays
+ * correct regardless of the modal's current width. */
+function measureNodeBox(container: HTMLDivElement, nodeId: string): NodeBoxMeasurement | null {
+  const svg = container.querySelector("svg");
+  if (!svg) return null;
+  const group = svg.querySelector(`[data-node-id="${CSS.escape(nodeId)}"]`);
+  const boxEl = group?.querySelector(".diagram-box") as SVGGraphicsElement | null | undefined;
+  if (!boxEl || typeof boxEl.getBBox !== "function" || typeof boxEl.getScreenCTM !== "function") return null;
+  const bbox = boxEl.getBBox();
+  const ctm = boxEl.getScreenCTM();
+  if (!ctm || bbox.width <= 0 || bbox.height <= 0) return null;
+  const containerRect = container.getBoundingClientRect();
+  const topLeft = new DOMPoint(bbox.x, bbox.y).matrixTransform(ctm);
+  const bottomRight = new DOMPoint(bbox.x + bbox.width, bbox.y + bbox.height).matrixTransform(ctm);
+  const width = bottomRight.x - topLeft.x;
+  const height = bottomRight.y - topLeft.y;
+  if (width <= 0 || height <= 0) return null;
+  return {
+    left: topLeft.x - containerRect.left,
+    top: topLeft.y - containerRect.top,
+    width,
+    height,
+    scaleX: width / bbox.width,
+    scaleY: height / bbox.height,
+    unitsWidth: bbox.width,
+    unitsHeight: bbox.height,
+  };
+}
 
 const ROLE_OPTIONS: { value: string; label: string }[] = [
   { value: "", label: "Auto" },
@@ -79,6 +159,47 @@ export function FlowchartEditor({
   const [previewSvg, setPreviewSvg] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [overlayRect, setOverlayRect] = useState<{ left: number; top: number; width: number; height: number } | null>(
+    null,
+  );
+  const dragRef = useRef<{
+    nodeId: string;
+    handle: HandleId;
+    startClientX: number;
+    startClientY: number;
+    startWidthPx: number;
+    startHeightPx: number;
+    startWidthUnits: number;
+    startHeightUnits: number;
+    overlayLeft: number;
+    overlayTop: number;
+    scaleX: number;
+    scaleY: number;
+  } | null>(null);
+  const supportsNodeResize = !!spec && NODE_RESIZE_SUPPORTED_KINDS.has(spec.kind);
+  // Which node ids the LIVE preview actually drew with a `data-node-id`
+  // attribute - a start/end pill (_draw_pill) never gets one, since its
+  // fixed oval size/font aren't wired to DiagramNode.width/height/
+  // font_size at all. Gating the per-node "Shape text size"/resize
+  // controls on this (rather than on `supportsNodeResize` alone) means a
+  // person is never shown a control for a shape where it would silently
+  // do nothing once saved - the exact same principle
+  // NODE_RESIZE_SUPPORTED_KINDS itself already follows one level up.
+  // Declared here (before the `if (!open) return null` below), not
+  // alongside `dirty` further down, so this hook's own call order never
+  // changes between renders - a real bug this fixes: React's "change in
+  // the order of Hooks" error, since a conditional early return before a
+  // hook call makes that hook's presence itself conditional.
+  const resizableNodeIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!supportsNodeResize || !previewSvg) return ids;
+    const pattern = /data-node-id="([^"]*)"/g;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(previewSvg))) ids.add(match[1]);
+    return ids;
+  }, [supportsNodeResize, previewSvg]);
 
   // --- load (or reconstruct) the spec once, each time the modal opens ----
   useEffect(() => {
@@ -88,6 +209,8 @@ export function FlowchartEditor({
     setLoadError(null);
     setSpec(null);
     setPreviewSvg(null);
+    setSelectedNodeId(null);
+    setOverlayRect(null);
     (async () => {
       try {
         const loaded = hasStoredSpec
@@ -132,6 +255,21 @@ export function FlowchartEditor({
       if (debounceRef.current) clearTimeout(debounceRef.current);
     };
   }, [spec, documentId, blockId]);
+
+  // --- per-shape resize overlay: track the selected node's own on-screen
+  // box, re-measured every time the preview re-renders (a label edit, a
+  // role change, or the debounced result of a drag below all shift where
+  // the real box actually sits) --------------------------------------
+  useEffect(() => {
+    if (!selectedNodeId || !previewContainerRef.current) {
+      setOverlayRect(null);
+      return;
+    }
+    const measured = measureNodeBox(previewContainerRef.current, selectedNodeId);
+    setOverlayRect(
+      measured ? { left: measured.left, top: measured.top, width: measured.width, height: measured.height } : null,
+    );
+  }, [selectedNodeId, previewSvg]);
 
   if (!open) return null;
 
@@ -186,6 +324,81 @@ export function FlowchartEditor({
 
   const updateLabelScale = (scale: number) => {
     setSpec((prev) => (prev ? { ...prev, label_scale: scale } : prev));
+  };
+
+  // --- per-shape resize: click a rendered box to select it, drag one of
+  // its handles to resize it directly - "exactly like resizing one shape
+  // in Word/PowerPoint" per the client's own request, scoped for now to
+  // the one kind whose layout actually honours the override (see
+  // NODE_RESIZE_SUPPORTED_KINDS) ---------------------------------------
+  const handlePreviewClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (!spec || !NODE_RESIZE_SUPPORTED_KINDS.has(spec.kind)) return;
+    const group = (event.target as HTMLElement).closest("[data-node-id]");
+    setSelectedNodeId(group?.getAttribute("data-node-id") ?? null);
+  };
+
+  const beginNodeResize = (handle: HandleId, event: React.PointerEvent) => {
+    if (!selectedNodeId || !previewContainerRef.current) return;
+    const measured = measureNodeBox(previewContainerRef.current, selectedNodeId);
+    if (!measured) return;
+    event.stopPropagation();
+    event.preventDefault();
+    (event.target as HTMLElement).setPointerCapture?.(event.pointerId);
+    dragRef.current = {
+      nodeId: selectedNodeId,
+      handle,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startWidthPx: measured.width,
+      startHeightPx: measured.height,
+      startWidthUnits: measured.unitsWidth,
+      startHeightUnits: measured.unitsHeight,
+      overlayLeft: measured.left,
+      overlayTop: measured.top,
+      scaleX: measured.scaleX,
+      scaleY: measured.scaleY,
+    };
+  };
+
+  const handleNodeResizeMove = (event: React.PointerEvent) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const dxPx = event.clientX - drag.startClientX;
+    const dyPx = event.clientY - drag.startClientY;
+
+    // Instant visual feedback, in screen pixels - decoupled from the
+    // debounced server re-render below, so the box visibly grows/shrinks
+    // under the pointer the same frame it moves, the way a real direct-
+    // manipulation handle does; the overlay self-corrects to the exact
+    // real box once the debounced preview lands (see the effect above).
+    let widthPx = drag.startWidthPx;
+    let heightPx = drag.startHeightPx;
+    if (drag.handle.includes("e")) widthPx = Math.max(MIN_NODE_OVERLAY_PX, drag.startWidthPx + dxPx);
+    if (drag.handle.includes("w")) widthPx = Math.max(MIN_NODE_OVERLAY_PX, drag.startWidthPx - dxPx);
+    if (drag.handle.includes("s")) heightPx = Math.max(MIN_NODE_OVERLAY_PX, drag.startHeightPx + dyPx);
+    if (drag.handle.includes("n")) heightPx = Math.max(MIN_NODE_OVERLAY_PX, drag.startHeightPx - dyPx);
+    setOverlayRect({ left: drag.overlayLeft, top: drag.overlayTop, width: widthPx, height: heightPx });
+
+    // The actual spec value, in the SVG's own user units (what
+    // DiagramNode.width/height and the backend clamp both speak) -
+    // screen-pixel delta divided by this box's own current CTM scale.
+    const dxUnits = dxPx / drag.scaleX;
+    const dyUnits = dyPx / drag.scaleY;
+    let widthUnits = drag.startWidthUnits;
+    let heightUnits = drag.startHeightUnits;
+    if (drag.handle.includes("e")) widthUnits = Math.max(MIN_NODE_OVERRIDE_UNITS_W, drag.startWidthUnits + dxUnits);
+    if (drag.handle.includes("w")) widthUnits = Math.max(MIN_NODE_OVERRIDE_UNITS_W, drag.startWidthUnits - dxUnits);
+    if (drag.handle.includes("s")) heightUnits = Math.max(MIN_NODE_OVERRIDE_UNITS_H, drag.startHeightUnits + dyUnits);
+    if (drag.handle.includes("n")) heightUnits = Math.max(MIN_NODE_OVERRIDE_UNITS_H, drag.startHeightUnits - dyUnits);
+
+    const index = spec?.nodes.findIndex((n) => n.id === drag.nodeId) ?? -1;
+    if (index >= 0) {
+      updateNode(index, { width: Math.round(widthUnits), height: Math.round(heightUnits) });
+    }
+  };
+
+  const endNodeResize = () => {
+    dragRef.current = null;
   };
 
   const handleReset = () => setSpec(original);
@@ -349,7 +562,64 @@ export function FlowchartEditor({
                               Clear color
                             </button>
                           ) : null}
+                          {node.width != null || node.height != null ? (
+                            <button
+                              type="button"
+                              className="text-[11px] text-ink-400 underline"
+                              title="Back to this shape's auto-fit size"
+                              onClick={() => {
+                                updateNode(index, { width: undefined, height: undefined });
+                                if (selectedNodeId === node.id) setSelectedNodeId(null);
+                              }}
+                            >
+                              Reset size
+                            </button>
+                          ) : null}
                         </div>
+                        {resizableNodeIds.has(node.id) ? (
+                          <div className="flex items-center gap-1 pt-0.5 text-[11px] text-ink-400">
+                            <span>Shape text size</span>
+                            <IconButton
+                              aria-label="Decrease this shape's text size"
+                              onClick={() =>
+                                updateNode(index, {
+                                  font_size: Math.max(
+                                    MIN_NODE_FONT_OVERRIDE,
+                                    Math.round(node.font_size ?? STANDARD_NODE_FONT_SIZE) - 1,
+                                  ),
+                                })
+                              }
+                            >
+                              –
+                            </IconButton>
+                            <span className="w-7 text-center tabular-nums">
+                              {node.font_size != null ? Math.round(node.font_size) : "Auto"}
+                            </span>
+                            <IconButton
+                              aria-label="Increase this shape's text size"
+                              onClick={() =>
+                                updateNode(index, {
+                                  font_size: Math.min(
+                                    MAX_NODE_FONT_OVERRIDE,
+                                    Math.round(node.font_size ?? STANDARD_NODE_FONT_SIZE) + 1,
+                                  ),
+                                })
+                              }
+                            >
+                              +
+                            </IconButton>
+                            {node.font_size != null ? (
+                              <button
+                                type="button"
+                                className="underline"
+                                title="Back to this shape's standard text size"
+                                onClick={() => updateNode(index, { font_size: undefined })}
+                              >
+                                Reset text
+                              </button>
+                            ) : null}
+                          </div>
+                        ) : null}
                       </div>
                       <IconButton
                         tone="danger"
@@ -433,14 +703,38 @@ export function FlowchartEditor({
             <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-ink-400">
               Preview
             </h3>
-            <div className="overflow-hidden rounded-[8px] border border-line bg-white p-2">
+            {supportsNodeResize ? (
+              <p className="mb-1.5 text-[11px] text-ink-400">
+                Click a shape to select it, then drag a handle to resize that one shape directly.
+              </p>
+            ) : null}
+            <div
+              ref={previewContainerRef}
+              className="relative overflow-hidden rounded-[8px] border border-line bg-white p-2"
+            >
               {previewError ? (
                 <p className="text-[12px] text-red-700">{previewError}</p>
               ) : previewSvg ? (
-                <div className="[&_svg]:h-auto [&_svg]:w-full" dangerouslySetInnerHTML={{ __html: previewSvg }} />
+                <div
+                  className="[&_svg]:h-auto [&_svg]:w-full"
+                  onClick={handlePreviewClick}
+                  dangerouslySetInnerHTML={{ __html: previewSvg }}
+                />
               ) : (
                 <p className="py-10 text-center text-[12px] text-ink-400">Rendering…</p>
               )}
+              {supportsNodeResize && overlayRect ? (
+                <div
+                  data-testid="shape-resize-overlay"
+                  className="absolute z-20"
+                  style={{ left: overlayRect.left, top: overlayRect.top, width: overlayRect.width, height: overlayRect.height }}
+                  onPointerMove={handleNodeResizeMove}
+                  onPointerUp={endNodeResize}
+                  onPointerCancel={endNodeResize}
+                >
+                  <SelectionBox editing={false} onHandlePointerDown={beginNodeResize} />
+                </div>
+              ) : null}
             </div>
           </div>
         </div>

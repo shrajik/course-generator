@@ -6120,6 +6120,57 @@ _MIN_PROCESS_BOX_H = 70.0
 _MIN_DECISION_BOX_W = 220.0
 _MAX_DECISION_BOX_W = 380.0
 _MIN_DECISION_BOX_H = 130.0
+# A manual per-node size override (DiagramNode.width/height, set by the
+# editor's drag-resize, never by the writer) is trusted for its own sake -
+# the whole point is letting a box be bigger or smaller than its own
+# auto-fit size - but still clamped to a sane range: too narrow/short and
+# _fit_boxed_text's shrink-to-fit has nothing left to shrink before it
+# hits _wrap's own ellipsis truncation; too wide and a single box could
+# overrun the canvas or push a side-connector's rail (see
+# _layout_standard_flowchart's own `rail_x` math, which reads straight
+# from each node's drawn width) off it.
+_MIN_NODE_OVERRIDE_W = 120.0
+_MAX_NODE_OVERRIDE_W = 700.0
+_MIN_NODE_OVERRIDE_H = 50.0
+_MAX_NODE_OVERRIDE_H = 2400.0
+# A manual per-node FONT override (DiagramNode.font_size, set by the
+# editor's per-shape "Text size" control, never by the writer) - same
+# clamp-don't-trust-blindly reasoning as the size override above. Floor
+# keeps a shrunk label legible (below RING_LABEL_SIZE's own 15px floor
+# would fail the exact same readability audit that size was raised for);
+# ceiling keeps a single node's label from outgrowing _MAX_PROCESS_BOX_W/
+# _MAX_DECISION_BOX_W's own canvas-width budget even at box_scale's max.
+_MIN_NODE_FONT_OVERRIDE = 12.0
+_MAX_NODE_FONT_OVERRIDE = 32.0
+
+
+def _clamp_node_size_override(
+    node: DiagramNode, ideal_width: float, ideal_height: float
+) -> tuple[float, float]:
+    """Returns `node.width`/`node.height` (clamped) in place of the
+    auto-fit size when either is set, else the auto-fit size unchanged -
+    the single call site every flow_chart box-sizing call below goes
+    through, so "no override" behaves exactly as it always did."""
+    width = ideal_width if node.width is None else min(_MAX_NODE_OVERRIDE_W, max(_MIN_NODE_OVERRIDE_W, node.width))
+    height = ideal_height if node.height is None else min(_MAX_NODE_OVERRIDE_H, max(_MIN_NODE_OVERRIDE_H, node.height))
+    return width, height
+
+
+def _clamp_node_font_override(node: DiagramNode, default_size: float) -> float:
+    """Returns `node.font_size` (clamped) in place of `default_size` when
+    set, else `default_size` unchanged - the font-size counterpart of
+    `_clamp_node_size_override` above. Callers feed the RETURNED value
+    into `_ideal_process_box_size`/`_ideal_decision_box_size`'s own
+    `font_size=` parameter too (not just into `_draw_process_box`/
+    `_draw_diamond`'s `base_size`/`min_size`) so a bigger override also
+    auto-grows the box to match - the same "box drives the text" rule
+    `_clamp_node_size_override` follows, just working in the opposite
+    direction (font drives the box here, unless the box ALSO has its own
+    manual width/height override, which - being applied after this in
+    every call site below - always wins)."""
+    if node.font_size is None:
+        return default_size
+    return min(_MAX_NODE_FONT_OVERRIDE, max(_MIN_NODE_FONT_OVERRIDE, node.font_size))
 
 
 def _draw_process_box(
@@ -6153,7 +6204,13 @@ def _draw_process_box(
             base_size=base_size, min_size=min_size,
         )
     )
-    return f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>'
+    # data-node-id lets the editor's own drag-resize UI (FlowchartEditor.tsx)
+    # map a clicked/dragged shape in the live SVG preview back to this
+    # exact DiagramNode - inert for every other consumer (PDF/PPTX export,
+    # every automated QA check already matching on `class="diagram-node"`
+    # alone), so adding it changes nothing for anyone who isn't that UI.
+    node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+    return f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>'
 
 
 def _ideal_process_box_size(node: DiagramNode, *, font_size: float | None = None) -> tuple[float, float]:
@@ -6541,17 +6598,22 @@ def _layout_standard_flowchart(
         role = _flowchart_role(node, out_degree=out_degree)
         colors = _node_colors(node, role)
         if role == "decision":
-            width, height = _ideal_decision_box_size(node)
+            font_size = _clamp_node_font_override(node, STANDARD_FLOWCHART_LABEL_SIZE)
+            width, height = _clamp_node_size_override(node, *_ideal_decision_box_size(node, font_size=font_size))
             svg = _draw_diamond(
                 node, cx=cx, cy=y + height / 2, width=width, height=height, theme=theme, colors=colors,
-                base_size=STANDARD_FLOWCHART_LABEL_SIZE, min_size=STANDARD_FLOWCHART_LABEL_SIZE,
+                base_size=font_size, min_size=font_size,
             )
         elif role in ("start", "end"):
             width, height = _PILL_W, _PILL_H
             svg = _draw_pill(node, cx=cx, cy=y + height / 2, theme=theme, colors=colors)
         else:
-            width, height = _ideal_process_box_size(node)
-            svg = _draw_process_box(node, cx=cx, cy=y + height / 2, width=width, height=height, theme=theme, colors=colors)
+            font_size = _clamp_node_font_override(node, STANDARD_FLOWCHART_LABEL_SIZE)
+            width, height = _clamp_node_size_override(node, *_ideal_process_box_size(node, font_size=font_size))
+            svg = _draw_process_box(
+                node, cx=cx, cy=y + height / 2, width=width, height=height, theme=theme, colors=colors,
+                base_size=font_size, min_size=font_size,
+            )
         elements.append(svg)
         positions.append((cx, y, y + height))
         widths.append(width)
@@ -6694,11 +6756,21 @@ def _layout_flow_chart_tree(
     by_id = {n.id: n for n in nodes if n.id}
 
     def size_of(node: DiagramNode, role: str) -> tuple[float, float]:
+        # Same per-node width/height/font_size override the "standard"
+        # single-column style already respects (_clamp_node_size_override/
+        # _clamp_node_font_override) - this tree style previously ignored
+        # both, a real gap: a flow_chart/process spec with a genuine
+        # decision lands on EITHER style by a title+labels hash (see
+        # `_flow_chart_style`), so the editor's per-shape resize/text-size
+        # controls silently did nothing whenever that hash happened to
+        # pick "tree" instead of "standard".
         if role == "decision":
-            return _ideal_decision_box_size(node, font_size=STANDARD_FLOWCHART_LABEL_SIZE)
+            font_size = _clamp_node_font_override(node, STANDARD_FLOWCHART_LABEL_SIZE)
+            return _clamp_node_size_override(node, *_ideal_decision_box_size(node, font_size=font_size))
         if role in ("start", "end"):
             return _PILL_W, _PILL_H
-        return _ideal_process_box_size(node, font_size=STANDARD_FLOWCHART_LABEL_SIZE)
+        font_size = _clamp_node_font_override(node, STANDARD_FLOWCHART_LABEL_SIZE)
+        return _clamp_node_size_override(node, *_ideal_process_box_size(node, font_size=font_size))
 
     _incoming: dict[str, list[str]] = {}
     for edge in edges:
@@ -6763,15 +6835,18 @@ def _layout_flow_chart_tree(
             colors = _node_colors(node, role)
             node_cx, node_cy = x + w / 2, y + h / 2
             if role == "decision":
+                font_size = _clamp_node_font_override(node, STANDARD_FLOWCHART_LABEL_SIZE)
                 svg = _draw_diamond(
                     node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
-                    base_size=STANDARD_FLOWCHART_LABEL_SIZE, min_size=STANDARD_FLOWCHART_LABEL_SIZE,
+                    base_size=font_size, min_size=font_size,
                 )
             elif role in ("start", "end"):
                 svg = _draw_pill(node, cx=node_cx, cy=node_cy, theme=theme, colors=colors)
             else:
+                font_size = _clamp_node_font_override(node, STANDARD_FLOWCHART_LABEL_SIZE)
                 svg = _draw_process_box(
                     node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
+                    base_size=font_size, min_size=font_size,
                 )
             elements.append(svg)
             if node.id:
@@ -8707,7 +8782,9 @@ def _draw_diamond(
             color=label_color, theme=theme, base_size=base_size, min_size=min_size,
         )
     )
-    return f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>'
+    # See _draw_process_box's matching comment on this same attribute.
+    node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+    return f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>'
 
 
 def _draw_attribute_oval(
@@ -13243,11 +13320,23 @@ def _layout_decision_tree(
         return "decision" if out_edges.get(node.id) else "outcome"
 
     def size_of(node: DiagramNode, font_size: float) -> tuple[float, float]:
-        return (
-            _ideal_decision_box_size(node, font_size=font_size)
+        # Same per-node width/height/font_size override flow_chart's own
+        # standard/tree styles already respect - when a node has NO
+        # override, `_clamp_node_font_override` returns `font_size`
+        # (this row's own, possibly already-shrunk, uniform size)
+        # unchanged, so the existing whole-diagram shrink-to-fit loop
+        # below is completely unaffected for every pre-existing course.
+        # When a node DOES have its own override, it's sized at ITS OWN
+        # font/box regardless of what the shrink loop picks for everyone
+        # else - the same "a manual override is trusted, not silently
+        # re-shrunk" rule `_clamp_node_size_override` already follows.
+        resolved_font = _clamp_node_font_override(node, font_size)
+        ideal = (
+            _ideal_decision_box_size(node, font_size=resolved_font)
             if role_of(node) == "decision"
-            else _ideal_process_box_size(node, font_size=font_size)
+            else _ideal_process_box_size(node, font_size=resolved_font)
         )
+        return _clamp_node_size_override(node, *ideal)
 
     # The elbow routing below (trunk down, bus across, drop down per child)
     # draws each child's drop as ONE STRAIGHT LINE from the row right below
@@ -13369,11 +13458,12 @@ def _layout_decision_tree(
             role = role_of(node)
             node_cx = x + w / 2
             node_cy = y + h / 2
+            node_font = _clamp_node_font_override(node, font_size)
             if role == "decision":
                 colors = _node_colors(node, "decision")
                 svg = _draw_diamond(
                     node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
-                    base_size=font_size, min_size=font_size,
+                    base_size=node_font, min_size=node_font,
                 )
             else:
                 if _HEX_RE.match(node.color.strip()):
@@ -13384,7 +13474,7 @@ def _layout_decision_tree(
                     outcome_index += 1
                 svg = _draw_process_box(
                     node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
-                    base_size=font_size, min_size=font_size,
+                    base_size=node_font, min_size=node_font,
                 )
             elements.append(svg)
             if node.id:

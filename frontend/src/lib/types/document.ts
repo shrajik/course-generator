@@ -272,6 +272,24 @@ export interface DiagramNode {
   /** "" (default, or anything that isn't a real "#rgb"/"#rrggbb" hex)
    * keeps the role's fixed default colour pair. */
   color?: string;
+  /** flow_chart/process/decision_tree only (process/decision shapes): a
+   * manual pixel override of this one node's own box size, set by
+   * FlowchartEditor's per-shape drag-resize - undefined (default) keeps
+   * the renderer's own auto-fit size exactly as before this field
+   * existed. See diagram.py's DiagramNode.width/height and
+   * diagram_renderer.py's _clamp_node_size_override. */
+  width?: number;
+  height?: number;
+  /** Same shapes/kinds as width/height above, same editor-only
+   * provenance (set by FlowchartEditor's per-shape "Text size" control,
+   * never by the writer): a manual override of this one node's own
+   * label font size in px - undefined (default) keeps the standard
+   * fixed label size exactly as before this field existed. Independent
+   * of width/height: growing this alone also auto-grows the node's own
+   * box (unless width/height are ALSO set, which then wins for the
+   * box's own geometry). See diagram.py's DiagramNode.font_size and
+   * diagram_renderer.py's _clamp_node_font_override. */
+  font_size?: number;
 }
 
 export interface DiagramEdge {

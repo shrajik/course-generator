@@ -4406,6 +4406,553 @@ def test_decision_tree_rendering_is_completely_unaffected_by_the_concept_map_red
     assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
 
 
+def _process_box_rect(text: str, node_id: str) -> tuple[float, float]:
+    """Finds the one `<g class="diagram-node" data-node-id="{node_id}">`
+    group and returns its own `<rect class="diagram-box">`'s (width,
+    height) - the box a per-node size override actually drives."""
+    root = ET.fromstring(text)
+    for group in root.iter():
+        if _local_name(group.tag) != "g" or group.get("data-node-id") != node_id:
+            continue
+        for rect in group.iter():
+            if _local_name(rect.tag) == "rect" and "diagram-box" in (rect.get("class") or "").split():
+                return float(rect.get("width")), float(rect.get("height"))
+    raise AssertionError(f"no diagram-box rect found for node id {node_id!r}")
+
+
+def _decision_diamond_extent(text: str, node_id: str) -> tuple[float, float]:
+    """Same as `_process_box_rect`, but for a decision's `<polygon>`
+    diamond - returns its own (width, height) derived from its 4 points
+    (left/right span, top/bottom span), the diamond equivalent of a
+    rect's width/height attributes."""
+    root = ET.fromstring(text)
+    for group in root.iter():
+        if _local_name(group.tag) != "g" or group.get("data-node-id") != node_id:
+            continue
+        for polygon in group.iter():
+            if _local_name(polygon.tag) == "polygon" and "diagram-box" in (polygon.get("class") or "").split():
+                pts = [tuple(float(v) for v in pair.split(",")) for pair in polygon.get("points").split()]
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                return max(xs) - min(xs), max(ys) - min(ys)
+    raise AssertionError(f"no diagram-box polygon found for node id {node_id!r}")
+
+
+def test_flow_chart_process_box_respects_a_manual_size_override():
+    """A real, confirmed new feature: a person drag-resizing one shape in
+    the Course Editor (FlowchartEditor.tsx) sets DiagramNode.width/height
+    on that one node - the renderer must draw that node's own box at
+    exactly that size instead of auto-fitting it to the label, while every
+    other node (no override set) keeps the old auto-fit behaviour
+    untouched. style_override="standard" pins this to
+    _layout_standard_flowchart deterministically, rather than depending on
+    the diagram-variety hash landing on that style by chance."""
+    nodes = [
+        DiagramNode(id="start", label="Start", shape_role="start"),
+        DiagramNode(id="widened", label="Review request", width=500.0, height=160.0),
+        DiagramNode(id="untouched", label="Approve"),
+        DiagramNode(id="end", label="End", shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="widened"),
+        DiagramEdge(source="widened", target="untouched"),
+        DiagramEdge(source="untouched", target="end"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges, style_override="standard")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    width, height = _process_box_rect(text, "widened")
+    assert width == pytest.approx(500.0, abs=0.5)
+    assert height == pytest.approx(160.0, abs=0.5)
+
+    # The sibling with no override still auto-fits its short label to the
+    # small default box - proving the override is scoped to the one node
+    # that set it, not a global change.
+    default_width, default_height = _process_box_rect(text, "untouched")
+    assert default_width < 300.0
+    assert default_height < 100.0
+
+
+def _find_standard_style_title(node_labels: list[str]) -> str:
+    """A spec with a genuine decision (role="decision", or 2+ outgoing
+    edges) forces `allow_standard_only=True`, and `_flow_chart_style`
+    then picks between ONLY "standard"/"tree" by a title+labels hash
+    digest, ignoring `style_override` entirely (see its own docstring -
+    `override` only ever wins when a diagram is NOT forced) - the exact
+    same situation `test_flow_chart_with_no_edges_at_all_still_connects_
+    its_column` already works around with this identical probe-a-title
+    pattern, reused here rather than depending on `style_override` for a
+    diagram shape it was never going to apply to."""
+    from app.render.diagram_renderer import _flow_chart_style
+
+    for i in range(200):
+        candidate = f"Size override probe {i}"
+        key = candidate + "|" + "|".join(node_labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "standard":
+            return candidate
+    raise AssertionError("no probe title landed on the 'standard' branching style")
+
+
+def test_flow_chart_decision_diamond_respects_a_manual_size_override():
+    """Same override mechanism, for a decision diamond - `_draw_diamond`
+    takes the same clamped width/height `_layout_standard_flowchart`
+    already computes for a process box, just drawn as a rhombus instead
+    of a rect."""
+    node_labels = ["Start", "Valid?", "Continue", "End"]
+    nodes = [
+        DiagramNode(id="start", label=node_labels[0], shape_role="start"),
+        DiagramNode(id="q", label=node_labels[1], role="decision", width=480.0, height=260.0),
+        DiagramNode(id="yes", label=node_labels[2]),
+        DiagramNode(id="end", label=node_labels[3], shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="q"),
+        DiagramEdge(source="q", target="yes", label="Yes"),
+        DiagramEdge(source="yes", target="end"),
+    ]
+    title = _find_standard_style_title(node_labels)
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    width, height = _decision_diamond_extent(text, "q")
+    assert width == pytest.approx(480.0, abs=0.5)
+    assert height == pytest.approx(260.0, abs=0.5)
+
+
+def test_flow_chart_node_size_override_is_clamped_to_a_safe_range():
+    """An unchecked drag (or a malformed override) must never produce a
+    degenerate or canvas-overrunning box - both ends of the clamp
+    (_clamp_node_size_override) are exercised here: a value far below the
+    safe floor, and one far above the safe ceiling."""
+    from app.render.diagram_renderer import (
+        _MAX_NODE_OVERRIDE_H,
+        _MAX_NODE_OVERRIDE_W,
+        _MIN_NODE_OVERRIDE_H,
+        _MIN_NODE_OVERRIDE_W,
+    )
+
+    nodes = [
+        DiagramNode(id="start", label="Start", shape_role="start"),
+        DiagramNode(id="too_small", label="Tiny", width=1.0, height=1.0),
+        DiagramNode(id="too_big", label="Huge", width=50_000.0, height=50_000.0),
+        DiagramNode(id="end", label="End", shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="too_small"),
+        DiagramEdge(source="too_small", target="too_big"),
+        DiagramEdge(source="too_big", target="end"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges, style_override="standard")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    small_w, small_h = _process_box_rect(text, "too_small")
+    assert small_w == pytest.approx(_MIN_NODE_OVERRIDE_W, abs=0.5)
+    assert small_h == pytest.approx(_MIN_NODE_OVERRIDE_H, abs=0.5)
+
+    big_w, big_h = _process_box_rect(text, "too_big")
+    assert big_w == pytest.approx(_MAX_NODE_OVERRIDE_W, abs=0.5)
+    assert big_h == pytest.approx(_MAX_NODE_OVERRIDE_H, abs=0.5)
+
+
+def test_flow_chart_node_size_override_reflows_text_into_fewer_lines():
+    """The whole point of the feature, per the client's own request -
+    widening a shape must let its OWN text actually use the extra room
+    (fewer wrapped lines), not just stretch an unchanged text block inside
+    a bigger box. A long label on the DEFAULT auto-fit box (sized to that
+    very label) already wraps onto 2+ lines; the same label on a
+    deliberately much wider override collapses to a single line, proving
+    `_fit_boxed_text` is re-wrapping against the override's own width, not
+    a cached/ideal one."""
+    long_label = "Review every submitted deployment request before approval"
+    nodes = [
+        DiagramNode(id="start", label="Start", shape_role="start"),
+        DiagramNode(id="narrow", label=long_label),
+        DiagramNode(id="wide", label=long_label, width=650.0),
+        DiagramNode(id="end", label="End", shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="narrow"),
+        DiagramEdge(source="narrow", target="wide"),
+        DiagramEdge(source="wide", target="end"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges, style_override="standard")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    def _tspan_count(group_node_id: str) -> int:
+        root = ET.fromstring(text)
+        for group in root.iter():
+            if _local_name(group.tag) == "g" and group.get("data-node-id") == group_node_id:
+                return sum(1 for el in group.iter() if _local_name(el.tag) == "tspan")
+        raise AssertionError(f"node {group_node_id!r} not found")
+
+    narrow_lines = _tspan_count("narrow")
+    wide_lines = _tspan_count("wide")
+    assert narrow_lines >= 2, "the default auto-fit box for this long label should already wrap"
+    assert wide_lines < narrow_lines, "the widened override must let the same label use fewer lines"
+
+
+def test_flow_chart_node_without_an_override_is_pixel_identical_to_before():
+    """Explicit regression guard: DiagramNode.width/height default to
+    None, so a flow_chart with no overrides set anywhere (every existing
+    course ever generated) must render byte-for-byte the same box
+    geometry as before this feature existed - `_clamp_node_size_override`
+    must be a true no-op when both fields are unset."""
+    nodes = [
+        DiagramNode(id="start", label="Start", shape_role="start"),
+        DiagramNode(id="step", label="Process the request"),
+        DiagramNode(id="end", label="End", shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="step"),
+        DiagramEdge(source="step", target="end"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges, style_override="standard")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    from app.render.diagram_renderer import _ideal_process_box_size
+
+    width, height = _process_box_rect(text, "step")
+    ideal_width, ideal_height = _ideal_process_box_size(nodes[1])
+    assert width == pytest.approx(ideal_width, abs=0.5)
+    assert height == pytest.approx(ideal_height, abs=0.5)
+
+
+def test_flow_chart_node_group_carries_a_data_node_id_for_the_editor():
+    """The editor's own drag-resize UI needs to map a clicked SVG shape
+    back to its DiagramNode.id - without this attribute it has nothing
+    reliable to click-select against."""
+    nodes = [
+        DiagramNode(id="start", label="Start", shape_role="start"),
+        DiagramNode(id="n1", label="Process the request"),
+        DiagramNode(id="q1", label="Approved?", role="decision"),
+        DiagramNode(id="end", label="End", shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="n1"),
+        DiagramEdge(source="n1", target="q1"),
+        DiagramEdge(source="q1", target="end", label="Yes"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges, style_override="standard")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert 'data-node-id="n1"' in text
+    assert 'data-node-id="q1"' in text
+
+
+def _node_font_size(text: str, node_id: str) -> float:
+    """Finds the one `<g class="diagram-node" data-node-id="{node_id}">`
+    group and returns its own `<text>` element's `font-size` attribute -
+    the value a per-node font-size override actually drives (works for
+    both a process box's `<rect>`-wrapped text and a decision diamond's
+    `<polygon>`-wrapped text, since both draw a single `<text>` per
+    node)."""
+    root = ET.fromstring(text)
+    for group in root.iter():
+        if _local_name(group.tag) != "g" or group.get("data-node-id") != node_id:
+            continue
+        for el in group.iter():
+            if _local_name(el.tag) == "text":
+                return float(el.get("font-size"))
+    raise AssertionError(f"no text element found for node id {node_id!r}")
+
+
+def test_flow_chart_process_box_respects_a_manual_font_size_override():
+    """A real, confirmed new feature (the font-size counterpart of the
+    width/height override above): a person using the editor's per-shape
+    "Text size" control sets DiagramNode.font_size on that one node - the
+    renderer must draw that node's own label at exactly that size (the
+    diagram's default label_scale is 1.0 here, so no extra multiplier),
+    while a sibling with no override keeps drawing at the unchanged
+    standard size."""
+    from app.render.diagram_renderer import STANDARD_FLOWCHART_LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="start", label="Start", shape_role="start"),
+        DiagramNode(id="bigger", label="Review request", font_size=28.0),
+        DiagramNode(id="untouched", label="Approve"),
+        DiagramNode(id="end", label="End", shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="bigger"),
+        DiagramEdge(source="bigger", target="untouched"),
+        DiagramEdge(source="untouched", target="end"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges, style_override="standard")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "bigger") == pytest.approx(28.0, abs=0.1)
+    assert _node_font_size(text, "untouched") == pytest.approx(STANDARD_FLOWCHART_LABEL_SIZE, abs=0.1)
+
+
+def test_flow_chart_decision_diamond_respects_a_manual_font_size_override():
+    """Same override mechanism, for a decision diamond."""
+    node_labels = ["Start", "Valid?", "Continue", "End"]
+    nodes = [
+        DiagramNode(id="start", label=node_labels[0], shape_role="start"),
+        DiagramNode(id="q", label=node_labels[1], role="decision", font_size=26.0),
+        DiagramNode(id="yes", label=node_labels[2]),
+        DiagramNode(id="end", label=node_labels[3], shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="q"),
+        DiagramEdge(source="q", target="yes", label="Yes"),
+        DiagramEdge(source="yes", target="end"),
+    ]
+    title = _find_standard_style_title(node_labels)
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "q") == pytest.approx(26.0, abs=0.1)
+
+
+def test_flow_chart_node_font_size_override_is_clamped_to_a_safe_range():
+    """An unchecked +/- click chain in the editor must never shrink a
+    label into unreadable text or grow it past a sane ceiling - both ends
+    of the clamp (_clamp_node_font_override) are exercised here."""
+    from app.render.diagram_renderer import _MAX_NODE_FONT_OVERRIDE, _MIN_NODE_FONT_OVERRIDE
+
+    nodes = [
+        DiagramNode(id="start", label="Start", shape_role="start"),
+        DiagramNode(id="too_small", label="Tiny", font_size=1.0),
+        DiagramNode(id="too_big", label="Huge", font_size=999.0),
+        DiagramNode(id="end", label="End", shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="too_small"),
+        DiagramEdge(source="too_small", target="too_big"),
+        DiagramEdge(source="too_big", target="end"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges, style_override="standard")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "too_small") == pytest.approx(_MIN_NODE_FONT_OVERRIDE, abs=0.1)
+    assert _node_font_size(text, "too_big") == pytest.approx(_MAX_NODE_FONT_OVERRIDE, abs=0.1)
+
+
+def test_flow_chart_node_font_size_override_grows_the_auto_fit_box_too():
+    """A bigger per-node font, with no manual width/height override set,
+    must auto-grow that node's own box to still fit the bigger text - the
+    font-size override's own counterpart of the "box drives the text"
+    rule, just working in the opposite direction (here the font drives
+    the box)."""
+    nodes = [
+        DiagramNode(id="start", label="Start", shape_role="start"),
+        DiagramNode(id="default_size", label="Review request"),
+        DiagramNode(id="bigger_font", label="Review request", font_size=30.0),
+        DiagramNode(id="end", label="End", shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="default_size"),
+        DiagramEdge(source="default_size", target="bigger_font"),
+        DiagramEdge(source="bigger_font", target="end"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges, style_override="standard")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    default_w, default_h = _process_box_rect(text, "default_size")
+    bigger_w, bigger_h = _process_box_rect(text, "bigger_font")
+    assert bigger_w >= default_w
+    assert bigger_h > default_h
+
+
+def test_flow_chart_node_font_size_and_size_override_can_be_set_together():
+    """A node can set BOTH a manual box size AND a manual font size at
+    once (the editor exposes both controls independently) - the explicit
+    width/height override must still win for the box's own geometry
+    (not get silently re-grown past what the person asked for), while the
+    font size override still drives the drawn text size."""
+    nodes = [
+        DiagramNode(id="start", label="Start", shape_role="start"),
+        DiagramNode(id="both", label="Approve", width=300.0, height=90.0, font_size=24.0),
+        DiagramNode(id="end", label="End", shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="both"),
+        DiagramEdge(source="both", target="end"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges, style_override="standard")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    width, height = _process_box_rect(text, "both")
+    assert width == pytest.approx(300.0, abs=0.5)
+    assert height == pytest.approx(90.0, abs=0.5)
+    assert _node_font_size(text, "both") == pytest.approx(24.0, abs=0.1)
+
+
+def test_flow_chart_node_without_a_font_override_is_pixel_identical_to_before():
+    """Explicit regression guard: DiagramNode.font_size defaults to None,
+    so a flow_chart with no font overrides set anywhere (every existing
+    course ever generated) must render at exactly the same label size as
+    before this feature existed."""
+    from app.render.diagram_renderer import STANDARD_FLOWCHART_LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="start", label="Start", shape_role="start"),
+        DiagramNode(id="step", label="Process the request"),
+        DiagramNode(id="end", label="End", shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="step"),
+        DiagramEdge(source="step", target="end"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges, style_override="standard")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "step") == pytest.approx(STANDARD_FLOWCHART_LABEL_SIZE, abs=0.1)
+
+
+def _find_tree_style_title(node_labels: list[str]) -> str:
+    """Same probe pattern as `_find_standard_style_title`, but for the
+    OTHER branching-capable style a decision-bearing flow_chart/process
+    can land on - `_layout_flow_chart_tree` - so the size/font override
+    coverage below is proven for both, not just "standard"."""
+    from app.render.diagram_renderer import _flow_chart_style
+
+    for i in range(200):
+        candidate = f"Tree override probe {i}"
+        key = candidate + "|" + "|".join(node_labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "tree":
+            return candidate
+    raise AssertionError("no probe title landed on the 'tree' branching style")
+
+
+def test_flow_chart_tree_style_respects_a_manual_size_and_font_override():
+    """A real, confirmed gap: `_layout_flow_chart_tree` (the OTHER
+    branching-capable style a decision-bearing flow_chart/process can land
+    on, alongside `_layout_standard_flowchart`'s "standard" style) used to
+    completely ignore DiagramNode.width/height/font_size, so the editor's
+    per-shape resize/text-size controls silently did nothing whenever the
+    content's own title+labels hash happened to land on "tree" instead of
+    "standard" - an invisible, content-dependent gap a user would have no
+    way to predict or work around. Both overrides must now work here too."""
+    node_labels = ["Start", "Valid request?", "Approve and notify", "End"]
+    nodes = [
+        DiagramNode(id="start", label=node_labels[0], shape_role="start"),
+        DiagramNode(id="q", label=node_labels[1], role="decision", width=460.0, height=240.0, font_size=25.0),
+        DiagramNode(id="yes", label=node_labels[2]),
+        DiagramNode(id="end", label=node_labels[3], shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="q"),
+        DiagramEdge(source="q", target="yes", label="Yes"),
+        DiagramEdge(source="yes", target="end"),
+    ]
+    title = _find_tree_style_title(node_labels)
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    width, height = _decision_diamond_extent(text, "q")
+    assert width == pytest.approx(460.0, abs=0.5)
+    assert height == pytest.approx(240.0, abs=0.5)
+    assert _node_font_size(text, "q") == pytest.approx(25.0, abs=0.1)
+
+
+def test_flow_chart_tree_style_node_without_an_override_is_pixel_identical_to_before():
+    """Explicit regression guard for the tree style, mirroring the
+    standard style's own guard: a node with no override must still render
+    at exactly its old auto-fit size/font."""
+    from app.render.diagram_renderer import STANDARD_FLOWCHART_LABEL_SIZE, _ideal_process_box_size
+
+    node_labels = ["Start", "Needs review?", "Process it", "End"]
+    nodes = [
+        DiagramNode(id="start", label=node_labels[0], shape_role="start"),
+        DiagramNode(id="q", label=node_labels[1], role="decision"),
+        DiagramNode(id="step", label=node_labels[2]),
+        DiagramNode(id="end", label=node_labels[3], shape_role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="q"),
+        DiagramEdge(source="q", target="step", label="Yes"),
+        DiagramEdge(source="step", target="end"),
+    ]
+    title = _find_tree_style_title(node_labels)
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    width, height = _process_box_rect(text, "step")
+    ideal_width, ideal_height = _ideal_process_box_size(nodes[2], font_size=STANDARD_FLOWCHART_LABEL_SIZE)
+    assert width == pytest.approx(ideal_width, abs=0.5)
+    assert height == pytest.approx(ideal_height, abs=0.5)
+    assert _node_font_size(text, "step") == pytest.approx(STANDARD_FLOWCHART_LABEL_SIZE, abs=0.1)
+
+
+def test_decision_tree_respects_a_manual_size_and_font_override():
+    """Same override mechanism extended to the separate `decision_tree`
+    kind (a cascading tree of decisions - distinct from flow_chart's own
+    single inline decision, see `_layout_decision_tree`'s own docstring).
+    This kind has its OWN whole-diagram proactive shrink-to-fit loop (a
+    canvas-too-wide safety net, unrelated to this feature) - a per-node
+    override must win over that shared loop for the one node that set it,
+    while every other node keeps using the loop's own uniform font."""
+    nodes = [
+        DiagramNode(id="root", label="Needs manager approval?", role="decision", width=420.0, height=220.0, font_size=24.0),
+        DiagramNode(id="yes", label="Escalate to manager", role="outcome"),
+        DiagramNode(id="no", label="Auto-approve", role="outcome"),
+    ]
+    edges = [
+        DiagramEdge(source="root", target="yes", label="Yes"),
+        DiagramEdge(source="root", target="no", label="No"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
+
+    width, height = _decision_diamond_extent(text, "root")
+    assert width == pytest.approx(420.0, abs=0.5)
+    assert height == pytest.approx(220.0, abs=0.5)
+    assert _node_font_size(text, "root") == pytest.approx(24.0, abs=0.1)
+
+
+def test_decision_tree_node_without_an_override_is_pixel_identical_to_before():
+    """Explicit regression guard: a decision_tree with no overrides set
+    anywhere must keep using its own existing shrink-to-fit loop's single
+    uniform font for every node, completely unaffected by this feature."""
+    nodes = [
+        DiagramNode(id="root", label="Needs manager approval?", role="decision"),
+        DiagramNode(id="yes", label="Escalate to manager", role="outcome"),
+        DiagramNode(id="no", label="Auto-approve", role="outcome"),
+    ]
+    edges = [
+        DiagramEdge(source="root", target="yes", label="Yes"),
+        DiagramEdge(source="root", target="no", label="No"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
+
+    root_font = _node_font_size(text, "root")
+    yes_font = _node_font_size(text, "yes")
+    assert root_font == pytest.approx(yes_font, abs=0.1), "no override anywhere - every node shares the one loop-wide font"
+
+
 def test_concept_map_focal_node_is_chosen_by_real_connectivity_not_declared_level():
     """Reproduces the reported bug exactly: the declared level==0 node had
     only 1 real edge while a DIFFERENT node was actually the best-connected

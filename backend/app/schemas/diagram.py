@@ -858,6 +858,37 @@ class DiagramNode(BaseModel):
     x_pct: float | None = None
     y_pct: float | None = None
     value_pct: float | None = None
+    # flow_chart only (process/decision shapes - _layout_standard_
+    # flowchart): a manual pixel override of this ONE node's own box size,
+    # set by the editor's per-shape drag-resize (FlowchartEditor.tsx), not
+    # by the writer prompt. None (not 0.0) on every node the model/writer
+    # produces, and on every other diagram kind - the renderer keeps
+    # auto-fitting the box to its label exactly as before
+    # (_ideal_process_box_size/_ideal_decision_box_size) whenever this is
+    # unset, so nothing about an existing course's own layout changes.
+    # When set, the renderer draws the box at this size instead and lets
+    # _fit_boxed_text re-wrap/re-shrink the label to the new dimensions -
+    # the same "box drives the text, not the other way around" rule the
+    # renderer already applies everywhere, just with the box size coming
+    # from the person instead of from the label's own length. Clamped to a
+    # safe range at render time (see _clamp_node_size_override) - a value
+    # this field alone can't be trusted to keep sane after a sloppy drag.
+    width: float | None = None
+    height: float | None = None
+    # flow_chart only (process/decision shapes), same editor-only
+    # provenance as width/height above: a manual override of this ONE
+    # node's own label font size in px, set by the editor's per-shape
+    # "Text size" control, not by the writer prompt. None (not 0.0) on
+    # every node the model/writer produces, and on every other diagram
+    # kind - the renderer keeps using STANDARD_FLOWCHART_LABEL_SIZE
+    # (shrunk only if _fit_boxed_text can't otherwise fit the label)
+    # exactly as before whenever this is unset. When set, this becomes
+    # _fit_boxed_text's starting size for this node only - it can still
+    # shrink further if the box is too small for even this size, but it
+    # never grows past _MAX_NODE_FONT_OVERRIDE. Independent of width/
+    # height above: enlarging the box alone does not change this, and
+    # setting this alone does not change the box's own size.
+    font_size: float | None = None
     # comparison only: a short criterion-name -> value mapping - the
     # structured columns this node's own column fills in the comparison
     # table (rows = the union of every node's property keys, in first-seen
