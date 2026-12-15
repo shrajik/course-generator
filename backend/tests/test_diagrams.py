@@ -5157,6 +5157,113 @@ def test_flow_chart_step_cards_style_node_without_an_override_is_pixel_identical
     assert a_h == pytest.approx(b_h, abs=0.5)
 
 
+def test_flow_chart_zigzag_style_respects_a_manual_size_and_font_override():
+    """zigzag (`_layout_process_zigzag`): unlike step_cards' shared grid,
+    each card is positioned purely from the central spine - no sibling
+    depends on another card's own width - so width IS safely overridable
+    here, the same independence ribbon's single column already has."""
+    nodes = [
+        DiagramNode(id="a", label="Start"),
+        DiagramNode(id="bigger", label="Review", width=220.0, height=180.0, font_size=25.0),
+        DiagramNode(id="untouched", label="Approve"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="zigzag")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    width, height = _process_box_rect(text, "bigger")
+    assert width == pytest.approx(220.0, abs=0.5)
+    assert height == pytest.approx(180.0, abs=0.5)
+    assert _node_font_size(text, "bigger") == pytest.approx(25.0, abs=0.1)
+
+    from app.render.diagram_renderer import _ZIGZAG_CARD_W, _ZIGZAG_LABEL_SIZE
+
+    default_width, _default_height = _process_box_rect(text, "untouched")
+    assert default_width == pytest.approx(_ZIGZAG_CARD_W, abs=0.5)
+    assert _node_font_size(text, "untouched") == pytest.approx(_ZIGZAG_LABEL_SIZE, abs=0.1)
+
+
+def test_flow_chart_zigzag_style_size_override_is_clamped_to_a_safe_range():
+    """Both ends of zigzag's own clamp range - width's true ceiling is
+    computed from the spine's own actual geometry (cx - marker_r - stem -
+    MARGIN), never a fixed constant, so this just confirms the rendered
+    card never crosses that edge regardless of how large a value is
+    requested."""
+    from app.render.diagram_renderer import (
+        _MAX_NODE_FONT_OVERRIDE,
+        _MAX_ZIGZAG_CARD_H,
+        _MIN_NODE_FONT_OVERRIDE,
+        _MIN_ZIGZAG_CARD_H,
+        _MIN_ZIGZAG_CARD_W,
+    )
+
+    nodes = [
+        DiagramNode(id="tiny", label="Start", width=1.0, height=1.0, font_size=1.0),
+        DiagramNode(id="huge", label="Review", width=99999.0, height=99999.0, font_size=999.0),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="zigzag")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    tiny_w, tiny_h = _process_box_rect(text, "tiny")
+    assert tiny_w == pytest.approx(_MIN_ZIGZAG_CARD_W, abs=0.5)
+    assert tiny_h == pytest.approx(_MIN_ZIGZAG_CARD_H, abs=0.5)
+    assert _node_font_size(text, "tiny") == pytest.approx(_MIN_NODE_FONT_OVERRIDE, abs=0.1)
+
+    huge_w, huge_h = _process_box_rect(text, "huge")
+    assert huge_w <= CANVAS_WIDTH / 2 - MARGIN  # never past the spine's own safe edge
+    assert huge_h == pytest.approx(_MAX_ZIGZAG_CARD_H, abs=0.5)
+    assert _node_font_size(text, "huge") == pytest.approx(_MAX_NODE_FONT_OVERRIDE, abs=0.1)
+
+
+def test_flow_chart_zigzag_style_height_override_never_shrinks_below_the_content_s_own_need():
+    """Same height-floor safety as ribbon/step_cards: zigzag's text is
+    centred within whatever card_h ends up, with no second shrink-to-fit
+    pass, so a too-small override must never be allowed to push text
+    outside the card's own edges."""
+    nodes = [
+        DiagramNode(
+            id="tall_text",
+            label="A fairly long multi-word process step label",
+            detail="And an equally long supporting detail sentence that wraps across several lines",
+            height=10.0,
+        ),
+        DiagramNode(id="other", label="Next step"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="zigzag")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    _width, height = _process_box_rect(text, "tall_text")
+    assert height > 100.0, "height override must never shrink the card below what its own text needs"
+
+
+def test_flow_chart_zigzag_style_node_without_an_override_is_pixel_identical_to_before():
+    """Regression guard: a zigzag node with no width/height/font_size set
+    anywhere renders at exactly the same ideal auto-fit size and default
+    font as before this override feature existed."""
+    from app.render.diagram_renderer import _ZIGZAG_CARD_W, _ZIGZAG_LABEL_SIZE
+
+    nodes = [
+        DiagramNode(id="a", label="Step one"),
+        DiagramNode(id="b", label="Step two"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=[], style_override="zigzag")
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+    assert _node_font_size(text, "a") == pytest.approx(_ZIGZAG_LABEL_SIZE, abs=0.1)
+    assert _node_font_size(text, "b") == pytest.approx(_ZIGZAG_LABEL_SIZE, abs=0.1)
+    a_w, a_h = _process_box_rect(text, "a")
+    b_w, b_h = _process_box_rect(text, "b")
+    assert a_w == pytest.approx(_ZIGZAG_CARD_W, abs=0.5)
+    assert b_w == pytest.approx(_ZIGZAG_CARD_W, abs=0.5)
+    assert a_h == pytest.approx(b_h, abs=0.5)
+
+
 def test_concept_map_focal_node_is_chosen_by_real_connectivity_not_declared_level():
     """Reproduces the reported bug exactly: the declared level==0 node had
     only 1 real edge while a DIFFERENT node was actually the best-connected

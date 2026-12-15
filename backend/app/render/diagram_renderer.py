@@ -7459,6 +7459,17 @@ _ZIGZAG_MARKER_R = 22.0
 _ZIGZAG_LABEL_SIZE = 18.0
 _ZIGZAG_DETAIL_SIZE = 14.5
 _ZIGZAG_STEM = 46.0
+# Unlike step_cards' shared grid, each zigzag card is positioned purely
+# from the central spine (card_x = cx +/- marker_r +/- stem +/- card_w) -
+# no sibling depends on another card's own width, so (unlike step_cards)
+# a per-node width override is safe here, the same independence ribbon's
+# single column already has. Floor keeps the stem+padding legible; the
+# ceiling is computed from the spine's own actual geometry inside the
+# function (not a fixed constant here) - the true limit is simply "don't
+# run the card off the canvas edge on its own side."
+_MIN_ZIGZAG_CARD_W = 180.0
+_MIN_ZIGZAG_CARD_H = 2 * _ZIGZAG_MARKER_R + 8.0
+_MAX_ZIGZAG_CARD_H = 500.0
 
 
 def _layout_process_zigzag(
@@ -7478,13 +7489,13 @@ def _layout_process_zigzag(
         return [], 0.0
 
     cx = CANVAS_WIDTH / 2
-    card_w = _ZIGZAG_CARD_W
-    label_size = _scaled_font_size(_ZIGZAG_LABEL_SIZE)
-    detail_size = _scaled_font_size(_ZIGZAG_DETAIL_SIZE)
-    inner_w = card_w - 36.0
     marker_r = _ZIGZAG_MARKER_R
     stem = _ZIGZAG_STEM
     gap = _ZIGZAG_GAP * gap_scale
+    # The true safe ceiling for either side's card width - any wider and
+    # that side's card would run off the canvas edge (see _MIN_ZIGZAG_
+    # CARD_W's own comment).
+    max_card_w = cx - marker_r - stem - MARGIN
 
     node_elements: list[str] = []
     marker_centers: list[tuple[float, float]] = []
@@ -7497,12 +7508,29 @@ def _layout_process_zigzag(
         else:
             card_fill, stroke = _cycling_color_bold(node, theme, index)
         label_color, detail_color = _readable_text_colors(card_fill, theme)
+        node_font = _clamp_node_font_override(node, _ZIGZAG_LABEL_SIZE)
+        label_size = _scaled_font_size(node_font)
+        detail_size = _scaled_font_size(node_font * (_ZIGZAG_DETAIL_SIZE / _ZIGZAG_LABEL_SIZE))
+        card_w = (
+            _ZIGZAG_CARD_W if node.width is None
+            else min(max_card_w, max(_MIN_ZIGZAG_CARD_W, node.width))
+        )
+        inner_w = card_w - 36.0
         label_lines = _wrap(node.label, font_size=label_size, width=inner_w, max_lines=999, bold=True) or ["—"]
         detail_lines = _wrap(node.detail, font_size=detail_size, width=inner_w, max_lines=999)
         text_h = len(label_lines) * label_size * LINE_HEIGHT
         if detail_lines:
             text_h += 8.0 + len(detail_lines) * detail_size * LINE_HEIGHT
-        card_h = max(2 * marker_r, text_h + 32.0)
+        ideal_card_h = max(2 * marker_r, text_h + 32.0)
+        # Same "never shrinks below the content's own need" rule ribbon's
+        # own height override already follows - text_top below centres
+        # the text block in whatever card_h ends up, so a BIGGER override
+        # is always safe, but a smaller one would just push text outside
+        # the card's own edges with no second shrink-to-fit pass to catch it.
+        card_h = (
+            ideal_card_h if node.height is None
+            else max(ideal_card_h, min(_MAX_ZIGZAG_CARD_H, max(_MIN_ZIGZAG_CARD_H, node.height)))
+        )
 
         marker_cy = y + card_h / 2
         marker_centers.append((cx, marker_cy))
@@ -7544,7 +7572,8 @@ def _layout_process_zigzag(
             f'<text x="{cx:.1f}" y="{marker_cy + 6.0:.1f}" font-size="17" font-weight="700" '
             f'fill="#ffffff" text-anchor="middle" font-family="{escape(theme.font_family)}">{index + 1}</text>'
         )
-        node_elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+        node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+        node_elements.append(f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>')
         y += card_h + gap
 
     bottom_y = y - gap
