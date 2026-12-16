@@ -11068,6 +11068,26 @@ class TestFlowNetworkStyle:
         assert match, f"no diagram-box found for node {node_id!r}"
         return float(match.group(1))
 
+    def _box_center_x(self, svg_bytes: bytes, node_id: str) -> float:
+        text = svg_bytes.decode("utf-8")
+        match = re.search(
+            rf'data-node-id="{node_id}"[^>]*>.*?<rect class="diagram-box"[^>]*? x="([-\d.]+)"[^>]*? width="([\d.]+)"',
+            text,
+        )
+        assert match, f"no diagram-box found for node {node_id!r}"
+        x, width = float(match.group(1)), float(match.group(2))
+        return x + width / 2
+
+    def _box_bottom_y(self, svg_bytes: bytes, node_id: str) -> float:
+        text = svg_bytes.decode("utf-8")
+        match = re.search(
+            rf'data-node-id="{node_id}"[^>]*>.*?<rect class="diagram-box"[^>]*? y="([-\d.]+)"[^>]*? height="([\d.]+)"',
+            text,
+        )
+        assert match, f"no diagram-box found for node {node_id!r}"
+        y, height = float(match.group(1)), float(match.group(2))
+        return y + height
+
     def test_a_lone_row_in_an_otherwise_branching_network_stretches_to_fill_the_page(self):
         """Real, confirmed bug: every box in this kind used to draw at one
         flat `_FLOW_NETWORK_BOX_W` (190px) regardless of how much of the
@@ -11124,6 +11144,227 @@ class TestFlowNetworkStyle:
         text = svg_bytes.decode("utf-8")
         fragments = _node_label_fragments(text, "b")
         _assert_no_fragment_is_a_mid_word_break(fragments, "Containerizationability")
+
+    def test_a_genuine_branch_draws_each_conditions_own_pill_as_a_connected_chain_link(self):
+        """Same fix as _layout_decision_tree's/_layout_flow_chart_tree's
+        own branch badge, but a real, confirmed complaint specific to this
+        kind's own smooth curves: a continuous bezier still passing
+        directly behind a badge floating beside it still read as "the
+        line and the badge are the same thing", even once the badge was
+        pushed clear of the curve's own geometry. Here the connector is
+        genuinely split into two segments that TERMINATE at the pill's own
+        top/bottom edges - source -> [pill] -> target - never merely
+        passing behind/through it. Zero QA issues confirms neither segment
+        ever crosses a node or another pill."""
+        nodes = [
+            DiagramNode(id="client", label="Client application"),
+            DiagramNode(id="oidc", label="OIDC authorization endpoint"),
+            DiagramNode(id="saml", label="SAML identity provider"),
+        ]
+        edges = [
+            DiagramEdge(source="client", target="oidc", label="OIDC flow"),
+            DiagramEdge(source="client", target="saml", label="SAML flow"),
+        ]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        text = svg_bytes.decode("utf-8")
+        assert ">OIDC flow<" in text
+        assert ">SAML flow<" in text
+        assert "Client application → OIDC authorization endpoint" not in text  # never duplicated into the Key table too
+        # The real structural signature of the chain-link fix: a plain,
+        # un-split curve (the OLD behaviour) never has a marker-less
+        # segment at all - every edge's one single path always carries the
+        # arrowhead. Two REAL branch edges here means two of these
+        # "feeds into the pill, no arrowhead yet" segments must exist.
+        no_arrow_segments = re.findall(r'<path d="[^"]*" fill="none" stroke="[^"]*" stroke-width="2"/>', text)
+        assert len(no_arrow_segments) == 2
+
+    def test_two_short_sibling_pills_never_jog_their_own_connector_off_its_real_target(self):
+        """Real, confirmed bug in the sibling-overlap sweep's first cut: it
+        judged whether two pills overlapped using the CAP passed in to
+        `_decision_branch_badge` (`box_widths[target] + col_gap*0.8`, which
+        can be far wider than the label's own short text ever needs) -
+        not the pill's own actual, usually much narrower, rendered width.
+        Two short, well-separated conditions ("OIDC flow"/"SAML flow", a
+        real-world IAM-diagram case) were judged to overlap when they
+        plainly did not, pushing the second pill sideways by ~6px - just
+        enough that its own feed-out segment no longer pointed straight at
+        its own target's box, visibly kinking right before entering it.
+        Using the pill's REAL rendered width for the sweep fixes it: with
+        genuinely no overlap, neither pill should move from its own
+        child's natural column at all."""
+        nodes = [
+            DiagramNode(id="client", label="Client application"),
+            DiagramNode(id="oidc", label="OIDC authorization endpoint"),
+            DiagramNode(id="saml", label="SAML identity provider"),
+        ]
+        edges = [
+            DiagramEdge(source="client", target="oidc", label="OIDC flow"),
+            DiagramEdge(source="client", target="saml", label="SAML flow"),
+        ]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        text = svg_bytes.decode("utf-8")
+        oidc_box_cx = self._box_center_x(svg_bytes, "oidc")
+        saml_box_cx = self._box_center_x(svg_bytes, "saml")
+        # The bug lived in the PILL's own position (bcx), not in where its
+        # feed-out segment eventually lands (that always targets landing_x
+        # regardless of the bug) - so the real regression check is the
+        # badge <rect> itself: with genuinely no overlap, each pill's own
+        # centre must sit on its own child's exact box centre, never a few
+        # px off from a spurious "overlap" that was never really there.
+        pill_rects = re.findall(r'<rect x="([-\d.]+)" y="[-\d.]+" width="([\d.]+)" height="22\.0" rx="11\.0"', text)
+        assert len(pill_rects) == 2
+        pill_centers = sorted(float(x) + float(w) / 2 for x, w in pill_rects)
+        assert any(abs(c - oidc_box_cx) < 1.0 for c in pill_centers)
+        assert any(abs(c - saml_box_cx) < 1.0 for c in pill_centers)
+
+    def test_a_single_forward_child_still_uses_the_key_table(self):
+        """A node with only ONE real forward child isn't a "branch" - its
+        label keeps the existing, unaffected plain Key table row, exactly
+        like network_mesh/feedback_loop_process's own convention for a
+        kind that can have MANY total labelled edges."""
+        nodes = [
+            DiagramNode(id="trigger", label="Trigger"),
+            DiagramNode(id="deploy", label="Deploy"),
+        ]
+        edges = [DiagramEdge(source="trigger", target="deploy", label="On merge to main")]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        text = svg_bytes.decode("utf-8")
+        assert "Trigger → Deploy" in text  # unchanged single-edge behaviour
+
+    def test_a_branch_landing_directly_below_its_own_parent_never_collides_with_the_line(self):
+        """Real, confirmed bug: the MIDDLE one of 3+ symmetric siblings off
+        one source (e.g. an API gateway's middle downstream call) lands
+        with its own natural box centre EXACTLY at the parent's own x - a
+        placement that assumed a badge merely needed to clear the curve's
+        OWN geometry (since both control points share the parent's x,
+        that curve never diverges from it at all for a dead-centre child)
+        sat the badge exactly on top of that dead-straight line. Drawing
+        the connector as a genuine two-segment chain through the pill
+        (this fix) sidesteps the whole problem: the pill no longer needs
+        to dodge a line it is now explicitly part of. Zero QA issues with
+        a real 3-way, perfectly symmetric fan-out confirms it."""
+        nodes = [
+            DiagramNode(id="gateway", label="API gateway"),
+            DiagramNode(id="a", label="Payment service"),
+            DiagramNode(id="b", label="Inventory service"),
+            DiagramNode(id="c", label="Notification service"),
+        ]
+        edges = [
+            DiagramEdge(source="gateway", target="a", label="Charge the customer's card"),
+            DiagramEdge(source="gateway", target="b", label="Reserve stock"),
+            DiagramEdge(source="gateway", target="c", label="Send confirmation email"),
+        ]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        text = svg_bytes.decode("utf-8")
+        assert ">Reserve stock<" in text  # the dead-centre sibling's own pill still renders
+        no_arrow_segments = re.findall(r'<path d="[^"]*" fill="none" stroke="[^"]*" stroke-width="2"/>', text)
+        assert len(no_arrow_segments) == 3  # one chain-link feed-in segment per real branch
+
+    def test_many_sibling_branch_pills_never_collide_with_each_other_or_run_off_canvas(self):
+        """A wide fan-out (5 real siblings off one source) stress-tests
+        both the sibling-to-sibling overlap sweep AND the canvas-bounds
+        clamp (see _layout_flow_network's own docstring on the branch
+        chain-link fix): the outermost siblings' own pills sit closest to
+        the row's own edge, with the least natural room to spare."""
+        nodes = [DiagramNode(id="hub", label="Event hub")] + [
+            DiagramNode(id=f"n{i}", label=f"Consumer {i}") for i in range(5)
+        ]
+        edges = [DiagramEdge(source="hub", target=f"n{i}", label=f"Route {i}") for i in range(5)]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        text = svg_bytes.decode("utf-8")
+        for i in range(5):
+            assert f">Route {i}<" in text
+        no_arrow_segments = re.findall(r'<path d="[^"]*" fill="none" stroke="[^"]*" stroke-width="2"/>', text)
+        assert len(no_arrow_segments) == 5
+        # Direct geometric confirmation of "never collide with each other":
+        # every branch pill shares `_decision_branch_badge`'s own fixed
+        # 22.0 height (unique among this SVG's rects - no Key table status
+        # pill exists here, since all 5 edges are genuine branches), so
+        # every such rect is one of these 5 pills; none may overlap in x.
+        pills = [
+            (float(m.group(1)), float(m.group(2)))
+            for m in re.finditer(r'<rect x="([-\d.]+)" y="[-\d.]+" width="([\d.]+)" height="22\.0"', text)
+        ]
+        assert len(pills) == 5
+        pills.sort(key=lambda p: p[0])
+        for (x1, w1), (x2, _w2) in zip(pills, pills[1:]):
+            assert x1 + w1 <= x2 + 0.5, "two sibling branch pills must never overlap"
+
+    def test_a_wide_fan_out_gets_extra_room_so_its_feed_in_lines_never_read_as_merged(self):
+        """Real, confirmed complaint: several siblings' own chain-link
+        feed-in segments all start from the SAME point right below their
+        shared source and must fan out to several different columns - with
+        only the normal flat row gap to share, that fan-out had so little
+        vertical room before hitting the pills that it visually read as
+        "one merged line" leaving the source, even with 5 genuinely
+        different pills below it (each one plainly fine on its own - see
+        the sibling-overlap test above). A genuinely branching row must
+        get real EXTRA vertical room below it, on top of the normal row
+        gap, so that fan-out has space to visibly separate before it ever
+        reaches the pills."""
+        nodes = [DiagramNode(id="hub", label="Event hub")] + [
+            DiagramNode(id=f"n{i}", label=f"Consumer {i}") for i in range(5)
+        ]
+        edges = [DiagramEdge(source="hub", target=f"n{i}", label=f"Route {i}") for i in range(5)]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        text = svg_bytes.decode("utf-8")
+        hub_bottom = self._box_bottom_y(svg_bytes, "hub")
+        pill_tops = [float(m.group(1)) for m in re.finditer(r'<rect x="[-\d.]+" y="([-\d.]+)" width="[\d.]+" height="22\.0"', text)]
+        assert len(pill_tops) == 5
+        # The old flat row gap left only ~24px of fan-out room between the
+        # source's own bottom edge and the pills above it; the fix adds
+        # real extra room on top of that - comfortably more than the old
+        # amount, never merely equal to it.
+        for top in pill_tops:
+            assert top - hub_bottom > 30.0
+
+    def test_a_branch_pill_is_a_real_resizable_node_with_its_own_size_override(self):
+        """The client's own "every node, including these, must be drag-
+        resizable" request: a genuine branch's own condition pill is drawn
+        from an EDGE's label, not a DiagramNode, so it had no size-override
+        field and no `data-node-id` wrapper at all - the editor's generic
+        click-to-select/drag-resize mechanism (which looks for exactly that
+        wrapper, see FlowchartEditor.tsx's `measureNodeBox`) had nothing to
+        find. `DiagramEdge.width`/`height` (set only by that drag, never by
+        the writer) now force the pill to an EXACT size, and the pill is
+        wrapped in the same `<g data-node-id>` convention every resizable
+        DiagramNode box already uses - `badge_id` is "badge::source::
+        target", a synthetic id FlowchartEditor.tsx parses back out to
+        resolve which EDGE to update, since it can never collide with a
+        real node's own id (those never contain "::")."""
+        nodes = [
+            DiagramNode(id="client", label="Client application"),
+            DiagramNode(id="oidc", label="OIDC authorization endpoint"),
+            DiagramNode(id="saml", label="SAML identity provider"),
+        ]
+        edges = [
+            DiagramEdge(source="client", target="oidc", label="OIDC flow", width=160, height=34),
+            DiagramEdge(source="client", target="saml", label="SAML flow"),
+        ]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        text = svg_bytes.decode("utf-8")
+        assert 'data-node-id="badge::client::oidc"' in text
+        assert 'data-node-id="badge::client::saml"' in text
+        # The overridden pill actually takes the exact size requested
+        # (clamped within the backend's own safety bounds) - not merely
+        # auto-fit to its own short "OIDC flow" text, which would never
+        # naturally reach 160x34 on its own.
+        override_rect = re.search(r'<rect x="[-\d.]+" y="[-\d.]+" width="(16\d\.\d)" height="(3[34]\.\d)"', text)
+        assert override_rect, "overridden pill must render at its own forced size, not its auto-fit size"
+        # The un-overridden sibling pill keeps its normal auto-fit size
+        # (22.0 height, the shared default every other branch-badge test
+        # in this class already asserts) - one edge's override never
+        # leaks into its sibling's own sizing.
+        assert '>SAML flow<' in text
+        saml_pill = re.search(r'<rect x="[-\d.]+" y="[-\d.]+" width="[\d.]+" height="22\.0"', text)
+        assert saml_pill
 
 
 class TestRadialFlowStyle:

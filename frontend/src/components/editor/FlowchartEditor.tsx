@@ -121,6 +121,13 @@ const STANDARD_NODE_FONT_SIZE = 19;
 const MIN_NODE_OVERRIDE_UNITS_W = 120;
 const MIN_NODE_OVERRIDE_UNITS_H = 50;
 const MIN_NODE_OVERLAY_PX = 40;
+// A branch-condition pill is a much smaller shape than any DiagramNode box
+// (its own natural size is barely larger than its own short text) - the
+// node floors above are 2-3x too big for it, which would silently stop a
+// badge from ever being dragged smaller even though the backend's own
+// clamp (_MIN_BADGE_OVERRIDE_W/H, diagram_renderer.py) happily allows it.
+const MIN_BADGE_OVERRIDE_UNITS_W = 46;
+const MIN_BADGE_OVERRIDE_UNITS_H = 22;
 
 interface NodeBoxMeasurement {
   left: number;
@@ -506,12 +513,34 @@ export function FlowchartEditor({
     // screen-pixel delta divided by this box's own current CTM scale.
     const dxUnits = dxPx / drag.scaleX;
     const dyUnits = dyPx / drag.scaleY;
+    const isBadgeDrag = drag.nodeId.startsWith("badge::");
+    const minW = isBadgeDrag ? MIN_BADGE_OVERRIDE_UNITS_W : MIN_NODE_OVERRIDE_UNITS_W;
+    const minH = isBadgeDrag ? MIN_BADGE_OVERRIDE_UNITS_H : MIN_NODE_OVERRIDE_UNITS_H;
     let widthUnits = drag.startWidthUnits;
     let heightUnits = drag.startHeightUnits;
-    if (drag.handle.includes("e")) widthUnits = Math.max(MIN_NODE_OVERRIDE_UNITS_W, drag.startWidthUnits + dxUnits);
-    if (drag.handle.includes("w")) widthUnits = Math.max(MIN_NODE_OVERRIDE_UNITS_W, drag.startWidthUnits - dxUnits);
-    if (drag.handle.includes("s")) heightUnits = Math.max(MIN_NODE_OVERRIDE_UNITS_H, drag.startHeightUnits + dyUnits);
-    if (drag.handle.includes("n")) heightUnits = Math.max(MIN_NODE_OVERRIDE_UNITS_H, drag.startHeightUnits - dyUnits);
+    if (drag.handle.includes("e")) widthUnits = Math.max(minW, drag.startWidthUnits + dxUnits);
+    if (drag.handle.includes("w")) widthUnits = Math.max(minW, drag.startWidthUnits - dxUnits);
+    if (drag.handle.includes("s")) heightUnits = Math.max(minH, drag.startHeightUnits + dyUnits);
+    if (drag.handle.includes("n")) heightUnits = Math.max(minH, drag.startHeightUnits - dyUnits);
+
+    // A branch-condition pill (flow_network's chain-link badge, see
+    // _decision_branch_badge's own `badge_id`) isn't a DiagramNode at all -
+    // it's drawn from an EDGE's own label - so its synthetic id
+    // ("badge::source::target", the exact format diagram_renderer.py
+    // emits) is matched against `spec.edges` by source+target instead of
+    // `spec.nodes` by id, and the resize commits to `updateEdge` instead
+    // of `updateNode`. Checked FIRST since a badge id can never collide
+    // with a real node id (node ids never contain "::").
+    const badgeMatch = drag.nodeId.match(/^badge::(.*)::(.*)$/);
+    if (badgeMatch) {
+      const [, badgeSource, badgeTarget] = badgeMatch;
+      const edgeIndex =
+        spec?.edges.findIndex((e) => e.source === badgeSource && e.target === badgeTarget) ?? -1;
+      if (edgeIndex >= 0) {
+        updateEdge(edgeIndex, { width: Math.round(widthUnits), height: Math.round(heightUnits) });
+      }
+      return;
+    }
 
     const index = spec?.nodes.findIndex((n) => n.id === drag.nodeId) ?? -1;
     if (index >= 0) {

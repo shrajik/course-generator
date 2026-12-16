@@ -435,6 +435,16 @@ def occupancy_issues(root: ET.Element, canvas_w: float, canvas_h: float) -> list
 # A little slack for the width estimate's own rounding (same spirit as
 # _TOLERANCE) - flag only a genuinely meaningful overflow.
 _TEXT_OVERFLOW_TOLERANCE = 4.0
+# A branch-condition pill (diagram_renderer.py's `_decision_branch_badge`,
+# marked "diagram-badge-box" on top of the generic "diagram-box") fits its
+# text with its OWN tighter 5.0px padding, not every other node box's much
+# bigger BOX_PADDING (16.0, diagram_renderer.py) - a real, confirmed false
+# positive otherwise: this check's right-edge estimate assumed the generic
+# 16px margin for every "diagram-box" shape regardless of its own actual
+# convention, flagging a pill's genuinely-fitted text (shrunk to truly fit
+# within 5px by `_fit_boxed_text` itself) as "overflowing" by exactly the
+# 11px difference between the two paddings.
+_BADGE_BOX_PADDING = 5.0
 
 
 def ellipsis_truncation_issues(root: ET.Element) -> list[RenderQAIssue]:
@@ -486,14 +496,21 @@ def text_overflow_issues(root: ET.Element) -> list[RenderQAIssue]:
     for group in root.iter():
         if _local(group.tag) != "g" or "diagram-node" not in (group.get("class") or "").split():
             continue
-        box = next(
-            (b for el in group.iter() if "diagram-box" in (el.get("class") or "").split()
-             for b in [_shape_bbox(el)] if b is not None),
-            None,
-        )
+        box = None
+        is_badge_box = False
+        for el in group.iter():
+            classes = (el.get("class") or "").split()
+            if "diagram-box" not in classes:
+                continue
+            bbox = _shape_bbox(el)
+            if bbox is None:
+                continue
+            box = bbox
+            is_badge_box = "diagram-badge-box" in classes
+            break
         if box is None:
             continue
-        right_edge = box[2] - BOX_PADDING
+        right_edge = box[2] - (_BADGE_BOX_PADDING if is_badge_box else BOX_PADDING)
         for text_el in group.iter():
             if _local(text_el.tag) != "text":
                 continue

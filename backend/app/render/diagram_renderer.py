@@ -5282,8 +5282,22 @@ def _status_badge_pill(cx_left: float, cy: float, label: str) -> str:
 _NEUTRAL_BRANCH_BADGE_COLORS = ("#F1F5F9", "#64748B", "#334155")
 
 
+_MIN_BADGE_OVERRIDE_W = 46.0
+_MAX_BADGE_OVERRIDE_W = 320.0
+_MIN_BADGE_OVERRIDE_H = 22.0
+_MAX_BADGE_OVERRIDE_H = 60.0
+
+
 def _decision_branch_badge(
-    cx: float, cy: float, label: str, *, theme: TemplateTheme, max_width: float | None = None
+    cx: float,
+    cy: float,
+    label: str,
+    *,
+    theme: TemplateTheme,
+    max_width: float | None = None,
+    width_override: float | None = None,
+    height_override: float | None = None,
+    badge_id: str | None = None,
 ) -> tuple[str, float, float]:
     """A small, centred pill badge for a decision's own branch condition
     ("Yes"/"No", "If cache hit", a threshold) - drawn as a REAL SHAPE on
@@ -5305,25 +5319,64 @@ def _decision_branch_badge(
     anything else (a threshold, a named gate) gets a neutral slate chip,
     never a guessed colour. `max_width`, when given, caps the pill so it
     can never spill into a sibling branch's own column (the caller already
-    knows each branch's own safe column width)."""
+    knows each branch's own safe column width). `width_override`/
+    `height_override` (DiagramEdge.width/height, set only by the editor's
+    own per-shape drag-resize - see its docstring) force the pill to an
+    EXACT size instead of auto-fitting to its own text - the same "this
+    shape is a real, independently resizable node" treatment every
+    box-shaped DiagramNode already gets, extended to an edge-owned badge.
+    `None` on either keeps the existing auto-fit sizing unchanged.
+    `badge_id`, when given, wraps the pill in the SAME `<g data-node-id>`
+    wrapper every resizable DiagramNode box already gets (see `_node_block`'s
+    own `node_id_attr`) - the editor's click-to-select/drag-resize overlay
+    looks for exactly that wrapper, so this is what makes a branch pill a
+    real, independently selectable "node" in the editor rather than just a
+    shape with no handle to grab."""
     kind = _status_badge_kind(label)
     fill, stroke, text_color = _STATUS_BADGE_COLORS.get(kind, _NEUTRAL_BRANCH_BADGE_COLORS)
     text = label.strip()
     text = text if kind else (text[:1].upper() + text[1:] if text else text)
-    pill_h = 22.0
+    pill_h = 22.0 if height_override is None else min(_MAX_BADGE_OVERRIDE_H, max(_MIN_BADGE_OVERRIDE_H, height_override))
     pill_w = max(46.0, len(text) * 6.6 + 18.0)
-    if max_width is not None:
+    if width_override is not None:
+        pill_w = min(_MAX_BADGE_OVERRIDE_W, max(_MIN_BADGE_OVERRIDE_W, width_override))
+    elif max_width is not None:
         pill_w = min(pill_w, max(40.0, max_width))
     x = cx - pill_w / 2
     y = cy - pill_h / 2
+    # The "diagram-box" class (which the frontend's `measureNodeBox` looks
+    # for, and `validate_rendered_svg`'s own edge-crosses-node check also
+    # treats as a real, inviolable shape) is only ever added when this
+    # pill is wrapped as a selectable node below - decision_tree's/
+    # flow_chart's own "floating beside an unbroken line" placement (as
+    # opposed to flow_network's chain-link, which genuinely TERMINATES its
+    # own segments at the pill's edges) can legitimately have that line
+    # pass close to the badge by design, so giving it this class
+    # unconditionally caused real, confirmed `edge_crosses_node` QA
+    # failures there - never flag a shape for crossings the design itself
+    # permits.
+    # The second class token, "diagram-badge-box", tells
+    # `text_overflow_issues` (diagram_render_qa.py) this box uses the
+    # tighter 5.0px `padding` just below (`_fit_boxed_text`'s own
+    # argument), not every generic node box's bigger `BOX_PADDING` (16.0) -
+    # a real, confirmed false positive otherwise: that check's right-edge
+    # estimate assumed the generic 16px margin for EVERY "diagram-box"
+    # shape regardless of its own actual padding convention, flagging a
+    # pill's genuinely-fitted text as "overflowing" by the exact 11px
+    # difference between the two paddings, even though `_fit_boxed_text`
+    # already shrinks the font as needed to truly fit within 5px.
+    box_class_attr = ' class="diagram-box diagram-badge-box"' if badge_id else ""
     svg = (
-        f'<rect x="{x:.1f}" y="{y:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" rx="{pill_h / 2:.1f}" '
-        f'fill="{fill}" stroke="{stroke}" stroke-width="1.5" filter="url(#{_SHADOW_FILTER_ID})"/>'
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" rx="{pill_h / 2:.1f}"'
+        f'{box_class_attr} fill="{fill}" stroke="{stroke}" stroke-width="1.5" '
+        f'filter="url(#{_SHADOW_FILTER_ID})"/>'
         + _fit_boxed_text(
             cx, cy, text, width=pill_w, height=pill_h, color=text_color, theme=theme,
             base_size=11.0, min_size=8.5, padding=5.0,
         )
     )
+    if badge_id:
+        svg = f'<g class="diagram-node diagram-badge" data-node-id="{escape(badge_id)}" tabindex="0" role="group">{svg}</g>'
     return svg, pill_w, pill_h
 
 
@@ -13660,6 +13713,12 @@ _FLOW_NETWORK_BOX_W = 190.0
 _FLOW_NETWORK_ROW_GAP = 70.0
 _FLOW_NETWORK_COL_GAP = 28.0
 _FLOW_NETWORK_RAIL_GAP = 60.0
+# A genuine branch's chain-link pills all fan out from ONE shared point
+# right below their source - this extra room (on top of the normal row
+# gap) is what keeps that fan-out from reading as "one merged line" near
+# the source, however many siblings it has (see the row-gap loop's own
+# comment on this, in `_layout_flow_network`).
+_FLOW_NETWORK_BRANCH_FANOUT_EXTRA = 34.0
 # A self-loop's own rise above its node's top edge (see its own comment
 # above `self_loop_needs_top_reserve`) plus a small safety margin, so a
 # row-0 self-loop's peak always lands comfortably BELOW this function's
@@ -13721,10 +13780,22 @@ def _layout_flow_network(
     `_layout_feedback_loop_process` already uses for its own return edges,
     stacked outward so more than one loop-back never overlaps another), so
     a reader can tell "normal progress" and "this revisits an earlier
-    stage" apart at a glance. Every edge's own label lives in the Key
-    table below, same convention network_mesh/feedback_loop_process
-    already use, keeping the diagram itself uncluttered regardless of how
-    many connections it has.
+    stage" apart at a glance. A genuine branch - 2+ real forward children
+    off ONE node, e.g. the same request branching into an OIDC path and a
+    SAML path - draws each labelled child's own condition as a real,
+    connected CHAIN LINK: source -> [condition pill] -> target, reusing
+    `_decision_branch_badge` for the pill itself (same reason `_layout_
+    decision_tree`/`_layout_flow_chart_tree` already use it: never bare
+    text on the arrow, never ONLY in the Key table), but - unlike those
+    two kinds' own badge-beside-an-unbroken-line placement - the connector
+    here is split into two short segments that genuinely TERMINATE at the
+    pill's own edges, so it never merely passes behind/through it. A node
+    with only ONE real forward child - the common shape most of this
+    kind's edges actually take - keeps its label in the Key table below,
+    same convention network_mesh/feedback_loop_process already use, so a
+    genuinely dense,
+    mostly-linear network still stays uncluttered regardless of how many
+    total connections it has.
 
     Each box's own width is now content-driven (and honours a manual
     per-node WIDTH override, via `_flow_network_node_width`) rather than
@@ -13804,6 +13875,31 @@ def _layout_flow_network(
         and (edge.source, edge.target) not in back_edges
         and row_index[level[edge.target]] - row_index[level[edge.source]] >= 2
     }
+    # A genuine branch (2+ real forward children off one source) needs its
+    # OWN fan-out room below it, not just the flat gap every other row
+    # already gets: with only the usual `_FLOW_NETWORK_ROW_GAP` to share,
+    # the chain-link's own feed-in segments (source -> each sibling's own
+    # pill) all start from the exact same point and must fan out to
+    # several different columns in whatever's left after the pill's own
+    # 22px height is carved out of the middle - with 3+ siblings fanning
+    # out from one point in that little vertical room, they visibly read
+    # as "one merged line" right where they leave the source, even though
+    # each one is headed somewhere different. Known up front here (needs
+    # only edge counts, not node x-positions, so it's safe to compute
+    # before any row has been placed) and added as real extra vertical
+    # space for that one row's own gap below it - not a cosmetic nudge to
+    # the pills themselves, which can only ever rearrange horizontally.
+    real_forward_child_count: dict[str, int] = {}
+    for edge in edges:
+        if (
+            edge.source in by_id
+            and edge.target in by_id
+            and edge.source != edge.target
+            and (edge.source, edge.target) not in back_edges
+            and (edge.source, edge.target) not in skip_forward_pairs
+        ):
+            real_forward_child_count[edge.source] = real_forward_child_count.get(edge.source, 0) + 1
+    branching_sources = {src for src, count in real_forward_child_count.items() if count > 1}
 
     gap_x = _FLOW_NETWORK_COL_GAP
     box_widths: dict[str, float] = {nid: _flow_network_node_width(by_id[nid]) for nid in node_ids}
@@ -13859,9 +13955,14 @@ def _layout_flow_network(
             row_height = max(row_height, height)
             x += node_w + gap_x
         row_bounds[lv] = (row_top, row_top + row_height)
-        y += row_height + _FLOW_NETWORK_ROW_GAP
+        extra_branch_gap = _FLOW_NETWORK_BRANCH_FANOUT_EXTRA if any(nid in branching_sources for nid in row_ids) else 0.0
+        y += row_height + _FLOW_NETWORK_ROW_GAP + extra_branch_gap
 
-    bottom = y - _FLOW_NETWORK_ROW_GAP
+    bottom = y - _FLOW_NETWORK_ROW_GAP - (
+        _FLOW_NETWORK_BRANCH_FANOUT_EXTRA
+        if row_levels and any(nid in branching_sources for nid in rows[row_levels[-1]])
+        else 0.0
+    )
     key_entries: list[tuple[str, str, str]] = []
     # Every edge that lands on a given target - whether drawn by the plain
     # curve below, the loop-back rail, or the skip-forward rail - shares
@@ -13886,6 +13987,45 @@ def _layout_flow_network(
         landing_seen[target_id] = n + 1
         return base_cx + (n - (total - 1) / 2.0) * _DUPLICATE_LANDING_SPACING
 
+    # A genuine branch - see this function's own docstring - is 2+ of
+    # THESE normal forward edges sharing one source; a loop-back or
+    # skip-forward edge (routed on its own separate rail, never through
+    # this curve at all) never counts toward it. Each sibling's own
+    # natural x (its box centre) is kept too - the badge placement below
+    # needs every sibling's position to know which SIDE to clear toward,
+    # not just the count.
+    branch_sibling_xs: dict[str, list[float]] = {}
+    for edge in edges:
+        if (
+            edge.source in positions
+            and edge.target in positions
+            and edge.source != edge.target
+            and (edge.source, edge.target) not in back_edges
+            and (edge.source, edge.target) not in skip_forward_pairs
+        ):
+            branch_sibling_xs.setdefault(edge.source, []).append(positions[edge.target][0])
+
+    # A branch's own condition is drawn as a genuine CHAIN - source ->
+    # [condition] -> target - not a badge merely floating beside an
+    # unbroken line. A real, confirmed complaint with the floating-badge
+    # version: a long, continuous curve still passing directly behind the
+    # badge read as "the line and the badge are the same thing" even once
+    # the badge was pushed clear of the curve's own geometry - splitting
+    # the connector into two short segments that genuinely TERMINATE at
+    # the condition's own pill (one feeding in with no arrowhead, one
+    # continuing on to the real target WITH the arrowhead) removes that
+    # ambiguity, and reads exactly like the textbook "labelled connector
+    # node" convention the pill is standing in for. Deferred to its own
+    # pass (not drawn immediately below) so every sibling off the same
+    # source has its own natural slot finalised first - see the overlap
+    # sweep just after this loop for why that still matters even though
+    # the pill's x now starts at its own child's natural column rather
+    # than an avoidance offset.
+    pending_badges: dict[
+        str,
+        list[tuple[float, float, str, float, tuple[float, float, float], tuple[float, float, float], float, DiagramEdge]],
+    ] = {}
+
     for edge in edges:
         if edge.source not in positions or edge.target not in positions or edge.source == edge.target:
             continue
@@ -13893,14 +14033,86 @@ def _layout_flow_network(
             continue
         parent, child = positions[edge.source], positions[edge.target]
         landing_x = _landing_x(edge.target, child[0])
-        elements.append(
-            f'<path d="M{parent[0]:.1f},{parent[2]:.1f} '
-            f'C{parent[0]:.1f},{(parent[2] + child[1]) / 2:.1f} '
-            f'{landing_x:.1f},{(parent[2] + child[1]) / 2:.1f} {landing_x:.1f},{child[1] - 2:.1f}" '
-            f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
-        )
-        if edge.label.strip():
-            key_entries.append(("", f"{by_id[edge.source].label} → {by_id[edge.target].label}", edge.label.strip()))
+        mid_y = (parent[2] + child[1]) / 2
+        siblings = branch_sibling_xs.get(edge.source, [])
+        if edge.label.strip() and len(siblings) > 1:
+            badge_max_w = max(60.0, min(220.0, box_widths[edge.target] + _FLOW_NETWORK_COL_GAP * 0.8))
+            # The REAL rendered width, not the cap just passed in - a real,
+            # confirmed bug: the cap can be much wider than the label's
+            # own short text ever actually needs (`_decision_branch_badge`
+            # shrinks to the smaller of the two), so using the cap for the
+            # collision sweep below judged two pills to overlap when they
+            # visually did not, pushing the second one sideways for no
+            # reason and leaving its own feed-in line pointing at empty
+            # space instead of its real target column.
+            _discard_svg, real_w, _real_h = _decision_branch_badge(
+                landing_x, mid_y, edge.label.strip(), theme=theme, max_width=badge_max_w,
+                width_override=edge.width,
+            )
+            pending_badges.setdefault(edge.source, []).append(
+                (landing_x, mid_y, edge.label.strip(), real_w, parent, child, landing_x, edge)
+            )
+        else:
+            elements.append(
+                f'<path d="M{parent[0]:.1f},{parent[2]:.1f} '
+                f'C{parent[0]:.1f},{mid_y:.1f} '
+                f'{landing_x:.1f},{mid_y:.1f} {landing_x:.1f},{child[1] - 2:.1f}" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+            )
+            if edge.label.strip():
+                key_entries.append(
+                    ("", f"{by_id[edge.source].label} → {by_id[edge.target].label}", edge.label.strip())
+                )
+
+    # Resolve overlap BETWEEN siblings' own pills before drawing anything:
+    # each pill's natural x is its own child's column (`landing_x`), the
+    # same spacing the boxes below already use - usually enough on its
+    # own, but a long condition text next to a narrow box can still want
+    # more room than that column alone provides. Sweep left to right
+    # within each source's own group, pushing a pill right only as far as
+    # needed to clear the one immediately to its left (same convention a
+    # simple one-row bounding-box packer already uses elsewhere in this
+    # module), then re-clamp to the canvas's own printable area - the QA
+    # gate's own "nothing drawn outside the canvas" check (a real,
+    # confirmed bug otherwise: an outermost sibling in a wide, tightly-
+    # packed fan-out, already sitting near the row's own edge, pushed its
+    # pill straight off the side). Staying on the page, and close to
+    # (even if not perfectly centred over) its own real connector, always
+    # wins over drawing outside it.
+    safe_left = MARGIN
+    safe_right = canvas_w - rail_margin - MARGIN
+    for badges in pending_badges.values():
+        badges.sort(key=lambda b: b[0])
+        prev_right = None
+        for i, (bcx, bcy, label, bw, parent, child, landing_x, edge) in enumerate(badges):
+            half = bw / 2 + 6.0
+            if prev_right is not None and bcx - half < prev_right:
+                bcx = prev_right + half
+            if safe_right - bw / 2 >= safe_left + bw / 2:
+                bcx = min(max(bcx, safe_left + bw / 2), safe_right - bw / 2)
+            badges[i] = (bcx, bcy, label, bw, parent, child, landing_x, edge)
+            prev_right = bcx + half
+        for bcx, bcy, label, bw, parent, child, landing_x, edge in badges:
+            badge_svg, _bw, badge_h = _decision_branch_badge(
+                bcx, bcy, label, theme=theme, max_width=bw,
+                width_override=edge.width, height_override=edge.height,
+                badge_id=f"badge::{edge.source}::{edge.target}",
+            )
+            chip_top = bcy - badge_h / 2
+            chip_bottom = bcy + badge_h / 2
+            seg_a_mid_y = (parent[2] + chip_top) / 2
+            elements.append(
+                f'<path d="M{parent[0]:.1f},{parent[2]:.1f} '
+                f'C{parent[0]:.1f},{seg_a_mid_y:.1f} {bcx:.1f},{seg_a_mid_y:.1f} {bcx:.1f},{chip_top:.1f}" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+            )
+            seg_b_mid_y = (chip_bottom + child[1]) / 2
+            elements.append(
+                f'<path d="M{bcx:.1f},{chip_bottom:.1f} '
+                f'C{bcx:.1f},{seg_b_mid_y:.1f} {landing_x:.1f},{seg_b_mid_y:.1f} {landing_x:.1f},{child[1] - 2:.1f}" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+            )
+            elements.append(badge_svg)
 
     if back_edges or skip_forward_pairs:
         # Every row's own top edge sits directly against the row_gap "clear

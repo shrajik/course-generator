@@ -973,6 +973,19 @@ class DiagramEdge(BaseModel):
     # unrecognised tag. See app.render.diagram_renderer._parse_circuit_
     # component for the exact parsing rule.
     label: str = ""
+    # Manual per-badge size override, set only by the editor's own per-shape
+    # drag-resize (never by the writer) - meaningful ONLY for a genuine
+    # branch's own condition pill (flow_network's chain-link badge,
+    # decision_tree's/flow_chart's own branch badge; see
+    # `_decision_branch_badge`). A real, confirmed gap: those badges are
+    # drawn from an EDGE's own label, not a DiagramNode, so they had no
+    # size-override field at all even once every box-shaped DiagramNode
+    # already had one (`DiagramNode.width`/`height`) - the client's own
+    # "every node, including these, must be drag-resizable" request.
+    # `None` on either (the overwhelming common case) keeps the badge's
+    # existing auto-fit-to-its-own-text sizing exactly as it always was.
+    width: float | None = None
+    height: float | None = None
 
     @model_validator(mode="before")
     @classmethod

@@ -678,10 +678,17 @@ class TestConceptMapRenderer:
         plain = " ".join(plain.split())
         for entity in entities:
             assert entity.label in plain
-        # Every edge's relationship type must be named in the Key table,
-        # the actual fix for the client's "arrows going everywhere"
-        # complaint - every connection is legible from its own text.
-        assert "attach policy" in plain
+        # Every edge's relationship type must be legible somewhere - the
+        # actual fix for the client's "arrows going everywhere" complaint.
+        # "policy" has 3 real siblings sharing this exact relationship type
+        # ("user"/"group"/"role") - a genuine branch, per flow_network's
+        # own later chain-link fix (source -> [condition pill] -> target,
+        # never bare text on the arrow) - so it now renders as each
+        # sibling's own real badge shape ("Attach policy", capitalised by
+        # that badge's own convention), not a Key table row; "attempt" has
+        # only the one real child ("bucket"), so that edge still keeps its
+        # own Key table row exactly as before.
+        assert "Attach policy" in plain
         assert "proceeds to" in plain
         # Every entity still appears exactly once as its own node group
         # (<title>label</title> inside a diagram-node <g>), nothing

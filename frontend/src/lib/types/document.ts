@@ -296,6 +296,16 @@ export interface DiagramEdge {
   source: string;
   target: string;
   label?: string;
+  /** flow_network only: a manual pixel override of this edge's own
+   * genuine-branch condition PILL (never a plain DiagramNode, since the
+   * pill is drawn from the edge's own label) - set by FlowchartEditor's
+   * per-shape drag-resize, same convention/provenance as DiagramNode's
+   * own width/height just above. undefined (default) keeps the pill's
+   * own auto-fit-to-its-text size exactly as before this field existed.
+   * See diagram.py's DiagramEdge.width/height and diagram_renderer.py's
+   * _decision_branch_badge's width_override/height_override. */
+  width?: number;
+  height?: number;
 }
 
 export interface FlowchartSpec {
