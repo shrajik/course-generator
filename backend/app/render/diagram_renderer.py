@@ -4509,6 +4509,35 @@ def _layout_swimlane(
     row_order = {r: i for i, r in enumerate(sorted_rows)}
     rail_x = canvas_w - MARGIN - _SWIMLANE_RAIL_RESERVE / 2
     placed_rails: list[tuple[float, float, float]] = []
+
+    # Real, confirmed bug this module's own `_reroute_offset` comment missed:
+    # a rerouted (crossing) edge's landing x is `target_cx + offset`, which
+    # only avoids an ordinary DIRECT edge's own landing when that direct
+    # edge is perfectly vertical (lands exactly at the target's own centre
+    # x) - true for a same-lane pair, but a direct edge between two
+    # DIFFERENT lanes lands wherever its diagonal actually crosses the
+    # target's border (`_shorten_to_box_edge`'s own `end[0]`), which can sit
+    # well off-centre and land within `_DUPLICATE_LANDING_SPACING` of a
+    # reroute's offset landing anyway (confirmed: a cross-lane "order
+    # confirmation" skip edge and an adjacent-row direct edge both landing
+    # on the same node's top side, 17.9px apart). Computed here, before any
+    # edge is drawn, since whether a given edge needs rerouting at all (and
+    # exactly where its STRAIGHT landing sits if it doesn't) depends only on
+    # static node positions, never on any other edge's own drawing order.
+    direct_landings: dict[str, list[float]] = {}
+    for edge in edges:
+        a, b = positions.get(edge.source), positions.get(edge.target)
+        if not a or not b:
+            continue
+        start, end = _shorten_to_box_edge((a[0], a[1]), (b[0], b[1]), w1=a[2], h1=a[3], w2=b[2], h2=b[3])
+        other = [box for nid, box in boxes_by_id.items() if nid not in (edge.source, edge.target)]
+        if not _segment_crosses_any_box(start[0], start[1], end[0], end[1], other):
+            direct_landings.setdefault(edge.target, []).append(end[0])
+    rerouted_landings: dict[str, list[float]] = {}
+
+    def _clear_of_existing_landings(target_id: str, x: float) -> bool:
+        existing = direct_landings.get(target_id, []) + rerouted_landings.get(target_id, [])
+        return all(abs(x - other_x) >= _DUPLICATE_LANDING_SPACING for other_x in existing)
     # A GLOBAL counter, one per rerouted edge (not per node/side): every
     # reroute gets its own offset magnitude+sign combination
     # (30,-30,46,-46,62,...), so no two reroutes' own stub columns ever
@@ -4652,10 +4681,25 @@ def _layout_swimlane(
         if crosses:
             source_row, target_row = rows.get(edge.source, 0), rows.get(edge.target, 0)
             forward = target_row >= source_row
-            offset = _reroute_offset(min(a[2], b[2]) / 2 - 15.0)
+            max_offset = min(a[2], b[2]) / 2 - 15.0
+            offset = _reroute_offset(max_offset)
             sx = a[0] + offset
             sy = a[1] + (a[3] / 2 if forward else -a[3] / 2)
             tx = b[0] + offset
+            # The exit offset above only guarantees THIS reroute's own stub
+            # differs from every OTHER reroute's - it says nothing about a
+            # same-target DIRECT edge's own landing, which can sit anywhere
+            # along the target's border (not just its centre - see
+            # `direct_landings`'s own comment above). Re-picking the entry
+            # offset alone (never touching `sx`, which already has its own
+            # separation) until it clears every landing already known on
+            # this exact target closes that gap without weakening the
+            # existing exit-side guarantee.
+            guard = 0
+            while not _clear_of_existing_landings(edge.target, tx) and guard < 8:
+                tx = b[0] + _reroute_offset(max_offset)
+                guard += 1
+            rerouted_landings.setdefault(edge.target, []).append(tx)
             ty = b[1] + (-b[3] / 2 if forward else b[3] / 2)
             exit_gap = _gap_y(source_row, prefer_after=forward)
             enter_gap = _gap_y(target_row, prefer_after=not forward)

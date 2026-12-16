@@ -1270,6 +1270,52 @@ def test_decision_tree_style_routes_a_retry_loop_around_its_own_siblings():
     assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
 
 
+def test_swimlane_rerouted_edge_never_lands_within_tolerance_of_a_direct_edge():
+    """Diagram-correctness audit, a gap in `_layout_swimlane`'s own
+    duplicate-landing protection found while auditing other branching/
+    conditional kinds for the retry-loop bug class above: a rerouted
+    (crossing) edge's landing x is `target_cx + offset`, and the inline
+    comment on `_reroute_offset` claimed starting that offset at 30 (never
+    0) already guarantees it never lands on an ordinary direct edge's own
+    landing point - true only when that direct edge is perfectly vertical
+    (lands exactly at the target's own centre x, i.e. a same-lane pair).
+    A direct edge between two DIFFERENT lanes lands wherever its diagonal
+    actually crosses the target's border instead, which can sit well off-
+    centre - confirmed via this exact 8-node, 3-lane order-fulfilment
+    swimlane (a genuine retry-loop cycle PLUS a cross-lane "order
+    confirmation" edge that skips several rows): a direct edge and a
+    rerouted edge landed only 17.9px apart on the same node's top side
+    (`_DUPLICATE_LANDING_TOLERANCE` is 20px) before this fix, which checks
+    every rerouted edge's landing against every direct edge's own (fixed,
+    order-independent) landing on that same target and re-picks the offset
+    until clear."""
+    nodes = [
+        DiagramNode(id="a0", label="Customer places order", lane="Customer"),
+        DiagramNode(id="w0", label="Warehouse checks stock", lane="Warehouse"),
+        DiagramNode(id="b0", label="Billing authorizes payment", lane="Billing"),
+        DiagramNode(id="w1", label="Warehouse picks items", lane="Warehouse"),
+        DiagramNode(id="b1", label="Billing flags insufficient funds", lane="Billing"),
+        DiagramNode(id="a1", label="Customer updates payment method", lane="Customer"),
+        DiagramNode(id="w2", label="Warehouse ships order", lane="Warehouse"),
+        DiagramNode(id="a2", label="Customer receives order", lane="Customer"),
+    ]
+    edges = [
+        DiagramEdge(source="a0", target="w0"),
+        DiagramEdge(source="a0", target="b0"),
+        DiagramEdge(source="w0", target="w1"),
+        DiagramEdge(source="b0", target="w1", label="Approved"),
+        DiagramEdge(source="b0", target="b1", label="Declined"),
+        DiagramEdge(source="b1", target="a1"),
+        DiagramEdge(source="a1", target="b0", label="Retry payment"),
+        DiagramEdge(source="w1", target="w2"),
+        DiagramEdge(source="w2", target="a2"),
+        DiagramEdge(source="a0", target="a2", label="Order confirmation email"),
+    ]
+    spec = DiagramSpec(kind="swimlane", title="Order fulfillment with payment retry", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="swimlane") == []
+
+
 def test_concept_wheel_draws_real_connecting_lines_and_edge_labels():
     """Root-cause fix (production course audit): an earlier version of
     _layout_concept_wheel drew no edges at all, reasoning that "parts of X"
