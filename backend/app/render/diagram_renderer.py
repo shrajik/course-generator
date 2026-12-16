@@ -5275,6 +5275,58 @@ def _status_badge_pill(cx_left: float, cy: float, label: str) -> str:
     ), pill_w
 
 
+# Neutral chip colours (slate) for a branch condition that ISN'T a real
+# yes/no-style outcome (see _status_badge_kind) - "if cache hit", a numeric
+# threshold, an arbitrary gate name. Never a guessed red/green, since the
+# label's own real-world meaning (good/bad) is unknown here.
+_NEUTRAL_BRANCH_BADGE_COLORS = ("#F1F5F9", "#64748B", "#334155")
+
+
+def _decision_branch_badge(
+    cx: float, cy: float, label: str, *, theme: TemplateTheme, max_width: float | None = None
+) -> tuple[str, float, float]:
+    """A small, centred pill badge for a decision's own branch condition
+    ("Yes"/"No", "If cache hit", a threshold) - drawn as a REAL SHAPE on
+    the diagram itself, next to (never on top of) the connector it
+    explains. A real, confirmed complaint: the branch's own meaning used
+    to live ONLY in the Key table below the diagram (see
+    _layout_decision_tree's own docstring on why it was ever moved there -
+    a prior, different complaint about labels crowding the arrows
+    themselves) - correct to keep the arrows clean, but it meant a reader
+    had to look away from the diagram entirely to learn which branch was
+    "Yes" and which was "No", the opposite of the standard textbook
+    decision-flow convention (a small Yes/No tag sitting right where the
+    branch leaves the diamond). This gives that convention back without
+    reintroducing the original clutter: the badge is its own small shape,
+    offset clear of the connector line, not transparent text floating on
+    top of it. A recognised yes/no-style word (see _status_badge_kind)
+    reuses the exact same green/red semantic colours _status_badge_pill
+    already uses in the Key table, for visual consistency between the two;
+    anything else (a threshold, a named gate) gets a neutral slate chip,
+    never a guessed colour. `max_width`, when given, caps the pill so it
+    can never spill into a sibling branch's own column (the caller already
+    knows each branch's own safe column width)."""
+    kind = _status_badge_kind(label)
+    fill, stroke, text_color = _STATUS_BADGE_COLORS.get(kind, _NEUTRAL_BRANCH_BADGE_COLORS)
+    text = label.strip()
+    text = text if kind else (text[:1].upper() + text[1:] if text else text)
+    pill_h = 22.0
+    pill_w = max(46.0, len(text) * 6.6 + 18.0)
+    if max_width is not None:
+        pill_w = min(pill_w, max(40.0, max_width))
+    x = cx - pill_w / 2
+    y = cy - pill_h / 2
+    svg = (
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" rx="{pill_h / 2:.1f}" '
+        f'fill="{fill}" stroke="{stroke}" stroke-width="1.5" filter="url(#{_SHADOW_FILTER_ID})"/>'
+        + _fit_boxed_text(
+            cx, cy, text, width=pill_w, height=pill_h, color=text_color, theme=theme,
+            base_size=11.0, min_size=8.5, padding=5.0,
+        )
+    )
+    return svg, pill_w, pill_h
+
+
 def _key_table_rows(
     entries: list[tuple[str, str, str]] | list[tuple[str, str, str, str]],
     *,
@@ -14261,11 +14313,20 @@ def _layout_decision_tree(
     "measure every row's real width first, THEN centre each row" fix
     _layout_hierarchy needed (a real, confirmed bug there: rows used to
     start flush-left instead of centred - this kind is built with that fix
-    already in place, not needing it added later). A branch's own
-    condition (edge.label - "Yes"/"No", a threshold) is never drawn on the
-    connector line itself (this module's "no text on arrows" rule, kept
-    consistent here) - it's a Key table row below instead: "If {label}:
-    leads to {child}"."""
+    already in place, not needing it added later). A genuine branch's own
+    condition (edge.label - "Yes"/"No", a threshold) is NEVER drawn as bare
+    text ON the connector line itself (this module's "no text on arrows"
+    rule, kept consistent here - a real, confirmed complaint: short
+    annotation labels crowded right next to the arrows read as clutter,
+    not a clean textbook diagram) - instead it's its own small badge SHAPE
+    (see _decision_branch_badge), offset into the clear gap just above the
+    branch's own drop line, the standard "Yes/No tag beside the branch"
+    textbook convention - a second, later, equally real complaint: moving
+    it ALL the way into the Key table meant a reader had to look away from
+    the diagram entirely to learn which branch was which. A decision with
+    only a single outgoing edge isn't really a "branch" - that one case
+    keeps the plain Key table row instead: "If {label}: leads to
+    {child}"."""
     if not nodes:
         return [], CANVAS_WIDTH, 0.0
     _, out_edges = _flow_degrees(nodes, edges)
@@ -14559,6 +14620,15 @@ def _layout_decision_tree(
             f'<line x1="{min(xs):.1f}" y1="{mid_y:.1f}" x2="{max(xs):.1f}" y2="{mid_y:.1f}" '
             f'stroke="{theme.accent_color}" stroke-width="2"/>'
         )
+        # A genuine branch (2+ children off this one decision - the "Yes/No"
+        # shape) gets each labelled child's own condition drawn as a REAL
+        # BADGE SHAPE on the diagram itself - see _decision_branch_badge's
+        # own docstring for why (a real, confirmed complaint: the Key table
+        # alone made a reader look away from the diagram to learn which
+        # branch meant what). A decision with only ONE outgoing edge isn't
+        # really a "branch" at all - keeps the existing plain Key-table
+        # row, unchanged.
+        has_branch = len(children) > 1
         for edge, child in children:
             total = landing_total.get(edge.target, 1)
             land_x = child[0]
@@ -14572,7 +14642,21 @@ def _layout_decision_tree(
                 f'L{land_x:.1f},{child[1] - 2:.1f}" '
                 f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
             )
-            if edge.label.strip() and edge.target in by_id:
+            if edge.label.strip() and has_branch:
+                # Centred in the open gap directly above this child's own
+                # drop line (between the parent's bottom and the bus at
+                # mid_y) - a region no other line ever passes through
+                # (the shared trunk only occupies the PARENT's own x,
+                # which only coincides with this child's land_x when
+                # there's exactly one child, excluded by `has_branch`
+                # above), so the badge never sits on top of a connector.
+                badge_cy = parent[2] + (mid_y - parent[2]) * 0.5
+                badge_max_w = max(60.0, min(220.0, child[3] + _DECISION_TREE_COL_GAP * 0.8))
+                badge_svg, _bw, _bh = _decision_branch_badge(
+                    land_x, badge_cy, edge.label.strip(), theme=theme, max_width=badge_max_w
+                )
+                elements.append(badge_svg)
+            elif edge.label.strip() and edge.target in by_id:
                 child_label = by_id[edge.target].label.strip()
                 key_entries.append(
                     ("", f"If {edge.label.strip()}", f'leads to "{child_label}"', edge.label.strip())

@@ -11877,8 +11877,59 @@ def test_decision_tree_draws_a_diamond_for_a_decision_and_a_box_for_an_outcome()
     text = svg_bytes.decode("utf-8")
     for node in nodes:
         assert node.label in text
-    assert "If Yes" in text and "If No" in text  # branch conditions in the Key table, not on the arrow
+    # A genuine 2-way branch's own condition is now its own small badge
+    # shape beside the branch (see _decision_branch_badge), not bare text
+    # "If Yes"/"If No" in the Key table below.
+    assert "If Yes" not in text and "If No" not in text
+    assert ">Yes<" in text and ">No<" in text
     assert "…" not in text
+
+
+def test_decision_tree_branch_badge_is_a_real_shape_not_text_on_the_arrow():
+    """The new per-branch condition badge (see _decision_branch_badge) is
+    a real pill SHAPE - its own <rect> with a fill/stroke - positioned
+    clear of the connector line, not bare text drawn on top of it. A
+    recognised yes/no word gets the same semantic green/red colours
+    _status_badge_pill already uses in the Key table; an unrecognised
+    condition (a numeric threshold, a named gate) gets a neutral slate
+    chip, never a guessed colour. Zero QA issues confirms the badge never
+    collides with the diamond, the outcome boxes or the connector
+    arrowheads it sits beside."""
+    nodes = [
+        DiagramNode(id="root", label="Monthly spend threshold?", role="decision"),
+        DiagramNode(id="over", label="Flag for review", role="outcome"),
+        DiagramNode(id="under", label="Auto-approve", role="outcome"),
+    ]
+    edges = [
+        DiagramEdge(source="root", target="over", label="Over $500"),
+        DiagramEdge(source="root", target="under", label="Yes"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
+    text = svg_bytes.decode("utf-8")
+    assert ">Over $500<" in text  # the neutral condition, drawn as its own badge
+    assert ">Yes<" in text
+    assert "#64748B" in text  # neutral slate stroke, for the non-yes/no condition
+    assert "#16a34a" in text  # the recognised "Yes" badge's own green stroke
+    assert "If Over $500" not in text and "If Yes" not in text  # never duplicated into the Key table too
+
+
+def test_decision_tree_single_outgoing_edge_still_uses_the_key_table():
+    """A decision with only ONE outgoing edge isn't really a "branch" -
+    _decision_branch_badge is deliberately never used for it (see
+    _layout_decision_tree's own docstring); its label keeps the existing,
+    unaffected plain Key table row."""
+    nodes = [
+        DiagramNode(id="root", label="Ready to ship?", role="decision"),
+        DiagramNode(id="next", label="Deploy", role="outcome"),
+    ]
+    edges = [DiagramEdge(source="root", target="next", label="Yes")]
+    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
+    text = svg_bytes.decode("utf-8")
+    assert "If Yes" in text  # unchanged single-edge behaviour: still a Key table row
 
 
 def test_decision_tree_rows_are_centred_on_the_canvas():
