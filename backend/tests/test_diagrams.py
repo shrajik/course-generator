@@ -13517,6 +13517,122 @@ def test_architecture_diagram_fan_out_and_fan_in_never_cross_a_sibling():
     assert not any(i.kind in _ARCH_CRITICAL_KINDS for i in issues)
 
 
+def test_architecture_diagram_adjacent_same_row_siblings_get_a_short_direct_line():
+    """Real, confirmed bug (production course, "AWS federation bridge" -
+    a flat IdP -> SAML/OIDC -> IAM Identity Center -> STS chain with no
+    real containers): when the HUB itself shares a row with its own
+    fan-out members - not a parent sitting above/below a row of siblings,
+    the genuine case `_try_bus`'s above/below branches already serve -
+    the old same-row branch routed EVERY member's entry through the gap
+    below the whole row, so even an immediately adjacent neighbour (IdP
+    -> SAML, nothing between them at all) swung on a pointless loop under
+    the entire row instead of a short, direct side-to-side line, and the
+    two near-identical loops read as confusing "spaghetti" rather than a
+    clean architecture diagram. Confirmed via git-stash against the
+    pre-fix code: both connectors below looped through the row's own
+    gap and tripped a genuine `shared_edge_segment` finding; post-fix,
+    the adjacent pair is a plain 2-point line and no issue is raised."""
+    nodes = [
+        DiagramNode(id="a", label="Hub Service"),
+        DiagramNode(id="b", label="Member One"),
+        DiagramNode(id="c", label="Member Two"),
+    ]
+    edges = [DiagramEdge(source="a", target="b"), DiagramEdge(source="a", target="c")]
+    spec = DiagramSpec(kind="architecture_diagram", title="Same row fan", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg.decode("utf-8")
+    adjacent_lines = re.findall(r'<line x1="([\d.]+)" y1="([\d.]+)" x2="([\d.]+)" y2="([\d.]+)"', text)
+    assert adjacent_lines, "the immediately-adjacent hub -> member pair must get a plain direct <line>, not a routed <path>"
+    assert validate_rendered_svg(svg, kind="architecture_diagram") == []
+
+
+def test_architecture_diagram_non_adjacent_same_row_fan_prefers_the_shortest_detour():
+    """Companion to the adjacent-pair test above: when a straight line to a
+    non-adjacent same-row sibling IS blocked by whoever sits between (here,
+    the IdP -> OIDC edge, with SAML between them), the grid router must
+    pick the genuinely SHORTEST clear detour, not just the first one its
+    unweighted search happens to expose. Real, confirmed bug this guards
+    against: `_grid_route` used to be plain BFS (fewest grid hops, not
+    shortest real distance) - on a real "AWS federation bridge" sample
+    (IdP -> SAML/OIDC -> IAM Identity Center -> STS, each box a different
+    height) this returned a detour diving all the way down through the
+    NEXT row's own inter-row gap and back up - several hundred px - rather
+    than the far shorter dip of a few dozen px just above the row itself.
+    Dijkstra (weighted by each hop's own real length, see _grid_route's own
+    comment) fixes this directly: the detour this test asserts on is now
+    provably no longer than going around every other leaf box's own full
+    row-to-row span."""
+    nodes = [
+        DiagramNode(id="idp", label="Identity Provider (IdP)", detail="Contains: User, corporate directory; enforced at IdP; Caption: Authentication; releases claims"),
+        DiagramNode(id="saml", label="SAML - signed XML assertion", detail="Format: signed XML; Use: redirect (signed)"),
+        DiagramNode(id="oidc", label="OIDC - JWT via REST", detail="Format: JWT; Use: compact token"),
+        DiagramNode(id="iam", label="AWS IAM Identity Center", detail="Function: central SSO hub; Integrates: corporate directory"),
+        DiagramNode(id="sts", label="AWS STS", detail="Function: issues short-lived creds; Scope: scoped by role; Risk: session lifetime & revocation gap"),
+        DiagramNode(id="console", label="AWS Console / API", detail="Access: temporary credentials"),
+    ]
+    edges = [
+        DiagramEdge(source="idp", target="saml"), DiagramEdge(source="idp", target="oidc"),
+        DiagramEdge(source="saml", target="iam"), DiagramEdge(source="oidc", target="iam"),
+        DiagramEdge(source="iam", target="sts"), DiagramEdge(source="sts", target="console"),
+    ]
+    spec = DiagramSpec(kind="architecture_diagram", title="AWS federation bridge", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg.decode("utf-8")
+    idp_to_oidc = re.search(r'<path d="([^"]+)"[^>]*marker-end="url\(#arch-arrow-1\)"', text)
+    assert idp_to_oidc is not None
+    points = [tuple(map(float, p.split(","))) for p in re.findall(r"[ML]([\d.]+,[\d.]+)", idp_to_oidc.group(1))]
+    path_length = sum(abs(x2 - x1) + abs(y2 - y1) for (x1, y1), (x2, y2) in zip(points, points[1:]))
+    # The pre-fix (plain BFS) path for this exact sample measured 615px -
+    # diving all the way down through the NEXT row's own inter-row gap and
+    # back up. The genuinely shortest clear detour (going just above this
+    # row instead) measures 481px - comfortably under this threshold, which
+    # sits well below the old BFS result so a regression back to "first
+    # valid path found" rather than "shortest" is still caught.
+    assert path_length < 550.0, f"IdP -> OIDC should take the shortest clear detour, got a {path_length:.0f}px path"
+    issues = validate_rendered_svg(svg, kind="architecture_diagram")
+    assert not any(i.kind in _ARCH_CRITICAL_KINDS for i in issues)
+
+
+def test_architecture_diagram_leaf_width_grows_with_its_own_font_size_override():
+    """Real, confirmed bug (the editor's per-node "Shape text size" stepper
+    on this kind - the ONLY control NODE_FONT_RESIZE_SUPPORTED_KINDS offers
+    it, since this kind isn't in NODE_RESIZE_SUPPORTED_KINDS for a width/
+    height drag overlay): `_node_block` already honours `node.font_size`
+    and grows the box's HEIGHT to fit the bigger text, but this kind's own
+    leaf-sizing pass computed `leaf_w` from the plain default LABEL_SIZE
+    regardless of any override - so bumping a node's text size made its box
+    taller without ever making it wider to match, and `_node_block`'s own
+    word-break guard then capped the bigger font back down to fit the
+    still-cramped width, leaving the stepper doing almost nothing. Confirmed
+    via git-stash: pre-fix, a long single word's box width was identical at
+    font_size 16 (default) and 28; post-fix it visibly grows."""
+    base_node = DiagramNode(id="a", label="Authentication", detail="Standard")
+    base_spec = DiagramSpec(kind="architecture_diagram", title="t", nodes=[base_node], edges=[])
+    base_svg, _w, _h = render_diagram_svg(base_spec, load_template("technical").theme)
+
+    bigger_node = DiagramNode(id="a", label="Authentication", detail="Standard", font_size=28.0)
+    bigger_spec = DiagramSpec(kind="architecture_diagram", title="t", nodes=[bigger_node], edges=[])
+    bigger_svg, _w, _h = render_diagram_svg(bigger_spec, load_template("technical").theme)
+
+    def leaf_width(svg_bytes: bytes) -> float:
+        # Matched right after x="..." y="..." specifically (not a plain
+        # `width="..."` search) - the rect also carries its own
+        # `stroke-width="..."` later in the same tag, and a greedy
+        # `[^>]*width="..."` regex backtracks onto THAT one instead of the
+        # real box width, since "width=" is itself a suffix of
+        # "stroke-width=".
+        m = re.search(
+            r'<rect class="diagram-box"[^>]*x="[\d.]+" y="[\d.]+" width="([\d.]+)"', svg_bytes.decode("utf-8")
+        )
+        assert m is not None
+        return float(m.group(1))
+
+    assert leaf_width(bigger_svg) > leaf_width(base_svg), (
+        "a larger per-node font_size override must widen architecture_diagram's own leaf box, "
+        "not just its height"
+    )
+
+
 def test_architecture_diagram_colours_each_connector_by_its_own_source_node():
     """Real, confirmed readability gap (production course, dense "IAM
     access lifecycle" topology): once 2+ independent hub-bus trunks share

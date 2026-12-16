@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import heapq
 import math
 import re
 import uuid
@@ -16343,8 +16344,24 @@ def _layout_architecture_diagram(
             normalized_icon = node.icon.strip().lower().replace(" ", "_").replace("-", "_")
             has_icon = bool(_ICON_DRAWERS.get(normalized_icon))
             reserved_w = (2 * _ICON_BADGE_RADIUS + 14.0) if has_icon else 0.0
-            label_size = _scaled_font_size(LABEL_SIZE)
-            detail_size = _scaled_font_size(DETAIL_SIZE)
+            # Real, confirmed bug (the editor's per-node "Shape text size"
+            # stepper on this kind - see NODE_FONT_RESIZE_SUPPORTED_KINDS'
+            # own comment in FlowchartEditor.tsx): `_node_block` below
+            # already honours `node.font_size` (via its own internal
+            # `_clamp_node_font_override` call) and grows the box's HEIGHT
+            # to fit the bigger text, but `leaf_w` here was computed from
+            # the plain default LABEL_SIZE regardless - so bumping one
+            # node's own text size made its box taller without ever making
+            # it wider to match, and the now-bigger text wrapped into the
+            # same cramped width instead of actually displaying larger.
+            # `_clamp_node_font_override` is the same ratio-preserving
+            # override `_node_block` itself will use, so sizing the WIDTH
+            # from it here keeps both in step - exactly the "the stepper
+            # must widen the box, not just grow its height" behaviour this
+            # kind's own `NODE_FONT_RESIZE_SUPPORTED_KINDS` entry promises.
+            node_font = _clamp_node_font_override(node, LABEL_SIZE)
+            label_size = _scaled_font_size(node_font)
+            detail_size = _scaled_font_size(node_font * (DETAIL_SIZE / LABEL_SIZE))
             longest_label_word = max((len(w) for w in node.label.split()), default=0)
             longest_detail_word = max((len(w) for w in node.detail.split()), default=0)
             needed_inner_w = max(
@@ -16643,15 +16660,29 @@ def _layout_architecture_diagram(
             hub_edge_y = hcy - hh / 2
             member_edge_y = lambda b: b[1] + b[3] / 2  # noqa: E731
             bus_y = (hub_edge_y + max(member_edge_y(b) for _, b in members)) / 2
-        elif all(abs(b[1] - hcy) < 1.0 for _, b in members):
-            # Hub and every member share one visual row - route via the
-            # gap just below the whole row (every box's own BOTTOM edge)
-            # instead of an above/below split that doesn't exist here.
-            hub_edge_y = hcy + hh / 2
-            member_edge_y = lambda b: b[1] + b[3] / 2  # noqa: E731
-            bus_y = max([hub_edge_y] + [member_edge_y(b) for _, b in members]) + _ARCH_GAP / 2
         else:
-            return False  # mixed direction - not a clean fan, use direct lines instead
+            # Real, confirmed bug this branch used to mishandle: when the
+            # HUB ITSELF sits in the same row as its members (not a parent
+            # above/below a row of siblings - the genuine case the two
+            # branches above already serve), routing every member's
+            # entry through the gap BELOW the whole row forced even an
+            # immediately ADJACENT neighbour (nothing between it and the
+            # hub at all) on a pointless loop down under the entire row
+            # and back up into its own bottom edge - confirmed on a real
+            # "IdP -> SAML" / "IdP -> OIDC" fan where IdP, SAML and OIDC
+            # all share one row: both connectors swung in a wide, visually
+            # confusing arc below the row instead of the short, direct
+            # side-to-side line a reader expects between row-mates.
+            # `_route_edge` below (the plain per-edge fallback every
+            # non-bus edge already uses) already solves this correctly on
+            # its own: a clean elbow for an adjacent pair, and a BFS grid
+            # detour around whichever sibling sits between a non-adjacent
+            # pair - exactly the obstacle-avoidance this whole function
+            # exists for, with no special-casing needed. Falling through
+            # here (same as the pre-existing "mixed direction" case just
+            # below) lets it do that instead of this same-row bus ever
+            # engaging again.
+            return False  # not a clean above/below fan - use direct/routed lines instead
 
         # Verify every segment this bus WOULD draw actually clears every
         # OTHER leaf before committing to it - a real, confirmed gap this
@@ -16742,17 +16773,19 @@ def _layout_architecture_diagram(
         own_boxes: list[tuple[float, float, float, float]] | None = None,
     ) -> list[tuple[float, float]] | None:
         """An orthogonal (Manhattan) path from (x1, y1) to (x2, y2) that
-        clears every box in `obstacles`, found by BFS over a grid whose
-        lines are exactly the obstacles' own edges (inflated by a small
-        margin) plus the two endpoints - the standard trapezoidal-
-        decomposition technique for rectilinear routing around rectangular
-        obstacles: an optimal orthogonal path around axis-aligned
-        rectangles only ever needs to bend AT one of those coordinates, so
-        this grid (unlike a fixed-step grid) never misses a route that
-        exists, however oddly the boxes are scattered, and never needs more
-        than a handful of coordinates either side. Returns None (never
-        raises) if truly no orthogonal path clears every obstacle - the
-        caller falls back to the direct line in that case.
+        clears every box in `obstacles`, found by Dijkstra (shortest real
+        physical distance, not fewest hops - see the search loop's own
+        comment below for the real, confirmed bug this distinction fixes)
+        over a grid whose lines are exactly the obstacles' own edges
+        (inflated by a small margin) plus the two endpoints - the standard
+        trapezoidal-decomposition technique for rectilinear routing around
+        rectangular obstacles: an optimal orthogonal path around axis-
+        aligned rectangles only ever needs to bend AT one of those
+        coordinates, so this grid (unlike a fixed-step grid) never misses a
+        route that exists, however oddly the boxes are scattered, and never
+        needs more than a handful of coordinates either side. Returns None
+        (never raises) if truly no orthogonal path clears every obstacle -
+        the caller falls back to the direct line in that case.
 
         Real, confirmed bug: `margin` used to be 4.0 - comfortably INSIDE
         `diagram_render_qa`'s own `_BORDER_CLEARANCE` (12.0px), the
@@ -16865,17 +16898,45 @@ def _layout_architecture_diagram(
 
         xi, yi = {x: i for i, x in enumerate(xs)}, {y: i for i, y in enumerate(ys)}
         start, goal = (xi[x1], yi[y1]), (xi[x2], yi[y2])
+        # Dijkstra by real physical hop length, not plain BFS by hop COUNT.
+        # Real, confirmed bug this fixes: a same-row fan where a straight
+        # line to a non-adjacent sibling is blocked by whoever sits between
+        # (see `_try_bus`'s own "not a clean above/below fan" comment above)
+        # used to come back from the UNWEIGHTED version of this search as a
+        # needlessly huge detour - e.g. diving all the way down through the
+        # NEXT row's own inter-row gap and back up, rather than the far
+        # shorter dip just above or below its OWN row, because plain BFS
+        # has no notion of "shorter" beyond fewest grid-line crossings: a
+        # 4-hop path through a distant gap and a 4-hop path through a near
+        # one look identical to it, and whichever one the grid's candidate
+        # coordinates happened to expose first in traversal order wins,
+        # regardless of which is actually shorter on the page. Weighting
+        # each hop by its own real length (reused as the edge's own cost
+        # here - a hop is always purely horizontal or vertical, so that
+        # length is simply the one coordinate that changed) makes the
+        # search actually prefer the genuinely shortest clear detour, the
+        # same real-distance preference a human routing the connector by
+        # hand would use.
+        dist: dict[tuple[int, int], float] = {start: 0.0}
         prev: dict[tuple[int, int], tuple[int, int] | None] = {start: None}
-        queue: deque[tuple[int, int]] = deque([start])
-        while queue:
-            cx, cy = queue.popleft()
+        visited: set[tuple[int, int]] = set()
+        frontier: list[tuple[float, tuple[int, int]]] = [(0.0, start)]
+        while frontier:
+            d, (cx, cy) = heapq.heappop(frontier)
+            if (cx, cy) in visited:
+                continue
+            visited.add((cx, cy))
             if (cx, cy) == goal:
                 break
             for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
-                if 0 <= nx < len(xs) and 0 <= ny < len(ys) and (nx, ny) not in prev:
+                if 0 <= nx < len(xs) and 0 <= ny < len(ys) and (nx, ny) not in visited:
                     if not _blocked_hop(xs[cx], ys[cy], xs[nx], ys[ny]):
-                        prev[(nx, ny)] = (cx, cy)
-                        queue.append((nx, ny))
+                        hop_len = abs(xs[nx] - xs[cx]) + abs(ys[ny] - ys[cy])
+                        nd = d + hop_len
+                        if nd < dist.get((nx, ny), math.inf):
+                            dist[(nx, ny)] = nd
+                            prev[(nx, ny)] = (cx, cy)
+                            heapq.heappush(frontier, (nd, (nx, ny)))
         if goal not in prev:
             return None
         raw: list[tuple[float, float]] = []
