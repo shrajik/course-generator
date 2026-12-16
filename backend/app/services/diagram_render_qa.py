@@ -332,13 +332,49 @@ def _point_in_box(point: tuple[float, float], box: BBox) -> bool:
     return x0 < point[0] < x1 and y0 < point[1] < y1
 
 
+def _point_in_polygon(point: tuple[float, float], points: list[tuple[float, float]]) -> bool:
+    """Standard ray-casting point-in-polygon test."""
+    x, y = point
+    inside = False
+    n = len(points)
+    for i in range(n):
+        x0, y0 = points[i]
+        x1, y1 = points[(i + 1) % n]
+        if (y0 > y) != (y1 > y):
+            x_at_y = x0 + (y - y0) * (x1 - x0) / (y1 - y0)
+            if x < x_at_y:
+                inside = not inside
+    return inside
+
+
 def _point_in_shape(point: tuple[float, float], el: ET.Element, margin: float) -> bool:
-    """Like `_point_in_box`, but circle-aware: a circle's real containment
-    test is Euclidean distance-from-centre, not its bounding square -
-    see `_node_shapes`."""
+    """Like `_point_in_box`, but shape-aware: a circle's real containment
+    test is Euclidean distance-from-centre, not its bounding square, and a
+    diamond's (`_draw_diamond`'s `<polygon>`) is its actual rhombus, not
+    its bounding rectangle - see `_node_shapes`. The rhombus case is a
+    real, confirmed bug: a decision diamond's boundary narrows away from
+    its own vertical centre, but every OTHER check in this module treated
+    it as its full bounding box - so a connector line that genuinely,
+    visibly cleared the diamond (touching its real edge then running
+    straight out to the side) was flagged as crossing it anyway, forcing
+    every multi-branch decision's side connectors to exit from a point
+    that either floated off the diamond's real edge or cut through its
+    bounding box. Polygon containment is always a SUBSET of bounding-box
+    containment, so this can only ever remove a false positive, never
+    introduce a missed real one."""
     if _local(el.tag) == "circle":
         cx, cy, r = _f(el, "cx"), _f(el, "cy"), _f(el, "r")
         return _distance(point, (cx, cy)) < (r - margin)
+    if _local(el.tag) == "polygon":
+        raw_points = _parse_points(el.get("points") or "")
+        if len(raw_points) >= 3:
+            cx = sum(p[0] for p in raw_points) / len(raw_points)
+            cy = sum(p[1] for p in raw_points) / len(raw_points)
+            box = _shape_bbox(el)
+            half_extent = max(1.0, ((box[2] - box[0]) + (box[3] - box[1])) / 4.0) if box else 1.0
+            scale = max(0.0, 1.0 - margin / half_extent)
+            shrunk = [(cx + (px - cx) * scale, cy + (py - cy) * scale) for px, py in raw_points]
+            return _point_in_polygon(point, shrunk)
     box = _shape_bbox(el)
     if box is None:
         return False

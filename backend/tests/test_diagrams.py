@@ -765,7 +765,18 @@ def test_standard_flowchart_side_rail_edge_label_also_moves_into_the_key():
     a real, confirmed case: several side-rail labels ("log", "cache write;
     log...", "policy filter...") all crowded next to each other beside the
     rail in an actual generated course. Never drawn beside the rail any
-    more; every one lands in the Key instead."""
+    more.
+
+    Update: "a" here has 2 outgoing edges (a->b, a->c) - a genuine branch
+    by this module's own `_flowchart_role` rule, the exact case the branch-
+    badge fix (see `_layout_standard_flowchart`'s own docstring) now gives
+    its own real badge shape instead of a Key row - so this label now
+    renders as a badge beside the side rail, not in the Key, matching the
+    same "never bare text on/beside a connector" rule `_layout_flow_chart_
+    tree`/`_layout_decision_tree` already enforce. Still never drawn
+    literally ON the rail itself (`class="diagram-edge-label"`, the old
+    on-the-line pill this whole family of fixes replaced, never comes
+    back)."""
     nodes = [
         DiagramNode(id="a", label="Request"),
         DiagramNode(id="b", label="Validate"),
@@ -779,7 +790,7 @@ def test_standard_flowchart_side_rail_edge_label_also_moves_into_the_key():
     spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges)
     svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
     text = svg_bytes.decode("utf-8")
-    assert "cache write; log request ID" in text
+    assert "Cache write; log request ID" in text  # badge's own capitalization convention
     assert 'class="diagram-edge-label"' not in text
     assert "Request" in text and "Respond" in text
 
@@ -1052,6 +1063,374 @@ def test_standard_flowchart_side_connectors_dont_collide_when_a_node_is_both_a_s
     svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
     issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
     assert not any(i.kind in ("shared_edge_segment", "duplicate_arrowhead_side") for i in issues), issues
+
+
+def test_standard_flowchart_gives_a_genuine_branchs_condition_its_own_badge_not_bare_text_on_the_line():
+    """Diagram-correctness fix, same rule `_layout_flow_chart_tree` and
+    `_layout_decision_tree` already enforce (never bare text on/beside a
+    connector - always its own real badge shape), extended here to
+    `_layout_standard_flowchart`'s own two very different connector
+    geometries. Before this fix, EVERY edge label in this style went to
+    the plain Key table below the diagram, even a genuine decision's own
+    Yes/No meaning - this test pins a genuine 2-way branch (one branch
+    drawn as the straight consecutive column arrow, the other as a side
+    connector) and asserts both labels render as real badge shapes beside
+    their own connector, with neither ending up in the Key table."""
+    from app.render.diagram_renderer import _flow_chart_style
+
+    nodes = [
+        DiagramNode(id="start", label="Receive request"),
+        DiagramNode(id="check", label="Is the issue reproducible"),
+        DiagramNode(id="approve", label="Escalate to engineering"),
+        DiagramNode(id="end", label="Close ticket"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="check"),
+        DiagramEdge(source="check", target="approve", label="Yes"),  # straight column edge
+        DiagramEdge(source="check", target="end", label="No"),  # side connector (skips "approve")
+        DiagramEdge(source="approve", target="end"),
+    ]
+    labels = [n.label for n in nodes]
+    title = ""
+    for i in range(300):
+        probe = f"Standard branch badge probe {i}"
+        key = probe + "|" + "|".join(labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "standard":
+            title = probe
+            break
+    assert title, "no title found that forces the standard style"
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+    # Positive signal: a badge is a real pill shape (rx="11.0" rect), which
+    # a Key table row never draws - a plain ">Yes<"/">No<" text check alone
+    # is NOT enough here, since the Key table's own detail line also
+    # renders the bare label text when the old fallback path is taken.
+    badge_rects = re.findall(r'<rect x="[-\d.]+" y="[-\d.]+" width="[\d.]+" height="22\.0" rx="11\.0"', text)
+    assert len(badge_rects) == 2, f"expected 2 branch badge pills (Yes, No), found {len(badge_rects)}"
+    # Negative signal: the Key table's own row label literally joins the
+    # source/target labels with "->" - that combined string only exists
+    # when a label fell through to the Key table, never on the badge path.
+    assert "Is the issue reproducible → Escalate to engineering" not in text
+    assert "Is the issue reproducible → Close ticket" not in text
+
+
+def test_standard_flowchart_straight_edge_branch_badge_sits_beside_its_own_line_not_the_decision_shapes_width():
+    """Real, confirmed placement bug: the straight column connector always
+    runs down the fixed centre line (x=cx) regardless of how wide any one
+    node's own shape is drawn, but the branch badge's left edge used to be
+    offset by the SOURCE box's own half-width - harmless for a narrow
+    rectangle, but for a wide decision diamond this pushed the badge far
+    out to the side, landing it right next to an unrelated side
+    connector's own rail instead of beside the straight line it actually
+    explains. Since fixed, the badge now sits directly centred ON the
+    centre line itself (the "bead on a wire" chain-link redesign - the
+    line genuinely terminates at the badge's own top edge and resumes
+    from its own bottom edge, see _layout_standard_flowchart's own
+    docstring), so this now pins the badge's CENTRE at x=cx - still never
+    offset by the wide decision shape's own half-width, just centred
+    rather than beside it."""
+    from app.render.diagram_renderer import _flow_chart_style, CANVAS_WIDTH
+
+    nodes = [
+        DiagramNode(id="start", label="Receive request"),
+        DiagramNode(id="check", label="Is the issue reproducible after multiple retries"),
+        DiagramNode(id="approve", label="Escalate to engineering"),
+        DiagramNode(id="end", label="Close ticket"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="check"),
+        DiagramEdge(source="check", target="approve", label="Yes"),
+        DiagramEdge(source="check", target="end", label="No"),
+        DiagramEdge(source="approve", target="end"),
+    ]
+    labels = [n.label for n in nodes]
+    title = ""
+    for i in range(300):
+        probe = f"Standard badge placement probe {i}"
+        key = probe + "|" + "|".join(labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "standard":
+            title = probe
+            break
+    assert title, "no title found that forces the standard style"
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    cx = CANVAS_WIDTH / 2
+    # Find the "Yes" badge's own rect: it's the pill immediately preceding
+    # the "Yes" text in document order.
+    yes_idx = text.index(">Yes<")
+    preceding = text[:yes_idx]
+    last_rect = re.findall(r'<rect x="([-\d.]+)" y="[-\d.]+" width="([\d.]+)" height="22\.0" rx="11\.0"', preceding)[-1]
+    badge_x, badge_w = float(last_rect[0]), float(last_rect[1])
+    badge_center = badge_x + badge_w / 2.0
+    # The badge's centre must sit right on the centre line itself, never
+    # offset by the wide decision diamond's own half-width (which would
+    # land it far past the centre line).
+    assert abs(badge_center - cx) < 2.0, (
+        f"Yes badge centre {badge_center} should sit on the centre line {cx}, not offset by the decision's own width"
+    )
+
+
+def test_standard_flowchart_two_branch_badges_off_the_same_node_dont_crowd_each_other():
+    """Real, confirmed crowding bug: a decision with 3+ outgoing side-
+    connector branches (e.g. "Excellent"/"Fair"/"Poor" off one credit-tier
+    review node) gives each branch's own exit stub some vertical
+    separation already (`_right_edge_y_offset`), but that separation (24px)
+    was tuned only for the connector LINES' own landing points, not for
+    the much taller badge shapes now drawn beside them - two badges off
+    the same node ended up overlapping each other even though their own
+    stub points didn't. Pins that two such badges never vertically
+    overlap."""
+    from app.render.diagram_renderer import _flow_chart_style
+
+    nodes = [
+        DiagramNode(id="start", label="Receive application"),
+        DiagramNode(id="review", label="Review credit score tier"),
+        DiagramNode(id="approve_full", label="Approve full loan amount"),
+        DiagramNode(id="approve_partial", label="Approve partial loan amount"),
+        DiagramNode(id="reject", label="Reject application"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="review"),
+        DiagramEdge(source="review", target="approve_full", label="Excellent"),
+        DiagramEdge(source="review", target="approve_partial", label="Fair"),
+        DiagramEdge(source="review", target="reject", label="Poor"),
+        DiagramEdge(source="approve_full", target="reject"),
+    ]
+    labels = [n.label for n in nodes]
+    title = ""
+    for i in range(300):
+        probe = f"Standard crowding probe {i}"
+        key = probe + "|" + "|".join(labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "standard":
+            title = probe
+            break
+    assert title, "no title found that forces the standard style"
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+    # Every badge pill's own vertical span, ordered top to bottom.
+    rects = re.findall(r'<rect x="[-\d.]+" y="([-\d.]+)" width="[\d.]+" height="(2[0-9](?:\.\d)?|[3-5]\d(?:\.\d)?)" rx="11\.0"', text)
+    spans = sorted((float(y), float(y) + float(h)) for y, h in rects)
+    assert len(spans) >= 3, f"expected at least 3 branch badges, found {len(spans)}"
+    # Not just "don't overlap" - a 1-2px sliver of daylight still reads as
+    # crowded/touching on screen (the actual complaint); require a real gap.
+    for (_top_a, bottom_a), (top_b, _bottom_b) in zip(spans, spans[1:]):
+        assert top_b - bottom_a >= 6.0, f"two branch badges are crowded together: {spans}"
+
+
+def test_standard_flowchart_side_connector_off_a_decision_diamond_genuinely_touches_its_edge():
+    """Real, confirmed bug: a decision diamond's own right boundary
+    narrows away from its vertical centre (`_draw_diamond` draws a
+    rhombus, not a rectangle), but a side connector's exit stub, offset
+    vertically away from the diamond's centre (needed whenever 2+ branches
+    exit the same diamond - see `_right_edge_y_offset`), used to always
+    start from the diamond's full half-width x regardless of that offset -
+    correct for a rectangle/pill (constant width at every height), but for
+    a diamond this started the horizontal segment PAST its actual
+    (narrower, at that height) edge, in empty space - the line never
+    touched the diamond at all, reading as a disconnected, floating
+    segment. Pins that a side connector's exit point sits ON the diamond's
+    real boundary, not past it."""
+    from app.render.diagram_renderer import _flow_chart_style, _draw_diamond  # noqa: F401 (import confirms availability)
+
+    nodes = [
+        DiagramNode(id="start", label="Receive application"),
+        DiagramNode(id="review", label="Review credit score tier"),
+        DiagramNode(id="approve_full", label="Approve full loan amount"),
+        DiagramNode(id="approve_partial", label="Approve partial loan amount"),
+        DiagramNode(id="reject", label="Reject application"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="review"),
+        DiagramEdge(source="review", target="approve_full", label="Excellent"),
+        DiagramEdge(source="review", target="approve_partial", label="Fair"),
+        DiagramEdge(source="review", target="reject", label="Poor"),
+        DiagramEdge(source="approve_full", target="reject"),
+    ]
+    labels = [n.label for n in nodes]
+    title = ""
+    for i in range(300):
+        probe = f"Standard diamond edge probe {i}"
+        key = probe + "|" + "|".join(labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "standard":
+            title = probe
+            break
+    assert title, "no title found that forces the standard style"
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+    # The diamond's own polygon points, to compute its real boundary x at
+    # each connector's own exit y.
+    polygon = re.search(r'<polygon[^>]*\bpoints="([^"]+)"', text)
+    assert polygon, "no decision diamond polygon found"
+    pts = [tuple(map(float, pair.split(","))) for pair in polygon.group(1).split()]
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    half_w = (max(p[0] for p in pts) - min(p[0] for p in pts)) / 2.0
+    half_h = (max(p[1] for p in pts) - min(p[1] for p in pts)) / 2.0
+    # Every genuine branch's side connector now draws its own lead-in as a
+    # SEPARATE, short 2-point path - M x1,y1 L<badge's own left edge>,y1 -
+    # that terminates at the branch condition's own inline badge (the
+    # "bead on a wire" redesign: a real, confirmed complaint that a badge
+    # drawn as a floating pill BESIDE an unbroken line still looked
+    # disconnected from the node it explains). This lead-in is the segment
+    # that actually touches the diamond's own boundary - the connector's
+    # remaining run (out through the rail to its target) resumes from the
+    # badge's own right edge instead, so it deliberately does NOT start at
+    # the diamond at all and must be excluded here. Unlike the arrow
+    # marker definition's own unrelated "M0,0 L10,5 L0,10 z" (fill is a
+    # real colour, never "none"), every real connector segment in this
+    # codebase draws with fill="none".
+    paths = re.findall(r'<path d="M([-\d.]+),([-\d.]+) L([-\d.]+),([-\d.]+)" fill="none"', text)
+    assert len(paths) >= 2, f"expected at least 2 side connector lead-ins off the diamond, found {len(paths)}"
+    for x1_s, y1_s, _rail_x_s, _rail_y_s in paths:
+        x1, y1 = float(x1_s), float(y1_s)
+        if abs(y1 - cy) < 1.0:
+            continue  # unoffset exit, trivially on the diamond's own vertex
+        frac = min(1.0, abs(y1 - cy) / half_h)
+        expected_x = cx + half_w * (1.0 - frac)
+        assert abs(x1 - expected_x) < 1.0, (
+            f"side connector exit at y={y1} starts at x={x1}, but the diamond's "
+            f"real boundary there is at x={expected_x:.1f} - the line doesn't touch it"
+        )
+
+
+def test_standard_flowchart_branch_badge_sits_inline_on_the_wire_not_floating_beside_it():
+    """Real, confirmed complaint: a genuine branch's own condition badge
+    used to be drawn as a separate floating pill BESIDE an unbroken
+    connector line - correct content, but still read as disconnected from
+    the node it explains. Since fixed (the "bead on a wire" chain-link
+    convention _layout_flow_network's own badges already use), the
+    connector's line genuinely TERMINATES at the badge's own edge and
+    RESUMES from its other edge - pins this for both of standard_
+    flowchart's two connector shapes: the straight main-column line (a
+    <line> split into two, meeting the badge's own top/bottom edges) and
+    the right-angle side connector (a <path> split into two, meeting the
+    badge's own left/right edges)."""
+    from app.render.diagram_renderer import _flow_chart_style
+
+    nodes = [
+        DiagramNode(id="start", label="Receive application"),
+        DiagramNode(id="review", label="Review credit score tier"),
+        DiagramNode(id="approve", label="Approve with standard terms"),
+        DiagramNode(id="reject", label="Reject application"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="review"),
+        DiagramEdge(source="review", target="approve", label="Excellent"),
+        DiagramEdge(source="review", target="reject", label="Poor"),
+    ]
+    labels = [n.label for n in nodes]
+    title = ""
+    for i in range(300):
+        probe = f"Inline badge probe {i}"
+        key = probe + "|" + "|".join(labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "standard":
+            title = probe
+            break
+    assert title, "no title found that forces the standard style"
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+
+    # The straight-edge badge ("Excellent"): the vertical <line> must be
+    # split into two segments, one ending at the badge's own top edge and
+    # one resuming from its own bottom edge - never one unbroken line
+    # spanning the full gap between the two boxes.
+    excellent_idx = text.index(">Excellent<")
+    rect_before = re.findall(
+        r'<rect x="([-\d.]+)" y="([-\d.]+)" width="[\d.]+" height="(22\.0)" rx="11\.0"', text[:excellent_idx]
+    )[-1]
+    badge_top = float(rect_before[1])
+    badge_bottom = badge_top + float(rect_before[2])
+    lines = re.findall(r'<line x1="([-\d.]+)" y1="([-\d.]+)" x2="([-\d.]+)" y2="([-\d.]+)"', text)
+    assert any(abs(float(y2) - badge_top) < 1.0 for _x1, _y1, _x2, y2 in lines), (
+        "no line segment ends at the Excellent badge's own top edge"
+    )
+    assert any(abs(float(y1) - badge_bottom) < 1.0 for _x1, y1, _x2, _y2 in lines), (
+        "no line segment resumes from the Excellent badge's own bottom edge"
+    )
+
+    # The side-connector badge ("Poor"): its lead-in <path> (1 "L", fill=
+    # none) must end exactly at its own badge's own left edge, and the
+    # lead-out <path> (3 "L"s, with the arrowhead) must resume exactly at
+    # its own right edge.
+    poor_idx = text.index(">Poor<")
+    poor_rect = re.findall(
+        r'<rect x="([-\d.]+)" y="[-\d.]+" width="([\d.]+)" height="22\.0" rx="11\.0"', text[:poor_idx]
+    )[-1]
+    poor_left, poor_right = float(poor_rect[0]), float(poor_rect[0]) + float(poor_rect[1])
+    lead_in_ends = re.findall(r'<path d="M[-\d.]+,[-\d.]+ L([-\d.]+),[-\d.]+" fill="none"', text)
+    assert any(abs(float(x) - poor_left) < 1.0 for x in lead_in_ends), (
+        "no side-connector lead-in path ends at the Poor badge's own left edge"
+    )
+    lead_out_starts = re.findall(
+        r'<path d="M([-\d.]+),[-\d.]+ L[-\d.]+,[-\d.]+ L[-\d.]+,[-\d.]+ L[-\d.]+,[-\d.]+" fill="none"[^/]*marker-end',
+        text,
+    )
+    assert any(abs(float(x) - poor_right) < 1.0 for x in lead_out_starts), (
+        "no side-connector lead-out path resumes from the Poor badge's own right edge"
+    )
+
+
+def test_flow_chart_tree_loop_back_branch_gets_a_real_badge_not_just_its_sibling():
+    """Real, confirmed gap found while extending the chain-link redesign
+    to _layout_flow_chart_tree: a decision with one NORMAL (same-row-
+    below) child and one SKIP-ROW/loop-back child is still a genuine
+    2-outgoing-edge branch, but the loop-back child's own condition used
+    to always land in the plain Key table (routed via _side_connector_for,
+    which never checked branch_sources at all), while its sibling (the
+    normal child) - PROVIDED it had a SECOND normal sibling too - got a
+    real badge via the bus/drop section's own `has_branch` check. Worse,
+    `has_branch` there only ever counted NORMAL children
+    (`len(children) > 1`), so with exactly one normal child and one
+    loop-back child, NEITHER branch got a real badge - both silently fell
+    back to the Key table despite genuinely being a 2-way decision. Both
+    are fixed: `branch_sources` (total out-degree, matching
+    _layout_standard_flowchart's own identical rule) now gates both the
+    bus/drop section and _side_connector_for consistently."""
+    from app.render.diagram_renderer import _flow_chart_style
+
+    nodes = [
+        DiagramNode(id="a", label="Run automated tests"),
+        DiagramNode(id="b", label="Tests passing"),
+        DiagramNode(id="c", label="Deploy to production"),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="b"),
+        DiagramEdge(source="b", target="c", label="Yes"),
+        DiagramEdge(source="b", target="a", label="No, fix and retry"),
+    ]
+    labels = [n.label for n in nodes]
+    title = ""
+    for i in range(300):
+        probe = f"Tree loop-back badge probe {i}"
+        key = probe + "|" + "|".join(labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "tree":
+            title = probe
+            break
+    assert title, "no title found that forces the tree style"
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+    assert ">Yes<" in text, "the normal child's own branch condition is missing entirely"
+    assert ">No, fix and retry<" in text, "the loop-back child's own branch condition is missing entirely"
+    badge_pills = re.findall(r'<rect x="[-\d.]+" y="[-\d.]+" width="[\d.]+" height="22\.0" rx="11\.0"', text)
+    assert len(badge_pills) == 2, f"expected both branches to get a real badge, found {len(badge_pills)}"
+    key_arrow = "Tests passing → Run automated tests"
+    assert key_arrow not in text, "the loop-back branch's condition leaked into the plain Key table"
 
 
 def test_flow_chart_branching_style_rotation_covers_standard_and_tree_and_is_deterministic():
@@ -11633,6 +12012,119 @@ def test_swimlane_reciprocal_pair_renders_as_two_distinct_non_crossing_lines():
     # coincident.
     mx, my = (x1 + x2) / 2, (y1 + y2) / 2
     assert abs(cx - mx) > 3.0 or abs(cy - my) > 3.0
+
+
+def test_swimlane_genuine_branch_gets_a_real_inline_badge_on_its_direct_line():
+    """Phase 4 of the branch-badge rollout (same rule _layout_standard_
+    flowchart/_layout_flow_chart_tree/_layout_decision_tree/_layout_flow_
+    network already enforce): a node with 2+ outgoing edges is a genuine
+    branch, and each of its own edges' condition must draw as a real badge
+    SHAPE sitting inline on its own connector (the "bead on a wire" chain-
+    link convention: the line genuinely terminates at the badge's own
+    edge and resumes from its other edge), never bare text in the plain
+    Key table. Pins this for the simplest connector shape: two nodes in
+    the same row, a plain direct <line>."""
+    nodes = [
+        DiagramNode(id="a", label="Check inventory", lane="Warehouse"),
+        DiagramNode(id="b", label="Ship order", lane="Warehouse"),
+        DiagramNode(id="c", label="Notify out of stock", lane="Customer"),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="b", label="In stock"),
+        DiagramEdge(source="a", target="c", label="Out of stock"),
+    ]
+    spec = DiagramSpec(kind="swimlane", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="swimlane") == []
+    text = svg_bytes.decode("utf-8")
+    assert ">In stock<" in text and ">Out of stock<" in text
+    badge_pills = re.findall(r'<rect x="[-\d.]+" y="[-\d.]+" width="[\d.]+" height="22\.0" rx="11\.0"', text)
+    assert len(badge_pills) == 2, f"expected both branches to get a real badge, found {len(badge_pills)}"
+    assert "Check inventory → Ship order" not in text, "In stock leaked into the plain Key table"
+    assert "Check inventory → Notify out of stock" not in text, "Out of stock leaked into the plain Key table"
+    # The badge genuinely interrupts the line, not just sits beside an
+    # unbroken one: both branches here are diagonal (different lane AND
+    # row), so the cut point isn't necessarily on the badge's own left/
+    # right edge specifically (see _line_badge_cut_points - whichever axis
+    # the line crosses the badge's bounding box on first) - check instead
+    # that each badge's own bounding box has at least 2 line endpoints
+    # genuinely touching it (one line ending there, one resuming), and
+    # that each edge really did split into 2 segments, not left as 1.
+    assert text.count("<line") == 4, f"expected 2 branches x 2 segments each = 4 lines, found {text.count('<line')}"
+    lines = re.findall(r'<line x1="([-\d.]+)" y1="([-\d.]+)" x2="([-\d.]+)" y2="([-\d.]+)"', text)
+    endpoints = [(float(x1), float(y1)) for x1, y1, _x2, _y2 in lines] + [
+        (float(x2), float(y2)) for _x1, _y1, x2, y2 in lines
+    ]
+    for rect_match in re.finditer(
+        r'<rect x="([-\d.]+)" y="([-\d.]+)" width="([\d.]+)" height="(22\.0)" rx="11\.0"', text
+    ):
+        bx, by, bw, bh = (float(g) for g in rect_match.groups())
+        touching = [
+            pt for pt in endpoints if bx - 1.0 <= pt[0] <= bx + bw + 1.0 and by - 1.0 <= pt[1] <= by + bh + 1.0
+        ]
+        assert len(touching) >= 2, f"expected >=2 line endpoints touching badge bbox at ({bx},{by}), found {len(touching)}"
+
+
+def test_swimlane_genuine_branch_gets_a_real_inline_badge_on_a_rerouted_connector():
+    """Same Phase 4 rule, pinned for swimlane's OTHER connector shape: a
+    same-lane skip edge that would otherwise run straight through an
+    intermediate node's own box reroutes via a rail (see this kind's own
+    docstring) - its own branch badge must still sit inline on that
+    rerouted path's exit segment, not fall back to the plain Key table
+    just because this edge happens to be rerouted rather than direct."""
+    nodes = [
+        DiagramNode(id="a", label="Submit payment", lane="Payment Gateway"),
+        DiagramNode(id="b", label="Validate card details", lane="Payment Gateway"),
+        DiagramNode(id="c", label="Charge card", lane="Payment Gateway"),
+        DiagramNode(id="e", label="Reject payment immediately", lane="Payment Gateway"),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="b"),
+        DiagramEdge(source="b", target="c", label="Valid"),
+        DiagramEdge(source="b", target="e", label="Invalid"),
+    ]
+    spec = DiagramSpec(kind="swimlane", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="swimlane") == []
+    text = svg_bytes.decode("utf-8")
+    # Confirms a rerouted connector (not just a direct line) was genuinely
+    # exercised by this spec - its own distinctive right-angle path shape.
+    assert text.count('stroke-linejoin="round"') >= 1, "no rerouted connector was exercised by this spec"
+    assert ">Valid<" in text and ">Invalid<" in text
+    badge_pills = re.findall(r'<rect x="[-\d.]+" y="[-\d.]+" width="[\d.]+" height="22\.0" rx="11\.0"', text)
+    assert len(badge_pills) == 2, f"expected both branches to get a real badge, found {len(badge_pills)}"
+    assert "Validate card details → Charge card" not in text
+    assert "Validate card details → Reject payment immediately" not in text
+
+
+def test_swimlane_genuine_branch_gets_a_real_inline_badge_on_a_reciprocal_bow_curve():
+    """Same Phase 4 rule, pinned for swimlane's THIRD connector shape: a
+    reciprocal pair's own bowed curve (see the reciprocal-pair test above)
+    must still split around its own branch badge, via a De Casteljau split
+    into two quadratic sub-curves, when its source is ALSO a genuine
+    branch (2+ outgoing edges) - never left as one unbroken curve with a
+    floating badge, and never demoted to the plain Key table just because
+    this edge happens to be a curve rather than a straight line."""
+    nodes = [
+        DiagramNode(id="a", label="Client", lane="Client"),
+        DiagramNode(id="b", label="Auth service", lane="Auth Service"),
+        DiagramNode(id="c", label="Grant access", lane="Auth Service"),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="b"),
+        DiagramEdge(source="b", target="a", label="Token invalid"),
+        DiagramEdge(source="b", target="c", label="Token valid"),
+    ]
+    spec = DiagramSpec(kind="swimlane", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="swimlane") == []
+    text = svg_bytes.decode("utf-8")
+    assert text.count(" Q") == 2, "the reciprocal curve should split into exactly two sub-curves around its badge"
+    assert ">Token invalid<" in text and ">Token valid<" in text
+    badge_pills = re.findall(r'<rect x="[-\d.]+" y="[-\d.]+" width="[\d.]+" height="22\.0" rx="11\.0"', text)
+    assert len(badge_pills) == 2, f"expected both branches to get a real badge, found {len(badge_pills)}"
+    assert "Auth service → Client" not in text
+    assert "Auth service → Grant access" not in text
 
 
 def test_staircase_process_draws_ascending_bars_and_never_truncates():

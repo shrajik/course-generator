@@ -4403,6 +4403,38 @@ def _segment_crosses_any_box(
     return False
 
 
+def _line_badge_cut_points(
+    x1: float, y1: float, x2: float, y2: float, badge_w: float, badge_h: float,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """The two points where a STRAIGHT line from (x1,y1) to (x2,y2) should
+    be cut to make room for an inline branch-condition badge of size
+    `badge_w` x `badge_h`, centred exactly on the line's own midpoint - the
+    "bead on a wire" chain-link convention every branching kind in this
+    module uses (_layout_standard_flowchart/_layout_flow_chart_tree/
+    _layout_decision_tree/_layout_flow_network): the line genuinely
+    terminates at the badge's own edge and resumes from its other edge,
+    rather than a separate floating pill beside an unbroken line. Those
+    other kinds only ever need this for a strictly horizontal OR strictly
+    vertical segment, so they compute the cut directly; a swimlane's own
+    edges commonly run on a genuine diagonal (different lane AND
+    different row), so this finds the parameter `t` along the line at
+    which it first crosses the badge's own (unrotated) rectangular
+    boundary - whichever axis (x or y) the line crosses that boundary on
+    FIRST, by symmetry the same `t` (mirrored) applies on the far side
+    too, since the badge is centred on the line's exact midpoint."""
+    mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    dx, dy = x2 - x1, y2 - y1
+    half_w, half_h = badge_w / 2.0, badge_h / 2.0
+    t_candidates = []
+    if abs(dx) > 1e-6:
+        t_candidates.append(half_w / abs(dx))
+    if abs(dy) > 1e-6:
+        t_candidates.append(half_h / abs(dy))
+    t = min(t_candidates) if t_candidates else 0.0
+    t = min(t, 0.5)  # never cross back past the midpoint itself
+    return (mx - dx * t, my - dy * t), (mx + dx * t, my + dy * t)
+
+
 def _layout_swimlane(
     nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
 ) -> tuple[list[str], float, float]:
@@ -4648,6 +4680,20 @@ def _layout_swimlane(
 
     edge_elements: list[str] = []
     label_by_id = {n.id: n.label for n in nodes if n.id}
+    # A genuine branch (2+ outgoing edges off one node - same rule
+    # _layout_standard_flowchart/_layout_flow_chart_tree/_layout_decision_
+    # tree already use) gets each of its own edges' condition drawn as a
+    # real badge SHAPE, sitting inline directly ON its own connector (the
+    # "bead on a wire" chain-link convention those same kinds use - the
+    # line genuinely terminates at the badge's own edge and resumes from
+    # its other edge) - never bare text on/beside the line, and never
+    # ONLY in the plain Key table the way every labelled edge used to be
+    # (see key_entries' own docstring just below for that original fix,
+    # which this extends rather than replaces: a node with only ONE
+    # outgoing edge still isn't a "branch", so its label still goes there
+    # unchanged).
+    _, _swimlane_out_edges = _flow_degrees(nodes, edges)
+    branch_sources = {nid for nid, lst in _swimlane_out_edges.items() if len(lst) > 1}
     # Diagram-correctness audit: edge labels used to be drawn directly
     # beside each connector - a real, confirmed complaint (several labels,
     # e.g. two separate "Identity events" edges both converging on the same
@@ -4720,6 +4766,7 @@ def _layout_swimlane(
             )
         else:
             crosses = _segment_crosses_any_box(start[0], start[1], end[0], end[1], other)
+        has_branch_badge = bool(edge.label.strip() and edge.source in branch_sources)
         if crosses:
             source_row, target_row = rows.get(edge.source, 0), rows.get(edge.target, 0)
             forward = target_row >= source_row
@@ -4750,29 +4797,130 @@ def _layout_swimlane(
             for p_lo, p_hi, p_rail in placed_rails:
                 if y_lo < p_hi and p_lo < y_hi:
                     this_rail_x = max(this_rail_x, p_rail + 16.0)
+            badge_cx = badge_left = badge_right = 0.0
+            cap = 0.0
+            if has_branch_badge:
+                # Same "bead on a wire" chain-link convention every other
+                # branching kind in this module uses: this rerouted
+                # connector's own first horizontal run (always sx -> rail,
+                # left to right - `rail_x`'s own baseline sits past every
+                # lane) genuinely terminates at the badge's own left edge
+                # and resumes from its own right edge.
+                left_edge = sx + 20.0
+                available = max(46.0, canvas_w - MARGIN - left_edge)
+                cap = min(200.0, available)
+                _discard_svg, real_w, _real_h = _decision_branch_badge(
+                    left_edge, exit_gap, edge.label.strip(), theme=theme, max_width=cap,
+                )
+                badge_cx = left_edge + real_w / 2.0
+                badge_left = badge_cx - real_w / 2.0
+                badge_right = badge_cx + real_w / 2.0
+                this_rail_x = max(this_rail_x, badge_right + 16.0)
+                # Widen the canvas to keep the (possibly pushed-out) rail
+                # safely inside it - lanes themselves never move, this
+                # only ever adds empty margin past them.
+                canvas_w = max(canvas_w, this_rail_x + MARGIN)
             placed_rails.append((y_lo, y_hi, this_rail_x))
-            edge_elements.append(
-                f'<path d="M{sx:.1f},{sy:.1f} L{sx:.1f},{exit_gap:.1f} L{this_rail_x:.1f},{exit_gap:.1f} '
-                f'L{this_rail_x:.1f},{enter_gap:.1f} L{tx:.1f},{enter_gap:.1f} L{tx:.1f},{ty:.1f}" '
-                f'fill="none" stroke="{theme.accent_color}" stroke-width="2" stroke-linejoin="round" '
-                f'marker-end="url(#diagram-arrow)"/>'
-            )
+            if has_branch_badge:
+                edge_elements.append(
+                    f'<path d="M{sx:.1f},{sy:.1f} L{sx:.1f},{exit_gap:.1f} L{badge_left:.1f},{exit_gap:.1f}" '
+                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+                )
+                edge_elements.append(
+                    f'<path d="M{badge_right:.1f},{exit_gap:.1f} L{this_rail_x:.1f},{exit_gap:.1f} '
+                    f'L{this_rail_x:.1f},{enter_gap:.1f} L{tx:.1f},{enter_gap:.1f} L{tx:.1f},{ty:.1f}" '
+                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2" stroke-linejoin="round" '
+                    f'marker-end="url(#diagram-arrow)"/>'
+                )
+                edge_elements.append(
+                    _decision_branch_badge(badge_cx, exit_gap, edge.label.strip(), theme=theme, max_width=cap)[0]
+                )
+            else:
+                edge_elements.append(
+                    f'<path d="M{sx:.1f},{sy:.1f} L{sx:.1f},{exit_gap:.1f} L{this_rail_x:.1f},{exit_gap:.1f} '
+                    f'L{this_rail_x:.1f},{enter_gap:.1f} L{tx:.1f},{enter_gap:.1f} L{tx:.1f},{ty:.1f}" '
+                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2" stroke-linejoin="round" '
+                    f'marker-end="url(#diagram-arrow)"/>'
+                )
+                if edge.label.strip():
+                    key_entries.append((
+                        "", f"{label_by_id.get(edge.source, '')} → {label_by_id.get(edge.target, '')}",
+                        edge.label.strip(),
+                    ))
         elif bow_ctrl is not None:
+            if has_branch_badge:
+                # A reciprocal pair's own bowed curve, split at its exact
+                # parameter midpoint (De Casteljau) into two quadratic
+                # sub-curves meeting the badge's own edges - same chain-
+                # link convention, extended to a genuine curve instead of
+                # a straight segment.
+                cap = min(200.0, canvas_w - 2 * MARGIN - 20.0)
+                mid_x = 0.25 * start[0] + 0.5 * bow_ctrl[0] + 0.25 * end[0]
+                mid_y = 0.25 * start[1] + 0.5 * bow_ctrl[1] + 0.25 * end[1]
+                _discard_svg, real_w, real_h = _decision_branch_badge(
+                    mid_x, mid_y, edge.label.strip(), theme=theme, max_width=cap,
+                )
+                chord_len = max(math.hypot(end[0] - start[0], end[1] - start[1]), 1.0)
+                half_extent = max(real_w, real_h) / 2.0 + 4.0
+                delta_t = min(0.35, half_extent / chord_len)
+                t_lo, t_hi = 0.5 - delta_t, 0.5 + delta_t
+                d0_lo = (start[0] + (bow_ctrl[0] - start[0]) * t_lo, start[1] + (bow_ctrl[1] - start[1]) * t_lo)
+                d1_lo = (bow_ctrl[0] + (end[0] - bow_ctrl[0]) * t_lo, bow_ctrl[1] + (end[1] - bow_ctrl[1]) * t_lo)
+                p_lo = (d0_lo[0] + (d1_lo[0] - d0_lo[0]) * t_lo, d0_lo[1] + (d1_lo[1] - d0_lo[1]) * t_lo)
+                d0_hi = (start[0] + (bow_ctrl[0] - start[0]) * t_hi, start[1] + (bow_ctrl[1] - start[1]) * t_hi)
+                d1_hi = (bow_ctrl[0] + (end[0] - bow_ctrl[0]) * t_hi, bow_ctrl[1] + (end[1] - bow_ctrl[1]) * t_hi)
+                p_hi = (d0_hi[0] + (d1_hi[0] - d0_hi[0]) * t_hi, d0_hi[1] + (d1_hi[1] - d0_hi[1]) * t_hi)
+                edge_elements.append(
+                    f'<path d="M{start[0]:.1f},{start[1]:.1f} Q{d0_lo[0]:.1f},{d0_lo[1]:.1f} '
+                    f'{p_lo[0]:.1f},{p_lo[1]:.1f}" fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+                )
+                edge_elements.append(
+                    f'<path d="M{p_hi[0]:.1f},{p_hi[1]:.1f} Q{d1_hi[0]:.1f},{d1_hi[1]:.1f} '
+                    f'{end[0]:.1f},{end[1]:.1f}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
+                    f'marker-end="url(#diagram-arrow)"/>'
+                )
+                edge_elements.append(
+                    _decision_branch_badge(mid_x, mid_y, edge.label.strip(), theme=theme, max_width=cap)[0]
+                )
+            else:
+                edge_elements.append(
+                    f'<path d="M{start[0]:.1f},{start[1]:.1f} Q{bow_ctrl[0]:.1f},{bow_ctrl[1]:.1f} '
+                    f'{end[0]:.1f},{end[1]:.1f}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
+                    f'marker-end="url(#diagram-arrow)"/>'
+                )
+                if edge.label.strip():
+                    key_entries.append((
+                        "", f"{label_by_id.get(edge.source, '')} → {label_by_id.get(edge.target, '')}",
+                        edge.label.strip(),
+                    ))
+        elif has_branch_badge:
+            cap = min(200.0, canvas_w - 2 * MARGIN - 20.0)
+            mid_x, mid_y = (start[0] + end[0]) / 2.0, (start[1] + end[1]) / 2.0
+            _discard_svg, real_w, real_h = _decision_branch_badge(
+                mid_x, mid_y, edge.label.strip(), theme=theme, max_width=cap,
+            )
+            p1, p2 = _line_badge_cut_points(start[0], start[1], end[0], end[1], real_w, real_h)
             edge_elements.append(
-                f'<path d="M{start[0]:.1f},{start[1]:.1f} Q{bow_ctrl[0]:.1f},{bow_ctrl[1]:.1f} '
-                f'{end[0]:.1f},{end[1]:.1f}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
-                f'marker-end="url(#diagram-arrow)"/>'
+                f'<line x1="{start[0]:.1f}" y1="{start[1]:.1f}" x2="{p1[0]:.1f}" y2="{p1[1]:.1f}" '
+                f'stroke="{theme.accent_color}" stroke-width="2"/>'
+            )
+            edge_elements.append(
+                f'<line x1="{p2[0]:.1f}" y1="{p2[1]:.1f}" x2="{end[0]:.1f}" y2="{end[1]:.1f}" '
+                f'stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+            )
+            edge_elements.append(
+                _decision_branch_badge(mid_x, mid_y, edge.label.strip(), theme=theme, max_width=cap)[0]
             )
         else:
             edge_elements.append(
                 f'<line x1="{start[0]:.1f}" y1="{start[1]:.1f}" x2="{end[0]:.1f}" y2="{end[1]:.1f}" '
                 f'stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
             )
-        if edge.label.strip():
-            key_entries.append((
-                "", f"{label_by_id.get(edge.source, '')} → {label_by_id.get(edge.target, '')}",
-                edge.label.strip(),
-            ))
+            if edge.label.strip():
+                key_entries.append((
+                    "", f"{label_by_id.get(edge.source, '')} → {label_by_id.get(edge.target, '')}",
+                    edge.label.strip(),
+                ))
 
     max_bottom = y - 24.0 if rows_grouped else (top + _LANE_HEADER_H + 24.0)
     lane_bottom = max_bottom + 16.0
@@ -7172,6 +7320,18 @@ def _layout_standard_flowchart(
     _, out_edges = _flow_degrees(nodes, edges)
     index_by_id = {n.id: i for i, n in enumerate(nodes) if n.id}
     edge_by_pair = {(e.source, e.target): e for e in edges}
+    # A genuine branch (a real decision, by this layout's own
+    # `_flowchart_role` rule: 2+ outgoing edges) gets each of its own
+    # outgoing edges' condition drawn as a real badge shape beside its own
+    # connector - same fix, same reasoning as `_layout_flow_chart_tree`'s
+    # and `_layout_decision_tree`'s identical one (never bare text on/
+    # beside the arrow, always its own real shape) - extended here to
+    # THIS layout's two very different connector shapes: the straight
+    # main-column line (the decision's primary/first-listed branch) and
+    # the right-angle side connector (every other branch). A node with
+    # only ONE outgoing edge isn't a branch - keeps the existing plain Key
+    # table row, unchanged.
+    branch_sources = {nid for nid, lst in out_edges.items() if len(lst) > 1}
 
     cx = CANVAS_WIDTH / 2
     gap = 50.0 * gap_scale
@@ -7179,6 +7339,7 @@ def _layout_standard_flowchart(
     elements = [_arrow_marker("diagram-arrow", theme.accent_color)]
     positions: list[tuple[float, float, float]] = []  # (cx, top_y, bottom_y)
     widths: list[float] = []  # each node's own drawn width, for side-connector clearance
+    is_decision: list[bool] = []  # a rhombus's boundary narrows away from its own vertical centre - see _side_connector_exit_x
     label_by_id = {n.id: n.label for n in nodes if n.id}
     # Every labelled edge's meaning, collected here instead of drawn on the
     # diagram itself - see this function's own docstring.
@@ -7208,7 +7369,30 @@ def _layout_standard_flowchart(
         elements.append(svg)
         positions.append((cx, y, y + height))
         widths.append(width)
+        is_decision.append(role == "decision")
         y += height + gap
+
+    def _side_connector_exit_x(node_index: int, exit_y: float) -> float:
+        """The node's own x at height `exit_y` on its right side - its full
+        half-width for a rectangle/pill (constant at every height), but for
+        a decision's rhombus (`_draw_diamond`) the boundary narrows away
+        from the shape's own vertical centre. A real, confirmed bug: this
+        used to always use the fixed half-width even for a diamond, so a
+        side connector's exit stub offset away from the diamond's centre
+        (`_right_edge_y_offset`, needed when 2+ branches exit the same
+        node) started from a point past the diamond's ACTUAL boundary at
+        that height - the horizontal segment floated in the empty space
+        beside the diamond, visibly never touching it at all."""
+        cx_i, top_i, bottom_i = positions[node_index]
+        half_w = widths[node_index] / 2.0
+        if not is_decision[node_index]:
+            return cx_i + half_w
+        half_h = (bottom_i - top_i) / 2.0
+        center_y = (top_i + bottom_i) / 2.0
+        if half_h <= 0:
+            return cx_i + half_w
+        frac = min(1.0, abs(exit_y - center_y) / half_h)
+        return cx_i + half_w * (1.0 - frac)
 
     for i in range(len(nodes) - 1):
         # A real, confirmed bug: this used to draw the straight column
@@ -7239,15 +7423,48 @@ def _layout_standard_flowchart(
             continue
         bottom = positions[i][2]
         top2 = positions[i + 1][1]
-        elements.append(
-            f'<line x1="{cx:.1f}" y1="{bottom:.1f}" x2="{cx:.1f}" y2="{top2:.1f}" '
-            f'stroke="{theme.accent_color}" stroke-width="2.5" marker-end="url(#diagram-arrow)"/>'
+        mid_y = (bottom + top2) / 2.0
+        has_branch_badge = bool(
+            straight_edge and straight_edge.label.strip() and straight_edge.source in branch_sources
         )
-        if straight_edge and straight_edge.label.strip():
-            key_entries.append((
-                "", f"{label_by_id.get(straight_edge.source, '')} → {label_by_id.get(straight_edge.target, '')}",
-                straight_edge.label.strip(),
-            ))
+        if has_branch_badge:
+            # A genuine branch's own condition sits directly ON the wire
+            # between the two nodes - the same "bead on a wire" convention
+            # _layout_flow_network's own chain-link badges already use for
+            # its vertical connectors: the line genuinely terminates at the
+            # badge's own top edge and resumes from its own bottom edge. A
+            # real, confirmed complaint: a badge drawn as a separate
+            # floating pill BESIDE an unbroken line (the earlier design)
+            # still read as disconnected from the node it explains, even
+            # though its text content was already correct.
+            cap = min(200.0, CANVAS_WIDTH - 2 * MARGIN - 20.0)
+            _discard_svg, real_w, real_h = _decision_branch_badge(
+                cx, mid_y, straight_edge.label.strip(), theme=theme, max_width=cap,
+            )
+            chip_top = mid_y - real_h / 2.0
+            chip_bottom = mid_y + real_h / 2.0
+            elements.append(
+                f'<line x1="{cx:.1f}" y1="{bottom:.1f}" x2="{cx:.1f}" y2="{chip_top:.1f}" '
+                f'stroke="{theme.accent_color}" stroke-width="2.5"/>'
+            )
+            elements.append(
+                f'<line x1="{cx:.1f}" y1="{chip_bottom:.1f}" x2="{cx:.1f}" y2="{top2:.1f}" '
+                f'stroke="{theme.accent_color}" stroke-width="2.5" marker-end="url(#diagram-arrow)"/>'
+            )
+            badge_svg, _bw, _bh = _decision_branch_badge(
+                cx, mid_y, straight_edge.label.strip(), theme=theme, max_width=cap,
+            )
+            elements.append(badge_svg)
+        else:
+            elements.append(
+                f'<line x1="{cx:.1f}" y1="{bottom:.1f}" x2="{cx:.1f}" y2="{top2:.1f}" '
+                f'stroke="{theme.accent_color}" stroke-width="2.5" marker-end="url(#diagram-arrow)"/>'
+            )
+            if straight_edge and straight_edge.label.strip():
+                key_entries.append((
+                    "", f"{label_by_id.get(straight_edge.source, '')} → {label_by_id.get(straight_edge.target, '')}",
+                    straight_edge.label.strip(),
+                ))
 
     # Rails already claimed by an earlier side connector, as (y_lo, y_hi,
     # rail_x) - a second connector whose own y-range overlaps an earlier
@@ -7274,9 +7491,18 @@ def _layout_standard_flowchart(
         _right_edge_attachment_count[node_index] = n + 1
         if n == 0:
             return base_y
-        # >= diagram_render_qa's own _DUPLICATE_LANDING_TOLERANCE (20px), or
-        # two landings on the same side still read as one ambiguous arrow.
-        magnitude = 24.0 * ((n + 1) // 2)
+        # Must clear two different things: diagram_render_qa's own
+        # _DUPLICATE_LANDING_TOLERANCE (20px, or two landings on the same
+        # side still read as one ambiguous arrow), and - a real, confirmed
+        # crowding bug - a genuine branch's own condition badge drawn
+        # beside this stub (~22-60px tall, offset further still by its own
+        # 10px clearance pad): at the old 24px step, two branches exiting
+        # the SAME node each got their own badge, but the badges
+        # themselves still overlapped each other even though their own
+        # stub points didn't (the badges' real on-screen extent is taller
+        # than the gap between stubs). 40px comfortably clears a typical
+        # one-line badge's full extent on both sides.
+        magnitude = 40.0 * ((n + 1) // 2)
         return base_y + (magnitude if n % 2 == 1 else -magnitude)
 
     for edge in edges:
@@ -7294,21 +7520,63 @@ def _layout_standard_flowchart(
         # the connector visibly touching each node's actual edge now,
         # not a point floating off its centre).
         rail_x = max(positions[i][0] + widths[i] / 2.0 for i in range(lo, hi + 1)) + 40.0
-        x1 = positions[si][0] + widths[si] / 2.0
         y1 = _right_edge_y_offset(si, (positions[si][1] + positions[si][2]) / 2)
-        x2 = positions[ti][0] + widths[ti] / 2.0
+        x1 = _side_connector_exit_x(si, y1)
         y2 = _right_edge_y_offset(ti, (positions[ti][1] + positions[ti][2]) / 2)
+        x2 = _side_connector_exit_x(ti, y2)
         y_lo, y_hi = min(y1, y2), max(y1, y2)
         for p_lo, p_hi, p_rail in placed_rails:
             if y_lo < p_hi and p_lo < y_hi:  # overlapping y-ranges
                 rail_x = max(rail_x, p_rail + 40.0)
+        has_branch_badge = bool(edge.label.strip() and edge.source in branch_sources)
+        badge_cx = badge_left = badge_right = 0.0
+        cap = 0.0
+        if has_branch_badge:
+            # Same "bead on a wire" convention as the straight-edge branch
+            # badge above: the connector's own horizontal exit segment
+            # genuinely terminates at the badge's own left edge and
+            # resumes from its own right edge, instead of the earlier
+            # design (a separate floating pill offset AWAY from the line,
+            # beside but never touching it) - a real, confirmed complaint
+            # that the branch's own arrow still looked disconnected from
+            # the node it explains.
+            left_edge = x1 + 20.0
+            available = max(46.0, CANVAS_WIDTH - MARGIN - left_edge)
+            cap = min(200.0, available)
+            _discard_svg, real_w, _real_h = _decision_branch_badge(
+                left_edge, y1, edge.label.strip(), theme=theme, max_width=cap,
+            )
+            badge_cx = left_edge + real_w / 2.0
+            badge_left = badge_cx - real_w / 2.0
+            badge_right = badge_cx + real_w / 2.0
+            # The rail must still clear the badge's own right edge - widen
+            # it out past the badge (same reasoning as the placed_rails
+            # sweep above widening it past an earlier connector) rather
+            # than squeezing the badge down to whatever rail_x already was.
+            rail_x = max(rail_x, badge_right + 40.0)
         placed_rails.append((y_lo, y_hi, rail_x))
-        elements.append(_flowchart_side_connector(x1, y1, x2, y2, rail_x=rail_x, theme=theme))
-        if edge.label.strip():
-            key_entries.append((
-                "", f"{label_by_id.get(edge.source, '')} → {label_by_id.get(edge.target, '')}",
-                edge.label.strip(),
-            ))
+        if has_branch_badge:
+            elements.append(
+                f'<path d="M{x1:.1f},{y1:.1f} L{badge_left:.1f},{y1:.1f}" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+            )
+            elements.append(
+                f'<path d="M{badge_right:.1f},{y1:.1f} L{rail_x:.1f},{y1:.1f} '
+                f'L{rail_x:.1f},{y2:.1f} L{x2:.1f},{y2:.1f}" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2" stroke-linejoin="round" '
+                f'marker-end="url(#diagram-arrow)"/>'
+            )
+            badge_svg, _bw, _bh = _decision_branch_badge(
+                badge_cx, y1, edge.label.strip(), theme=theme, max_width=cap,
+            )
+            elements.append(badge_svg)
+        else:
+            elements.append(_flowchart_side_connector(x1, y1, x2, y2, rail_x=rail_x, theme=theme))
+            if edge.label.strip():
+                key_entries.append((
+                    "", f"{label_by_id.get(edge.source, '')} → {label_by_id.get(edge.target, '')}",
+                    edge.label.strip(),
+                ))
 
     bottom = positions[-1][2]
     if key_entries:
@@ -7352,6 +7620,14 @@ def _layout_flow_chart_tree(
         return [], CANVAS_WIDTH, 0.0
     _, out_edges = _flow_degrees(nodes, edges)
     by_id = {n.id: n for n in nodes if n.id}
+    # A genuine branch (2+ outgoing edges) gets each of its own edges'
+    # condition drawn as a real badge, whether that edge is a normal
+    # same-row-below child (the bus/drop section below already does this)
+    # OR a skip-row/loop-back edge routed via _side_connector_for (a real,
+    # confirmed gap: a decision's loop-back child used to always land in
+    # the plain Key table regardless of branch_sources, even when its
+    # sibling child off the identical node already got a real badge).
+    branch_sources = {nid for nid, lst in out_edges.items() if len(lst) > 1}
 
     def size_of(node: DiagramNode, role: str) -> tuple[float, float]:
         # Same per-node width/height/font_size override the "standard"
@@ -7529,24 +7805,70 @@ def _layout_flow_chart_tree(
         for p_lo, p_hi, p_rail in placed_rails:
             if y_lo < p_hi and p_lo < y_hi:
                 rail_x = max(rail_x, p_rail + 40.0)
+        has_branch_badge = bool(edge.label.strip() and edge.source in branch_sources)
+        badge_cx = badge_left = badge_right = 0.0
+        cap = 0.0
+        if has_branch_badge:
+            # Same "bead on a wire" chain-link convention
+            # _layout_standard_flowchart's own side connector uses - this
+            # skip-row/loop-back connector's horizontal approach to the
+            # rail genuinely terminates at the badge's own left edge and
+            # resumes from its own right edge, instead of a separate
+            # floating pill (or, before this fix, sending the label
+            # straight to the plain Key table just because this edge
+            # happened to skip a row - see branch_sources' own docstring
+            # above for the full gap this closes).
+            left_edge = x1 + 20.0
+            available = max(46.0, CANVAS_WIDTH - MARGIN - left_edge)
+            cap = min(200.0, available)
+            _discard_svg, real_w, _real_h = _decision_branch_badge(
+                left_edge, y1, edge.label.strip(), theme=theme, max_width=cap,
+            )
+            badge_cx = left_edge + real_w / 2.0
+            badge_left = badge_cx - real_w / 2.0
+            badge_right = badge_cx + real_w / 2.0
+            rail_x = max(rail_x, badge_right + 40.0)
         placed_rails.append((y_lo, y_hi, rail_x))
-        points = [(x1, y1_box)]
-        if jog1 is not None:
-            points.append((x1, jog1))
-        points.append((rail_x, y1))
-        points.append((rail_x, y2))
-        if jog2 is not None:
-            points.append((x2, jog2))
-        points.append((x2, y2_box))
-        path_d = "M" + " L".join(f"{px:.1f},{py:.1f}" for px, py in points)
-        elements.append(
-            f'<path d="{path_d}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
-            f'stroke-linejoin="round" marker-end="url(#diagram-arrow)"/>'
-        )
-        if edge.label.strip() and edge.target in by_id:
-            key_entries.append((
-                "", f"{by_id[edge.source].label} → {by_id[edge.target].label}", edge.label.strip(),
-            ))
+        if has_branch_badge:
+            lead_in = [(x1, y1_box)]
+            if jog1 is not None:
+                lead_in.append((x1, jog1))
+            lead_in.append((badge_left, y1))
+            elements.append(
+                '<path d="M' + " L".join(f"{px:.1f},{py:.1f}" for px, py in lead_in) + '" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+            )
+            lead_out = [(badge_right, y1), (rail_x, y1), (rail_x, y2)]
+            if jog2 is not None:
+                lead_out.append((x2, jog2))
+            lead_out.append((x2, y2_box))
+            elements.append(
+                '<path d="M' + " L".join(f"{px:.1f},{py:.1f}" for px, py in lead_out) + '" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2" stroke-linejoin="round" '
+                f'marker-end="url(#diagram-arrow)"/>'
+            )
+            badge_svg, _bw, _bh = _decision_branch_badge(
+                badge_cx, y1, edge.label.strip(), theme=theme, max_width=cap,
+            )
+            elements.append(badge_svg)
+        else:
+            points = [(x1, y1_box)]
+            if jog1 is not None:
+                points.append((x1, jog1))
+            points.append((rail_x, y1))
+            points.append((rail_x, y2))
+            if jog2 is not None:
+                points.append((x2, jog2))
+            points.append((x2, y2_box))
+            path_d = "M" + " L".join(f"{px:.1f},{py:.1f}" for px, py in points)
+            elements.append(
+                f'<path d="{path_d}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
+                f'stroke-linejoin="round" marker-end="url(#diagram-arrow)"/>'
+            )
+            if edge.label.strip() and edge.target in by_id:
+                key_entries.append((
+                    "", f"{by_id[edge.source].label} → {by_id[edge.target].label}", edge.label.strip(),
+                ))
 
     for source_id, child_edges in edges_by_source.items():
         parent = positions[source_id]
@@ -7580,16 +7902,24 @@ def _layout_flow_chart_tree(
             f'<line x1="{min(xs):.1f}" y1="{mid_y:.1f}" x2="{max(xs):.1f}" y2="{mid_y:.1f}" '
             f'stroke="{theme.accent_color}" stroke-width="2.5"/>'
         )
-        # A genuine branch (2+ normal children off this one node) gets each
-        # labelled child's own condition drawn as a real badge SHAPE beside
-        # its own drop line - see _decision_branch_badge's own docstring
-        # and _layout_decision_tree's identical fix for the full reasoning
-        # (a real, confirmed complaint: moving a branch's meaning ALL the
-        # way into the Key table meant a reader had to look away from the
-        # diagram entirely to learn which branch was which). A node with
-        # only one normal child isn't really a "branch" - keeps the
-        # existing plain Key table row, unchanged.
-        has_branch = len(children) > 1
+        # A genuine branch (2+ TOTAL outgoing edges off this one node, per
+        # branch_sources above) gets each labelled child's own condition
+        # drawn as a real badge SHAPE beside its own drop line - see
+        # _decision_branch_badge's own docstring and _layout_decision_
+        # tree's identical fix for the full reasoning (a real, confirmed
+        # complaint: moving a branch's meaning ALL the way into the Key
+        # table meant a reader had to look away from the diagram entirely
+        # to learn which branch was which). Counting NORMAL children alone
+        # (`len(children) > 1`) was a real, confirmed bug: a decision with
+        # one same-row-below child and one skip-row/loop-back child (2
+        # total outgoing edges - genuinely a branch) had its one normal
+        # child wrongly treated as "not a branch" and sent to the Key
+        # table, while its loop-back sibling (once _side_connector_for's
+        # own identical gap was fixed) correctly got a real badge - two
+        # branches off the same node, inconsistent treatment. A node with
+        # only ONE total outgoing edge still isn't a branch - keeps the
+        # existing plain Key table row for that case, unchanged.
+        has_branch = source_id in branch_sources
         for edge, child in children:
             total = landing_total.get(edge.target, 1)
             land_x = child[0]
