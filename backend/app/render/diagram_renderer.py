@@ -4167,41 +4167,118 @@ def _layout_dfd(
     return elements, total_height
 
 
+def _dag_longest_path_levels(node_ids: list[str], predecessors: dict[str, list[str]]) -> dict[str, int]:
+    """Each node's level = 1 + its deepest REAL predecessor's own level, 0
+    for a node with none - the standard DAG "layering" rule that
+    `_swimlane_rows`, `_layout_flow_chart_tree` and `_layout_decision_tree`
+    each used to compute with their own ad-hoc, independently-duplicated
+    recursive helper.
+
+    Diagram-correctness audit, real confirmed bug shared by all three: each
+    one's only cycle guard was PATH-sensitive (return a placeholder depth
+    of 0 the instant a node is seen again higher up its own current call
+    stack), but each one ALSO permanently memoized that placeholder into a
+    cache keyed only by node id, shared across every call - so a node
+    touched anywhere inside a cycle's own short-circuited sub-computation
+    (not only the cycle's entry point itself) kept that wrong, artificially
+    shallow level forever, even once the node that caused the short-circuit
+    finished computing its own TRUE, much deeper level immediately
+    afterward. Real, confirmed symptom (`flow_chart`'s "tree" alt style, a
+    5-step procedure with one retry loop - "manual reviewer approval" needs
+    more info, routes back to an earlier "run background verification"
+    step): the decision that owns that retry loop ended up placed in the
+    SAME ROW as a step from near the very start of the procedure, instead
+    of several rows further down where it actually belongs - nothing in
+    the resulting diagram reads as sequential at a glance any more, and
+    the loop-back arrow has to run most of the page's width to reach it.
+
+    Fixed at the root rather than patched three times: back edges (any
+    edge whose target is already an ancestor of its own source in a DFS
+    from the graph's real entries) are found FIRST, via a standard
+    white/grey/black colouring, and excluded from the predecessor map
+    handed to the longest-path recursion below - the textbook layered-
+    graph-drawing fix (find back edges, lay out the DAG that remains, draw
+    the removed edges separately as loop-backs). With back edges excluded
+    the remaining graph is GUARANTEED acyclic, so the plain memoized
+    recursion below can never be poisoned by a cycle again, in any of the
+    three layouts that now share this one implementation. A genuinely
+    acyclic input (the overwhelming majority of real content) computes an
+    identical result to before - no back edges are ever found, so nothing
+    here changes its behaviour."""
+    successors: dict[str, list[str]] = {}
+    for target, preds in predecessors.items():
+        for p in preds:
+            successors.setdefault(p, []).append(target)
+
+    back_edges: set[tuple[str, str]] = set()
+    color: dict[str, int] = {}  # absent = unvisited, 1 = on the current DFS stack, 2 = fully explored
+
+    def dfs(start: str) -> None:
+        stack: list[tuple[str, int]] = [(start, 0)]
+        color[start] = 1
+        while stack:
+            node, i = stack[-1]
+            kids = successors.get(node, [])
+            if i >= len(kids):
+                color[node] = 2
+                stack.pop()
+                continue
+            stack[-1] = (node, i + 1)
+            child = kids[i]
+            state = color.get(child, 0)
+            if state == 0:
+                color[child] = 1
+                stack.append((child, 0))
+            elif state == 1:
+                back_edges.add((node, child))
+            # state == 2 (already fully explored elsewhere): a forward/cross
+            # edge, never a back edge - safe to ignore for this purpose.
+
+    for nid in node_ids:
+        if color.get(nid, 0) == 0:
+            dfs(nid)
+
+    acyclic_predecessors = {
+        target: [p for p in preds if (p, target) not in back_edges] for target, preds in predecessors.items()
+    }
+
+    levels: dict[str, int] = {}
+
+    def level_of(nid: str) -> int:
+        if nid in levels:
+            return levels[nid]
+        preds = acyclic_predecessors.get(nid) or []
+        level = 0 if not preds else 1 + max(level_of(p) for p in preds)
+        levels[nid] = level
+        return level
+
+    for nid in node_ids:
+        level_of(nid)
+    return levels
+
+
 def _swimlane_rows(nodes: list[DiagramNode], edges: list[DiagramEdge]) -> dict[str, int]:
     """Each node's row = 1 + the furthest (longest-path) predecessor's own
     row, 0 for a node with none - the standard DAG "layering" rule, so a
     node is always drawn after everything that feeds into it, however many
-    hops away. Guarded against a cycle (shouldn't occur in a real swimlane,
-    but this must never hang even on a malformed one) by treating a node
-    already being resolved as row 0 rather than recursing into it again.
-    Once every row is set, nodes sharing both a lane AND a row (parallel
-    branches within one lane at the same step) are bumped down one row at a
-    time until each lane has at most one node per row - the only thing that
-    would otherwise still be able to overlap."""
+    hops away. A real retry-loop cycle (shouldn't be common in a swimlane,
+    but a genuine one - "needs more info" routing back to an earlier step -
+    must never place that earlier step's row wrong, nor hang): see
+    `_dag_longest_path_levels`'s own docstring for the real, confirmed bug
+    this used to have (and that two OTHER layouts in this module
+    independently had too) before this row computation moved onto that one
+    shared, cycle-safe implementation. Once every row is set, nodes sharing
+    both a lane AND a row (parallel branches within one lane at the same
+    step) are bumped down one row at a time until each lane has at most one
+    node per row - the only thing that would otherwise still be able to
+    overlap."""
     by_id = {n.id: n for n in nodes if n.id}
     in_edges: dict[str, list[str]] = {}
     for edge in edges:
         if edge.source in by_id and edge.target in by_id:
             in_edges.setdefault(edge.target, []).append(edge.source)
 
-    rows: dict[str, int] = {}
-
-    def resolve(nid: str, visiting: set[str]) -> int:
-        if nid in rows:
-            return rows[nid]
-        if nid in visiting:
-            rows[nid] = 0
-            return 0
-        visiting.add(nid)
-        preds = [p for p in in_edges.get(nid, []) if p in by_id]
-        row = 0 if not preds else 1 + max(resolve(p, visiting) for p in preds)
-        visiting.discard(nid)
-        rows[nid] = row
-        return row
-
-    for node in nodes:
-        if node.id:
-            resolve(node.id, set())
+    rows = dict(_dag_longest_path_levels([nid for nid in by_id], in_edges))
 
     claimed: set[tuple[str, int]] = set()
     for node in nodes:
@@ -7099,22 +7176,17 @@ def _layout_flow_chart_tree(
     for edge in edges:
         if edge.source and edge.target and edge.source != edge.target:
             _incoming.setdefault(edge.target, []).append(edge.source)
-    _depth_cache: dict[str, int] = {}
-
-    def _longest_path_depth(node_id: str, _path: frozenset[str] = frozenset()) -> int:
-        if node_id in _depth_cache:
-            return _depth_cache[node_id]
-        parents = _incoming.get(node_id) or []
-        if not parents or node_id in _path:
-            depth = 0
-        else:
-            depth = 1 + max(_longest_path_depth(p, _path | {node_id}) for p in parents)
-        _depth_cache[node_id] = depth
-        return depth
+    # A retry-loop cycle (a decision routing back to an earlier step - the
+    # exact real, confirmed case that motivated it) must never corrupt this
+    # row computation: see `_dag_longest_path_levels`'s own docstring for
+    # the bug this avoids (a node touched inside a cycle's own short-
+    # circuited sub-computation used to keep a wrong, artificially shallow
+    # level forever under the old per-function recursive implementation).
+    _levels_by_id = _dag_longest_path_levels([nid for nid in by_id], _incoming)
 
     rows: dict[int, list[DiagramNode]] = {}
     for node in nodes:
-        level = _longest_path_depth(node.id) if node.id else 0
+        level = _levels_by_id.get(node.id, 0) if node.id else 0
         rows.setdefault(level, []).append(node)
     levels = sorted(rows)
 
@@ -7145,6 +7217,14 @@ def _layout_flow_chart_tree(
     positions: dict[str, tuple[float, float, float, float]] = {}  # id -> (cx, top_y, bottom_y, own_width)
     level_of: dict[str, int] = {}
     row_right_edge: dict[int, float] = {}
+    # A row's own top/bottom boundary - every node in a row shares the SAME
+    # top (`node_cy = y + h/2`, i.e. every box starts at this row's own `y`
+    # regardless of its individual height), while bottom is the row's
+    # TALLEST node's own bottom. Used only by `_side_connector_for`'s own
+    # sibling-clearance fix just below - see its own comment for the real
+    # bug this closes.
+    row_top: dict[int, float] = {}
+    row_bottom: dict[int, float] = {}
     key_entries: list[tuple[str, str, str]] = []
     y = top
     for level in levels:
@@ -7153,6 +7233,8 @@ def _layout_flow_chart_tree(
         row_w = row_widths[level]
         x = (canvas_w - row_w) / 2
         row_height = max((h for _w, h in sizes), default=0.0)
+        row_top[level] = y
+        row_bottom[level] = y + row_height
         for node, (w, h) in zip(row_nodes, sizes):
             role = roles.get(node.id, "process")
             colors = _node_colors(node, role)
@@ -7208,6 +7290,30 @@ def _layout_flow_chart_tree(
     # for.
     placed_rails: list[tuple[float, float, float]] = []
 
+    def _row_clear_jog(node_id: str, box_mid_y: float, other_level: int) -> float | None:
+        """None when a plain horizontal line at `node_id`'s own vertical
+        midpoint, straight out to the rail, is already clear - the ONLY
+        case `_flowchart_side_connector` was originally built for
+        (`_layout_standard_flowchart`'s single column, where nothing can
+        ever share a row with another node). This tree-shaped style's own
+        rows routinely hold 2+ nodes side by side, so a node that ISN'T the
+        rightmost in its own row has a real sibling sitting between it and
+        the rail - a real, confirmed bug: that straight line used to run
+        directly through (or along the border of) that sibling's own box.
+        Returns the row's own top or bottom boundary (inset slightly into
+        the gap to the next row, never into another row's actual content -
+        every node in a row shares the same top, by construction, and the
+        row's bottom is its tallest node's own bottom) to jog through
+        instead, picking whichever side is already the direction of travel
+        toward `other_level`."""
+        level = level_of[node_id]
+        own_right = positions[node_id][0] + positions[node_id][3] / 2
+        if own_right >= row_right_edge.get(level, own_right) - 0.5:
+            return None
+        if other_level < level:
+            return row_top.get(level, box_mid_y) - 14.0
+        return row_bottom.get(level, box_mid_y) + 14.0
+
     def _side_connector_for(edge: DiagramEdge) -> None:
         parent = positions[edge.source]
         child = positions[edge.target]
@@ -7215,14 +7321,30 @@ def _layout_flow_chart_tree(
         rail_x = max(
             (row_right_edge.get(level, 0.0) for level in range(lo_level, hi_level + 1)), default=0.0
         ) + 40.0
-        x1, y1 = parent[0] + parent[3] / 2, (parent[1] + parent[2]) / 2
-        x2, y2 = child[0] + child[3] / 2, (child[1] + child[2]) / 2
+        x1, y1_box = parent[0] + parent[3] / 2, (parent[1] + parent[2]) / 2
+        x2, y2_box = child[0] + child[3] / 2, (child[1] + child[2]) / 2
+        jog1 = _row_clear_jog(edge.source, y1_box, level_of[edge.target])
+        jog2 = _row_clear_jog(edge.target, y2_box, level_of[edge.source])
+        y1 = jog1 if jog1 is not None else y1_box
+        y2 = jog2 if jog2 is not None else y2_box
         y_lo, y_hi = min(y1, y2), max(y1, y2)
         for p_lo, p_hi, p_rail in placed_rails:
             if y_lo < p_hi and p_lo < y_hi:
                 rail_x = max(rail_x, p_rail + 40.0)
         placed_rails.append((y_lo, y_hi, rail_x))
-        elements.append(_flowchart_side_connector(x1, y1, x2, y2, rail_x=rail_x, theme=theme))
+        points = [(x1, y1_box)]
+        if jog1 is not None:
+            points.append((x1, jog1))
+        points.append((rail_x, y1))
+        points.append((rail_x, y2))
+        if jog2 is not None:
+            points.append((x2, jog2))
+        points.append((x2, y2_box))
+        path_d = "M" + " L".join(f"{px:.1f},{py:.1f}" for px, py in points)
+        elements.append(
+            f'<path d="{path_d}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
+            f'stroke-linejoin="round" marker-end="url(#diagram-arrow)"/>'
+        )
         if edge.label.strip() and edge.target in by_id:
             key_entries.append((
                 "", f"{by_id[edge.source].label} → {by_id[edge.target].label}", edge.label.strip(),
@@ -14039,22 +14161,19 @@ def _layout_decision_tree(
     for edge in edges:
         if edge.source and edge.target and edge.source != edge.target:
             _incoming.setdefault(edge.target, []).append(edge.source)
-    _depth_cache: dict[str, int] = {}
-
-    def _longest_path_depth(node_id: str, _path: frozenset[str] = frozenset()) -> int:
-        if node_id in _depth_cache:
-            return _depth_cache[node_id]
-        parents = _incoming.get(node_id) or []
-        if not parents or node_id in _path:
-            depth = 0
-        else:
-            depth = 1 + max(_longest_path_depth(p, _path | {node_id}) for p in parents)
-        _depth_cache[node_id] = depth
-        return depth
+    # A genuine cycle (a rare but real "reassess" loop back to an earlier
+    # decision) must never corrupt this recomputation: see
+    # `_dag_longest_path_levels`'s own docstring for the bug this avoids (a
+    # node touched inside a cycle's own short-circuited sub-computation
+    # used to keep a wrong, artificially shallow level forever under the
+    # old per-function recursive implementation - the same bug this kind
+    # shared with flow_chart's own "tree" alt style and `_layout_swimlane`
+    # before all three moved onto this one shared implementation).
+    _levels_by_id = _dag_longest_path_levels([nid for nid in by_id], _incoming)
 
     rows: dict[int, list[DiagramNode]] = {}
     for node in nodes:
-        level = _longest_path_depth(node.id) if node.id else max(node.level, 0)
+        level = _levels_by_id.get(node.id, 0) if node.id else max(node.level, 0)
         rows.setdefault(level, []).append(node)
     levels = sorted(rows)
 

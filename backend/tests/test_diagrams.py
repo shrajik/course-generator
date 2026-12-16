@@ -27,6 +27,7 @@ from app.render.diagram_renderer import (
     _SHADOW_FILTER_ID,
     _cycling_color,
     _cycling_color_bold,
+    _dag_longest_path_levels,
     _layout_staircase_cubes,
     _layout_staircase_process,
     _readable_text_colors,
@@ -1134,6 +1135,97 @@ def test_flow_chart_tree_style_renders_a_genuine_branch_cleanly_and_never_trunca
         assert node.label in text
     assert "Is payment verified successfully? → Approve the order for fulfilment" in text
     assert "Is payment verified successfully? → Reject order and notify the customer" in text
+
+
+def test_dag_longest_path_levels_is_never_poisoned_by_a_cycle():
+    """Real, confirmed bug shared by three layouts (`_layout_flow_chart_
+    tree`, `_layout_decision_tree`, `_swimlane_rows`) before they all moved
+    onto this one shared implementation: each one's own recursive longest-
+    path helper used a PATH-sensitive cycle guard (return a placeholder
+    depth the instant a node is seen again higher up its own call stack)
+    but ALSO permanently memoized that placeholder into a cache keyed only
+    by node id - so a node touched anywhere inside a cycle's own short-
+    circuited sub-computation kept a wrong, artificially shallow level
+    forever, even once the node that caused the short-circuit finished
+    computing its own true, much deeper level right afterward.
+
+    n0->n1->n2->n4->n5->n6->n4 (n6->n4 is the back edge, a retry loop) and
+    n5->n7. The old per-function recursion placed n5 at level 1 (as if it
+    were n1's sibling) because computing n4's own level walked INTO this
+    cycle and, while inside it, computed n5 relative to a placeholder
+    depth-0 n4 - then cached that wrong value for good. The correct levels
+    (n4's back edge excluded from the DAG used for layering, exactly as if
+    it were never there) are n0=0, n1=1, n2=2, n4=3, n5=4, n6=5, n7=5."""
+    predecessors = {
+        "n1": ["n0"],
+        "n2": ["n1"],
+        "n4": ["n2", "n6"],  # n6 is the retry-loop's own back edge into n4
+        "n5": ["n4"],
+        "n6": ["n5"],
+        "n7": ["n5"],
+    }
+    levels = _dag_longest_path_levels(["n0", "n1", "n2", "n4", "n5", "n6", "n7"], predecessors)
+    assert levels == {"n0": 0, "n1": 1, "n2": 2, "n4": 3, "n5": 4, "n6": 5, "n7": 5}
+
+
+def test_flow_chart_tree_style_places_a_retry_loops_decision_after_its_real_predecessor():
+    """Diagram-correctness audit, direct higher-level confirmation of the
+    `_dag_longest_path_levels` fix just above: a 5-step procedure with one
+    genuine retry loop ("needs more info" routes back to an earlier step)
+    must place every node in true sequential reading order top to bottom -
+    never a later step drawn ABOVE an earlier one it actually depends on,
+    which is unreadable as a procedure at a glance and forces the loop-back
+    arrow to run across most of the page instead of a short local hop."""
+    from app.render.diagram_renderer import _flow_chart_style, flow_chart_allow_standard_only
+
+    nodes = [
+        DiagramNode(id="n0", label="Submit application", role="start"),
+        DiagramNode(id="n1", label="Validate required fields"),
+        DiagramNode(id="n2", label="Check eligibility criteria"),
+        DiagramNode(id="n3", label="Reject with reason", role="end"),
+        DiagramNode(id="n4", label="Run background verification"),
+        DiagramNode(id="n5", label="Manual reviewer approval"),
+        DiagramNode(id="n6", label="Request additional documents"),
+        DiagramNode(id="n7", label="Issue final approval", role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="n0", target="n1"),
+        DiagramEdge(source="n1", target="n2"),
+        DiagramEdge(source="n2", target="n3", label="Not eligible"),
+        DiagramEdge(source="n2", target="n4", label="Eligible"),
+        DiagramEdge(source="n4", target="n5"),
+        DiagramEdge(source="n5", target="n6", label="Needs more info"),
+        DiagramEdge(source="n6", target="n4", label="Resubmitted"),
+        DiagramEdge(source="n5", target="n7", label="Approved"),
+    ]
+    allow_standard = flow_chart_allow_standard_only(nodes, edges)
+    assert allow_standard
+    title = None
+    for i in range(300):
+        probe = f"Retry loop render probe {i}"
+        key = probe + "|" + "|".join(n.label for n in nodes)
+        if _flow_chart_style(key, allow_standard_only=allow_standard) == "tree":
+            title = probe
+            break
+    assert title is not None
+
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    y_of: dict[str, float] = {}
+    for m in re.finditer(r'<text x="([\d.]+)" y="([\d.]+)"[^>]*><tspan[^>]*>([^<]+)</tspan>', text):
+        _x, y, first_line = m.groups()
+        for node in nodes:
+            if node.label.startswith(first_line) and node.label not in y_of:
+                y_of[node.label] = float(y)
+    assert len(y_of) == len(nodes), f"expected every label to be found, got {y_of!r}"
+    # The real, confirmed bug: "Manual reviewer approval" (which only comes
+    # after "Run background verification" completes) used to render ABOVE
+    # it - a later step drawn before the earlier one it depends on.
+    assert y_of["Manual reviewer approval"] > y_of["Run background verification"]
+    assert y_of["Run background verification"] > y_of["Check eligibility criteria"]
+    assert y_of["Check eligibility criteria"] > y_of["Validate required fields"]
 
 
 def test_concept_wheel_draws_real_connecting_lines_and_edge_labels():
