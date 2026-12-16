@@ -1228,6 +1228,48 @@ def test_flow_chart_tree_style_places_a_retry_loops_decision_after_its_real_pred
     assert y_of["Check eligibility criteria"] > y_of["Validate required fields"]
 
 
+def test_decision_tree_style_routes_a_retry_loop_around_its_own_siblings():
+    """Diagram-correctness audit, the same bug class as flow_chart's "tree"
+    style (see test_flow_chart_tree_style_places_a_retry_loops_decision_
+    after_its_real_predecessor just above) found separately in
+    _layout_decision_tree: a genuine cycle (a "reassess"/retry loop back to
+    an earlier decision) used to be drawn by the same trunk/bus/drop elbow
+    routing as every forward edge, which draws one straight vertical line
+    from the row right below its source down to the target's own row with
+    zero awareness of anything else that row passes through - harmless for
+    a forward edge (by construction, a direct child's own row is always
+    the very next one), but a back edge's target sits EQUAL OR ABOVE its
+    own source's row, so that same straight line ran through every node
+    sharing its own x for however many rows lay between them. Confirmed via
+    this exact 7-node support-ticket-triage tree (one real retry loop,
+    "Attempt standard fix" -> "Fix verified?" -> "No" -> "Gather more
+    diagnostics" -> back to "Attempt standard fix"): the old routing
+    produced 70+ edge_crosses_node issues, all removed once the back edge
+    was routed via the same side-rail-with-sibling-jog technique
+    `_layout_flow_chart_tree`'s own `_side_connector_for` already proved."""
+    nodes = [
+        DiagramNode(id="d0", label="Receive support ticket"),
+        DiagramNode(id="d1", label="Severity high?"),
+        DiagramNode(id="d2", label="Escalate to on-call engineer"),
+        DiagramNode(id="d3", label="Attempt standard fix"),
+        DiagramNode(id="d4", label="Fix verified?"),
+        DiagramNode(id="d5", label="Close ticket"),
+        DiagramNode(id="d6", label="Gather more diagnostics"),
+    ]
+    edges = [
+        DiagramEdge(source="d0", target="d1"),
+        DiagramEdge(source="d1", target="d2", label="Yes"),
+        DiagramEdge(source="d1", target="d3", label="No"),
+        DiagramEdge(source="d3", target="d4"),
+        DiagramEdge(source="d4", target="d5", label="Yes"),
+        DiagramEdge(source="d4", target="d6", label="No"),
+        DiagramEdge(source="d6", target="d3", label="Retry"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", title="Support ticket triage", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
+
+
 def test_concept_wheel_draws_real_connecting_lines_and_edge_labels():
     """Root-cause fix (production course audit): an earlier version of
     _layout_concept_wheel drew no edges at all, reasoning that "parts of X"

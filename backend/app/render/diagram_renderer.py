@@ -14247,6 +14247,12 @@ def _layout_decision_tree(
     positions: dict[str, tuple[float, float, float, float]] = {}
     key_entries: list[tuple[str, str, str]] = []
     outcome_index = 0
+    # A row's own right edge and top/bottom - used only by the back-edge
+    # (genuine "reassess"/retry loop) side-rail routing below. See that
+    # routing's own comment for the real, confirmed bug this closes.
+    row_right_edge: dict[int, float] = {}
+    row_top: dict[int, float] = {}
+    row_bottom: dict[int, float] = {}
     y = top
     for level in levels:
         row_nodes = rows[level]
@@ -14254,6 +14260,8 @@ def _layout_decision_tree(
         row_w = row_widths[level]
         x = (canvas_w - row_w) / 2
         row_height = max((h for _w, h in sizes), default=0.0)
+        row_top[level] = y
+        row_bottom[level] = y + row_height
         for node, (w, h) in zip(row_nodes, sizes):
             role = role_of(node)
             node_cx = x + w / 2
@@ -14281,6 +14289,7 @@ def _layout_decision_tree(
                 positions[node.id] = (node_cx, y, y + h, w)
             key_entries.append((str(len(key_entries) + 1), node.label, node.detail))
             x += w + _DECISION_TREE_COL_GAP
+            row_right_edge[level] = x - _DECISION_TREE_COL_GAP
         y += row_height + _DECISION_TREE_ROW_GAP
 
     # Straight elbow routing (trunk down, bus across, drop down into each
@@ -14293,9 +14302,28 @@ def _layout_decision_tree(
     # shared_edge_segment regression. Grouping by source draws that shared
     # trunk once, then a single horizontal bus to each child's own column,
     # then one unique drop per child - nothing ever retraced.
+    # A genuine cycle (a rare but real "reassess"/retry loop back to an
+    # earlier decision) is routed separately below via a side rail, never
+    # through this trunk/bus/drop grouping - a real, confirmed bug: that
+    # routing's straight drop assumes a child always sits BELOW its parent
+    # (one or more rows further down), so a back edge (target at or above
+    # its own source's row - `_dag_longest_path_levels` never assigns a
+    # back edge's target a level past its source's, by construction) drew
+    # as one long straight vertical line running directly through every
+    # node sharing its own x in between (fuzz-confirmed: a 7-node tree
+    # with one retry loop produced 70+ edge_crosses_node issues before
+    # this split). `level(target) <= level(source)` is exactly the back-
+    # edge test, since a genuine forward edge's target always has a
+    # STRICTLY greater level than its source (by `_dag_longest_path_
+    # levels`'s own "1 + deepest real predecessor's level" rule).
     edges_by_source: dict[str, list[DiagramEdge]] = {}
+    back_edges: list[DiagramEdge] = []
     for edge in edges:
-        if edge.source in positions and edge.target in positions:
+        if edge.source not in positions or edge.target not in positions:
+            continue
+        if _levels_by_id.get(edge.target, 0) <= _levels_by_id.get(edge.source, 0):
+            back_edges.append(edge)
+        else:
             edges_by_source.setdefault(edge.source, []).append(edge)
 
     # Two DIFFERENT decisions converging on the same shared outcome (a
@@ -14361,6 +14389,65 @@ def _layout_decision_tree(
                 key_entries.append(
                     ("", f"If {edge.label.strip()}", f'leads to "{child_label}"', edge.label.strip())
                 )
+
+    # Back-edge (genuine retry/reassess loop) side-rail routing - reuses the
+    # exact "out the source's own right edge, down/up a clear rail, back
+    # into the target's own right edge, jogging around a row's OWN sibling
+    # when the source/target isn't that row's rightmost node" technique
+    # `_layout_flow_chart_tree`'s own `_side_connector_for` already proved
+    # for this identical shape (a row here can likewise hold 2+ sibling
+    # nodes, so a plain box-centre-to-rail line can run straight through
+    # whichever one sits between the source/target and the rail).
+    placed_rails: list[tuple[float, float, float]] = []
+
+    def _row_clear_jog(node_id: str, box_mid_y: float, other_level: int) -> float | None:
+        level = _levels_by_id.get(node_id, 0)
+        own_right = positions[node_id][0] + positions[node_id][3] / 2
+        if own_right >= row_right_edge.get(level, own_right) - 0.5:
+            return None
+        if other_level < level:
+            return row_top.get(level, box_mid_y) - 14.0
+        return row_bottom.get(level, box_mid_y) + 14.0
+
+    for edge in back_edges:
+        parent = positions[edge.source]
+        child = positions[edge.target]
+        src_level = _levels_by_id.get(edge.source, 0)
+        tgt_level = _levels_by_id.get(edge.target, 0)
+        lo_level, hi_level = sorted((src_level, tgt_level))
+        rail_x = max(
+            (row_right_edge.get(level, 0.0) for level in range(lo_level, hi_level + 1)), default=0.0
+        ) + 40.0
+        x1, y1_box = parent[0] + parent[3] / 2, (parent[1] + parent[2]) / 2
+        x2, y2_box = child[0] + child[3] / 2, (child[1] + child[2]) / 2
+        jog1 = _row_clear_jog(edge.source, y1_box, tgt_level)
+        jog2 = _row_clear_jog(edge.target, y2_box, src_level)
+        y1 = jog1 if jog1 is not None else y1_box
+        y2 = jog2 if jog2 is not None else y2_box
+        y_lo, y_hi = min(y1, y2), max(y1, y2)
+        for p_lo, p_hi, p_rail in placed_rails:
+            if y_lo < p_hi and p_lo < y_hi:
+                rail_x = max(rail_x, p_rail + 40.0)
+        placed_rails.append((y_lo, y_hi, rail_x))
+        points = [(x1, y1_box)]
+        if jog1 is not None:
+            points.append((x1, jog1))
+        points.append((rail_x, y1))
+        points.append((rail_x, y2))
+        if jog2 is not None:
+            points.append((x2, jog2))
+        points.append((x2, y2_box))
+        path_d = "M" + " L".join(f"{px:.1f},{py:.1f}" for px, py in points)
+        elements.append(
+            f'<path d="{path_d}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
+            f'stroke-linejoin="round" marker-end="url(#diagram-arrow)"/>'
+        )
+        if edge.label.strip() and edge.target in by_id:
+            child_label = by_id[edge.target].label.strip()
+            key_entries.append(
+                ("", f"If {edge.label.strip()}", f'leads back to "{child_label}"', edge.label.strip())
+            )
+        canvas_w = max(canvas_w, rail_x + MARGIN)
 
     bottom = y - _DECISION_TREE_ROW_GAP
     key_gap = 28.0
