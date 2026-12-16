@@ -10057,6 +10057,629 @@ def _shorten_to_box_edge(
     return start, end
 
 
+# ---------------------------------------------------------------------------
+# class_diagram - real UML class-diagram notation (research-driven - see
+# Wikipedia's own "Class diagram" page and the standard CS-course UML
+# references: a three-compartment box per class, hollow-triangle
+# generalisation/realisation, filled/hollow-diamond composition/
+# aggregation). A genuine gap no other kind filled: hierarchy/
+# architecture_diagram have no attribute/method compartments or UML
+# relationship markers at all, and er_diagram's diamond notation is for
+# DATA entities, not CODE classes.
+# ---------------------------------------------------------------------------
+
+_CLASS_NAME_SIZE = 22.0
+# Confirmed via validate_rendered_svg against a real multi-row spec
+# (4-box widest row -> canvas_w ~966px, scaled down to the page's fixed
+# CONTENT_WIDTH for display): 14px member text dropped BELOW the 11px
+# readability floor once scaled - the same MIN_READABLE_PX check every
+# other kind's own label size is calibrated against. 16px is the first
+# size that clears it at this kind's typical widest-row canvas width.
+_CLASS_MEMBER_SIZE = 18.0
+_CLASS_STEREOTYPE_SIZE = 14.0
+_CLASS_PADDING = 14.0
+# Real, confirmed visual bug (caught only by actually looking at a render,
+# never by validate_rendered_svg's own geometric checks - a marker's drawn
+# SHAPE extends several px past the bare coordinate point its path ends
+# on, which those checks treat as the edge's true endpoint): an
+# inheritance arrowhead landing on a class's own bottom edge, or a
+# composition/aggregation edge dropping into it, visually overlapped the
+# LAST line of that class's own method text, which `_CLASS_PADDING` alone
+# left only 14px above the edge for - not enough clearance once the
+# triangle/diamond marker's own rendered size is added on top. Reserved
+# as pure extra blank space at the very bottom of the box (the content
+# above is laid out identically either way - see `_draw_class_box`, which
+# already leaves any box taller than its own content's natural height as
+# blank space, the same mechanism a user's own drag-resize override
+# already relies on).
+_CLASS_ARROW_CLEARANCE = 26.0
+_CLASS_MIN_W = 170.0
+_CLASS_MAX_W = 280.0
+_CLASS_COL_GAP = 40.0
+_CLASS_ROW_GAP = 100.0  # widened from 70 - see `_band_y`'s own shared-counter
+# comment: a gap band this kind puts to real use (inheritance edges
+# detouring through it AND composition/aggregation/association edges
+# dropping into it) can have several uses stacked 8px apart in one real
+# diagram - confirmed via validate_rendered_svg that 70px left the LAST
+# staggered use only ~3px shy of the next row's own top edge
+# (edge_collinear_with_node_border), not a comfortable margin on either
+# side of a 70px gap once several uses are staggered through it.
+# A strip reserved purely for inheritance/other-edge margin-lane bridging,
+# OUTSIDE the ordinary node `MARGIN` every box already keeps clear of -
+# real, confirmed capacity bug: several cross-row edges sharing one
+# side's lane only had the bare `MARGIN` (40px) to stagger through
+# before risking either drifting past the canvas edge or back into a
+# box's own x-range; several real UML fan-outs (one hub composed by half
+# a dozen+ classes) need more room than that to stay visibly distinct
+# (`shared_edge_segment`, confirmed via validate_rendered_svg).
+_CLASS_LANE_RESERVE = 40.0
+
+
+def _class_member_line(raw: str) -> tuple[str, bool, bool]:
+    """Parses the one real, confirmed modifier convention a `class_
+    attributes`/`class_methods` entry can carry - a leading literal
+    "static "/"abstract " word (stripped before display) - into
+    (display_text, underline, italic), the real UML convention for each.
+    Anything else (including a leading UML visibility symbol like "+"/
+    "-"/"#"/"~", which the model types directly into the line) is left
+    exactly as written - it is already the correct, final display text."""
+    text = raw.strip()
+    lowered = text.lower()
+    if lowered.startswith("static "):
+        return text[len("static "):].strip(), True, False
+    if lowered.startswith("abstract "):
+        return text[len("abstract "):].strip(), False, True
+    return text, False, False
+
+
+def _parse_class_relation(label: str) -> tuple[str, str]:
+    """Parses DiagramEdge.label's own leading relationship tag (see its
+    docstring) - the SAME "parse a prefix off the front of a generic
+    field" convention circuit_schematic's component tags/causal_loop's
+    +/- polarity already use elsewhere in this module, so class_diagram
+    needed no new DiagramEdge field at all."""
+    raw = (label or "").strip()
+    for tag, kind in (
+        ("extends", "extends"), ("inherits", "extends"), ("implements", "implements"),
+        ("composes", "composes"), ("aggregates", "aggregates"),
+    ):
+        prefix = tag + ":"
+        if raw.lower().startswith(prefix):
+            return kind, raw[len(prefix):].strip()
+    return "association", raw
+
+
+def _class_node_font_sizes(node: DiagramNode) -> tuple[float, float, float]:
+    """This class's own (name, member, stereotype) font sizes - all three
+    scale TOGETHER from the one editor "Text size" override
+    (DiagramNode.font_size), the same single-knob convention every other
+    class_diagram sizing call below shares, so a bigger name never leaves
+    its own attribute/method text a mismatched size."""
+    name_size = _scaled_font_size(_CLASS_NAME_SIZE)
+    node_name_size = _clamp_node_font_override(node, name_size)
+    scale = node_name_size / name_size if name_size else 1.0
+    return (
+        node_name_size,
+        _scaled_font_size(_CLASS_MEMBER_SIZE) * scale,
+        _scaled_font_size(_CLASS_STEREOTYPE_SIZE) * scale,
+    )
+
+
+def _class_box_content(
+    node: DiagramNode, *, member_size: float, max_text_width: float
+) -> tuple[str, bool, bool, list[tuple[list[str], bool, bool]], list[tuple[list[str], bool, bool]]]:
+    """The parsed, wrap-safe content for one class's own compartment box -
+    shared by both the sizing pass and the drawing pass below so the two
+    can never disagree about what a line actually says. Wrapping a
+    genuinely long member signature (same `_wrap` every label in this
+    module already uses) rather than letting it overflow is the same
+    "enlarge, never truncate" rule `_ideal_process_box_size` follows for
+    a plain flowchart label."""
+    name = node.label.strip() or "Class"
+    role = node.shape_role.strip().lower()
+    is_interface = role == "interface"
+    is_abstract = role == "abstract"
+
+    def _wrapped(raw_lines: list[str]) -> list[tuple[list[str], bool, bool]]:
+        out: list[tuple[list[str], bool, bool]] = []
+        for raw in raw_lines:
+            if not raw.strip():
+                continue
+            text, underline, italic = _class_member_line(raw)
+            lines = _wrap(text, font_size=member_size, width=max_text_width, max_lines=2, bold=False) or [text]
+            out.append((lines, underline, italic))
+        return out
+
+    return name, is_interface, is_abstract, _wrapped(node.class_attributes), _wrapped(node.class_methods)
+
+
+def _class_box_size(node: DiagramNode) -> tuple[float, float]:
+    """Sizes a class's own UML compartment box (name + optional
+    «interface» stereotype + attributes + methods, each its own divided
+    section) to its own content - the box grows to fit the text, never
+    the other way, same rule `_ideal_process_box_size` follows for a
+    plain flowchart box. `DiagramNode.width`/`height` (the editor's own
+    per-shape drag-resize, same field flow_chart/decision_tree/flow_
+    network/architecture_diagram/data_flow_diagram already honour) is
+    applied via `_clamp_node_size_override` as a floor over this, never
+    shrinking the box below what its own text actually needs."""
+    name_size, member_size, stereotype_size = _class_node_font_sizes(node)
+    max_text_width = _CLASS_MAX_W - 2 * _CLASS_PADDING
+    name, is_interface, _is_abstract, attrs, methods = _class_box_content(
+        node, member_size=member_size, max_text_width=max_text_width,
+    )
+    widest = len(name) * name_size * _BOLD_RATIO
+    if is_interface:
+        widest = max(widest, len("«interface»") * stereotype_size * _SANS_RATIO)
+    for lines, _u, _i in attrs + methods:
+        widest = max(widest, max(len(line) for line in lines) * member_size * _SANS_RATIO)
+    ideal_width = max(_CLASS_MIN_W, min(_CLASS_MAX_W, widest + 2 * _CLASS_PADDING))
+
+    name_h = name_size * LINE_HEIGHT + (stereotype_size * LINE_HEIGHT if is_interface else 0.0)
+    header_h = name_h + 2 * _CLASS_PADDING
+
+    def _compartment_h(entries: list[tuple[list[str], bool, bool]]) -> float:
+        total_lines = sum(len(lines) for lines, _u, _i in entries) if entries else 1
+        return total_lines * member_size * LINE_HEIGHT + 2 * _CLASS_PADDING
+
+    ideal_height = header_h + _compartment_h(attrs) + _compartment_h(methods) + _CLASS_ARROW_CLEARANCE
+    return _clamp_node_size_override(node, ideal_width, ideal_height)
+
+
+def _draw_class_box(node: DiagramNode, *, cx: float, cy: float, width: float, height: float, theme: TemplateTheme) -> str:
+    """Draws one class's own three-compartment UML box - name (bold,
+    italic if `shape_role == "abstract"`, with a small "«interface»"
+    stereotype line above it if `shape_role == "interface"`), a divider,
+    the attribute compartment, another divider, the method compartment -
+    the real UML notation, never one flat label the way every other box-
+    shaped kind in this module draws its nodes."""
+    name_size, member_size, stereotype_size = _class_node_font_sizes(node)
+    max_text_width = width - 2 * _CLASS_PADDING
+    name, is_interface, is_abstract, attrs, methods = _class_box_content(
+        node, member_size=member_size, max_text_width=max_text_width,
+    )
+    left = cx - width / 2
+    top_y = cy - height / 2
+    parts = [
+        f'<rect class="diagram-box" x="{left:.1f}" y="{top_y:.1f}" width="{width:.1f}" height="{height:.1f}" '
+        f'rx="6" fill="{theme.surface_color}" stroke="{theme.border_color}" stroke-width="2"/>'
+    ]
+
+    name_h = name_size * LINE_HEIGHT + (stereotype_size * LINE_HEIGHT if is_interface else 0.0)
+    header_h = name_h + 2 * _CLASS_PADDING
+    parts.append(
+        f'<rect x="{left:.1f}" y="{top_y:.1f}" width="{width:.1f}" height="{header_h:.1f}" '
+        f'rx="6" fill="{theme.accent_soft}" stroke="none"/>'
+        f'<rect x="{left:.1f}" y="{top_y + header_h - 6:.1f}" width="{width:.1f}" height="6" fill="{theme.accent_soft}"/>'
+    )
+    text_y = top_y + _CLASS_PADDING + name_size * 0.8
+    if is_interface:
+        parts.append(
+            f'<text x="{cx:.1f}" y="{text_y:.1f}" font-size="{stereotype_size:.1f}" fill="{theme.muted_color}" '
+            f'text-anchor="middle" font-family="{escape(theme.font_family)}">«interface»</text>'
+        )
+        text_y += stereotype_size * LINE_HEIGHT
+    name_style = ' font-style="italic"' if is_abstract else ""
+    parts.append(
+        f'<text x="{cx:.1f}" y="{text_y:.1f}" font-size="{name_size:.1f}" font-weight="700"{name_style} '
+        f'fill="{theme.text_color}" text-anchor="middle" font-family="{escape(theme.font_family)}">{escape(name)}</text>'
+    )
+
+    def _compartment(entries: list[tuple[list[str], bool, bool]], y0: float) -> float:
+        total_lines = sum(len(lines) for lines, _u, _i in entries) if entries else 1
+        h = total_lines * member_size * LINE_HEIGHT + 2 * _CLASS_PADDING
+        # class="diagram-decoration" - a purely cosmetic compartment
+        # divider rule INSIDE this class's own box, never a real
+        # connector - without it, `_edge_segments` (app.services.diagram_
+        # render_qa) misreads this line as an "edge" that trivially
+        # crosses the very box it is drawn inside of (a real, confirmed
+        # false-positive flood during this kind's own development,
+        # identical in cause to why `_layout_radial_flow`'s decorative
+        # petal wedges already carry this same class).
+        parts.append(
+            f'<line class="diagram-decoration" x1="{left:.1f}" y1="{y0:.1f}" '
+            f'x2="{left + width:.1f}" y2="{y0:.1f}" stroke="{theme.border_color}"/>'
+        )
+        ly = y0 + _CLASS_PADDING + member_size * 0.8
+        if not entries:
+            ly += member_size * LINE_HEIGHT * 0.0
+        for lines, underline, italic in entries:
+            style = (' font-style="italic"' if italic else "") + (' text-decoration="underline"' if underline else "")
+            for line in lines:
+                parts.append(
+                    f'<text x="{left + _CLASS_PADDING:.1f}" y="{ly:.1f}" font-size="{member_size:.1f}"{style} '
+                    f'fill="{theme.text_color}" font-family="{escape(theme.font_family)}">{escape(line)}</text>'
+                )
+                ly += member_size * LINE_HEIGHT
+        return h
+
+    y = top_y + header_h
+    y += _compartment(attrs, y)
+    _compartment(methods, y)
+
+    node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+    return f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>'
+
+
+def _class_relation_marker_ids(uid: str) -> dict[str, str]:
+    return {
+        "extends": f"class-hollow-tri-{uid}",
+        "implements": f"class-hollow-tri-{uid}",
+        "composes": f"class-diamond-fill-{uid}",
+        "aggregates": f"class-diamond-hollow-{uid}",
+        "association": f"class-assoc-arrow-{uid}",
+    }
+
+
+def _class_relation_markers(ids: dict[str, str], theme: TemplateTheme) -> list[str]:
+    """One marker per real UML relationship line style - a hollow triangle
+    (generalisation/realisation both point at the parent/interface the
+    SAME way, differing only in dashed-vs-solid line, so they share one
+    marker), a filled diamond (composition - the "whole" end), a hollow
+    diamond (aggregation - the weaker "has-a" whole end), and the
+    module's own existing solid filled triangle reused for a plain
+    association's optional direction arrow."""
+    tri_id = ids["extends"]
+    return [
+        f'<marker id="{tri_id}" viewBox="0 0 16 12" refX="15" refY="6" markerWidth="13" markerHeight="10" '
+        f'orient="auto-start-reverse"><path d="M1,1 L15,6 L1,11 Z" fill="{theme.page_background}" '
+        f'stroke="{theme.border_color}" stroke-width="1.4"/></marker>',
+        f'<marker id="{ids["composes"]}" viewBox="0 0 18 10" refX="17" refY="5" markerWidth="15" markerHeight="9" '
+        f'orient="auto-start-reverse"><path d="M1,5 L9,1 L17,5 L9,9 Z" fill="{theme.accent_color}" '
+        f'stroke="{theme.accent_color}" stroke-width="1"/></marker>',
+        f'<marker id="{ids["aggregates"]}" viewBox="0 0 18 10" refX="17" refY="5" markerWidth="15" markerHeight="9" '
+        f'orient="auto-start-reverse"><path d="M1,5 L9,1 L17,5 L9,9 Z" fill="{theme.page_background}" '
+        f'stroke="{theme.accent_color}" stroke-width="1.4"/></marker>',
+        _arrow_marker(ids["association"], theme.muted_color),
+    ]
+
+
+def _layout_class_diagram(
+    nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
+) -> tuple[list[str], float, float]:
+    """Real UML class-diagram notation. Classes are grouped into rows
+    purely by INHERITANCE depth (`_dag_longest_path_levels` fed only the
+    extends/implements edges - composition/aggregation/association never
+    move a class to a deeper row, the same "a relationship is NOT a
+    hierarchy level" distinction `hierarchy`/`architecture_diagram` already
+    draw a line between). Every row centres itself under the canvas,
+    mirroring `_layout_hierarchy`, but unlike that kind's fixed shared
+    box_w, each class keeps its own independently content-driven width -
+    a UML box genuinely varies far more in size than a one-line flowchart
+    label.
+
+    Generalisation/realisation edges draw as a vertical bezier from the
+    child's own top edge up into the parent's own bottom edge (the real
+    UML direction - the arrow always points at the superclass/interface),
+    mirroring `_layout_hierarchy`'s own duplicate-landing-spread fix on
+    BOTH ends (a parent with several children, or a child with several
+    parents/interfaces, never has two arrows start or land on the exact
+    same pixel). Composition/aggregation/association edges connect
+    arbitrary box edges: when source and target sit in the SAME row, the
+    line dips through the guaranteed-empty band below that row (an
+    orthogonal elbow, never a straight line that could cut through a
+    sibling box between them); otherwise it runs through the canvas's own
+    side margin (guaranteed empty by construction - every box is confined
+    within it) - the same "only ever cross through guaranteed-empty
+    space" principle `_layout_network_mesh`'s own bowed non-adjacent
+    chord already applies, adapted to a rectangular grid instead of a
+    ring."""
+    if not nodes:
+        return [], CANVAS_WIDTH, 0.0
+
+    by_id = {n.id: n for n in nodes if n.id}
+    predecessors: dict[str, list[str]] = {}
+    inheritance_edges: list[tuple[DiagramEdge, str]] = []
+    other_edges: list[tuple[DiagramEdge, str, str]] = []
+    for edge in edges:
+        relation, rest = _parse_class_relation(edge.label)
+        if edge.source not in by_id or edge.target not in by_id or edge.source == edge.target:
+            continue
+        if relation in ("extends", "implements"):
+            predecessors.setdefault(edge.source, []).append(edge.target)
+            inheritance_edges.append((edge, relation))
+        else:
+            other_edges.append((edge, relation, rest))
+
+    node_ids = [n.id for n in nodes if n.id]
+    levels = _dag_longest_path_levels(node_ids, predecessors)
+    rows: dict[int, list[DiagramNode]] = {}
+    for node in nodes:
+        key = node.id or node.label
+        rows.setdefault(levels.get(node.id, 0) if node.id else 0, []).append(node)
+    sorted_levels = sorted(rows)
+
+    sizes: dict[str, tuple[float, float]] = {}
+    for node in nodes:
+        sizes[node.id or node.label] = _class_box_size(node)
+
+    # Real, confirmed bug: a level with many SIBLING classes (no inheritance
+    # between them at all - e.g. several independent classes all composed
+    # into one facade) drew every one of them in ONE ever-widening row, no
+    # matter how many - confirmed via validate_rendered_svg to blow well
+    # past the readability floor once the canvas scaled down to the page's
+    # fixed width (6 ordinary boxes already dropped member text to 9px).
+    # Wrapped into several narrower visual sub-rows instead, the same
+    # "don't let one dimension grow without bound" fix `_layout_swimlane`/
+    # `_layout_circuit_schematic`'s own panel-wrapping already applies to
+    # their own analogous "too many side by side" case.
+    _CLASS_SAFE_ROW_W = CANVAS_WIDTH - 2 * MARGIN
+
+    def _chunk_row(row_nodes: list[DiagramNode]) -> list[list[DiagramNode]]:
+        chunks: list[list[DiagramNode]] = []
+        current: list[DiagramNode] = []
+        current_w = 0.0
+        for node in row_nodes:
+            w = sizes[node.id or node.label][0]
+            added = w if not current else w + _CLASS_COL_GAP
+            if current and current_w + added > _CLASS_SAFE_ROW_W:
+                chunks.append(current)
+                current = [node]
+                current_w = w
+            else:
+                current.append(node)
+                current_w += added
+        if current:
+            chunks.append(current)
+        return chunks
+
+    visual_rows: list[tuple[int, list[DiagramNode]]] = []
+    for level in sorted_levels:
+        for chunk in _chunk_row(rows[level]):
+            visual_rows.append((level, chunk))
+
+    row_widths = [
+        sum(sizes[n.id or n.label][0] for n in chunk) + (len(chunk) - 1) * _CLASS_COL_GAP
+        for _level, chunk in visual_rows
+    ]
+    canvas_w = max(max(row_widths, default=0.0) + 2 * MARGIN, CANVAS_WIDTH) + 2 * _CLASS_LANE_RESERVE
+
+    positions: dict[str, dict[str, float]] = {}
+    elements: list[str] = []
+    uid = uuid.uuid4().hex[:8]
+    marker_ids = _class_relation_marker_ids(uid)
+    elements.extend(_class_relation_markers(marker_ids, theme))
+
+    y = top
+    # Keyed by VISUAL row index (enumerate(visual_rows)), never the
+    # inheritance `level` - a real, confirmed bug in an earlier version of
+    # this fix: two sibling classes at the SAME inheritance level can now
+    # land in DIFFERENT visual sub-rows once `_chunk_row` wraps a crowded
+    # level (see above), so levelling still-same-level nodes as "same row"
+    # for routing purposes sent a composition/aggregation/association
+    # edge's own "dip below the row" drop straight down THROUGH an
+    # intervening sub-row's boxes instead of the single empty gap band it
+    # was built to use.
+    row_bottom_by_row_idx: dict[int, float] = {}
+    for row_idx, ((_level, chunk), row_width) in enumerate(zip(visual_rows, row_widths)):
+        x = (canvas_w - row_width) / 2
+        row_height = 0.0
+        for node in chunk:
+            w, h = sizes[node.id or node.label]
+            cx = x + w / 2
+            cy = y + h / 2
+            elements.append(_draw_class_box(node, cx=cx, cy=cy, width=w, height=h, theme=theme))
+            positions[node.id or node.label] = {
+                "cx": cx, "cy": cy, "half_w": w / 2, "half_h": h / 2,
+                "top": cy - h / 2, "bottom": cy + h / 2, "row_idx": float(row_idx),
+            }
+            row_height = max(row_height, h)
+            x += w + _CLASS_COL_GAP
+        row_bottom_by_row_idx[row_idx] = y + row_height
+        y += row_height + _CLASS_ROW_GAP
+
+    content_bottom = y - _CLASS_ROW_GAP
+
+    # Generalisation/realisation - child's top edge up into parent's bottom
+    # edge, hollow-triangle arrowhead landing on the parent (dashed for
+    # realisation, the real UML "is-a" vs "implements" distinction).
+    landing_count: dict[str, int] = {}
+    exit_count: dict[str, int] = {}
+    for edge, _relation in inheritance_edges:
+        landing_count[edge.target] = landing_count.get(edge.target, 0) + 1
+        exit_count[edge.source] = exit_count.get(edge.source, 0) + 1
+    landing_seen: dict[str, int] = {}
+    exit_seen: dict[str, int] = {}
+    # Shared by BOTH the inheritance detour below and the composition/
+    # aggregation/association routing further down: "the gap band below
+    # row R" is one single physical stretch of empty canvas no matter
+    # which of the two edge families reaches into it, so they share one
+    # counter here - a real, confirmed bug when they didn't: an
+    # inheritance edge detouring "above" row R+1 and an unrelated other-
+    # edge dropping "below" row R land in the exact same band (they're
+    # the same gap), and without a shared counter neither one knew the
+    # other had already claimed a y there (`shared_edge_segment`,
+    # confirmed via validate_rendered_svg on a class with both an
+    # inheritance skip and a composition edge crossing the same gap).
+    row_gap_band_used: set[int] = set()
+    band_use_count: dict[int, int] = {}
+
+    def _band_y(row_idx: int) -> float:
+        base = row_bottom_by_row_idx.get(row_idx, content_bottom) + _CLASS_ROW_GAP / 2
+        n = band_use_count.get(row_idx, 0)
+        band_use_count[row_idx] = n + 1
+        return base + n * 8.0
+
+    # Shared by BOTH the inheritance detour below and the composition/
+    # aggregation/association cross-row routing further down - the same
+    # "one physical lane, one counter" reasoning as `_band_y` above, just
+    # on the x axis: every cross-row edge on a given side threads through
+    # the SAME reserved `_CLASS_LANE_RESERVE` strip, so the two edge
+    # families staggering through it independently could (and did,
+    # confirmed via validate_rendered_svg) land on the exact same x.
+    #
+    # Real, confirmed bug: a child with a LONGER alternate inheritance path
+    # elsewhere in the same hierarchy can end up more than one visual row
+    # below its own direct parent (`_dag_longest_path_levels` uses each
+    # node's longest path, so a diamond-shaped hierarchy routinely has
+    # exactly this "skip a row" edge) - the smooth bezier below assumed
+    # every row between a child and its parent was empty, which is only
+    # true when they're adjacent. Confirmed via validate_rendered_svg on
+    # both a wrapped row (class_diagram A) and an UNWRAPPED diamond
+    # hierarchy (class_diagram B) that the curve then cuts straight
+    # through whatever sits in the row(s) actually in between. Only a
+    # direct parent/child pair (adjacent rows) ever gets the smooth
+    # curve; anything that skips a row detours through the reserved lane
+    # strip instead - the same guaranteed-empty corridor the composition/
+    # aggregation/association edges below already rely on.
+    lane_use_count: dict[str, int] = {}
+
+    def _lane_x(side: str) -> float:
+        n = lane_use_count.get(side, 0)
+        lane_use_count[side] = n + 1
+        reach = (MARGIN + _CLASS_LANE_RESERVE) / 2
+        base = reach if side == "left" else canvas_w - reach
+        return base + (n * 6.0 if side == "left" else -n * 6.0)
+
+    for edge, relation in inheritance_edges:
+        child = positions.get(edge.source)
+        parent = positions.get(edge.target)
+        if not child or not parent:
+            continue
+        exit_total = exit_count.get(edge.source, 1)
+        exit_n = exit_seen.get(edge.source, 0)
+        exit_seen[edge.source] = exit_n + 1
+        exit_x = child["cx"] if exit_total <= 1 else child["cx"] + (exit_n - (exit_total - 1) / 2.0) * 44.0
+        land_total = landing_count.get(edge.target, 1)
+        land_n = landing_seen.get(edge.target, 0)
+        landing_seen[edge.target] = land_n + 1
+        land_x = parent["cx"] if land_total <= 1 else parent["cx"] + (land_n - (land_total - 1) / 2.0) * 44.0
+        dash = ' stroke-dasharray="6,4"' if relation == "implements" else ""
+        skips_a_row = abs(child["row_idx"] - parent["row_idx"]) > 1
+        if skips_a_row:
+            side = "left" if exit_x < canvas_w / 2 else "right"
+            lane_x = _lane_x(side)
+            # Real, confirmed bug in the first version of this detour: it
+            # used the CHILD's/PARENT's own individual top/bottom edge to
+            # place the horizontal "hop into the margin" leg - but a row
+            # can hold several boxes of DIFFERENT heights (every box in a
+            # row shares the same TOP, never the same bottom), so a
+            # shorter box's own bottom can still sit well inside a TALLER
+            # sibling's box lower down. Using the ROW's own bottom
+            # (`row_bottom_by_row_idx` - the tallest box in that row,
+            # already tracked for the composition/aggregation/association
+            # edges below) instead guarantees the gap band is clear of
+            # every box in the row, not just the one this edge happens to
+            # touch.
+            child_row_idx = int(child["row_idx"])
+            parent_row_idx = int(parent["row_idx"])
+            above_child = _band_y(child_row_idx - 1)
+            above_parent = _band_y(parent_row_idx)
+            row_gap_band_used.add(child_row_idx - 1)
+            row_gap_band_used.add(parent_row_idx)
+            path_d = (
+                f'M{exit_x:.1f},{child["top"]:.1f} L{exit_x:.1f},{above_child:.1f} '
+                f'L{lane_x:.1f},{above_child:.1f} L{lane_x:.1f},{above_parent:.1f} '
+                f'L{land_x:.1f},{above_parent:.1f} L{land_x:.1f},{parent["bottom"] + 2:.1f}'
+            )
+        else:
+            mid_y = (child["top"] + parent["bottom"]) / 2
+            path_d = (
+                f'M{exit_x:.1f},{child["top"]:.1f} C{exit_x:.1f},{mid_y:.1f} '
+                f'{land_x:.1f},{mid_y:.1f} {land_x:.1f},{parent["bottom"] + 2:.1f}'
+            )
+        elements.append(
+            f'<path d="{path_d}" fill="none" '
+            f'stroke="{theme.border_color}" stroke-width="2"{dash} marker-end="url(#{marker_ids["extends"]})"/>'
+        )
+
+    # Composition/aggregation/association - route around any box in
+    # between rather than ever risk cutting through one.
+    # Same root cause as `_band_y` above, just on the other axis: a node
+    # touched by 2+ of these edges on the SAME side (its own bottom edge,
+    # where every one of them drops into the row's gap band) had every
+    # one of those drop segments start from the exact same point - the
+    # node's own centre x - so they stayed collinear for the whole short
+    # drop, not just a coincidence at one endpoint (confirmed via
+    # validate_rendered_svg on a 9-class spec with two edges sharing one
+    # node). Spreads them symmetrically around the node's real centre,
+    # the same "only spread out when something is actually shared"
+    # convention `_layout_hierarchy`'s own duplicate-landing fix already
+    # uses - a node touched by only one such edge is completely unmoved.
+    touch_total: dict[str, int] = {}
+    for edge, _relation, _rest in other_edges:
+        if edge.source in positions:
+            touch_total[edge.source] = touch_total.get(edge.source, 0) + 1
+        if edge.target in positions:
+            touch_total[edge.target] = touch_total.get(edge.target, 0) + 1
+    touch_seen: dict[str, int] = {}
+
+    def _touch_x(node_key: str, cx: float, half_w: float) -> float:
+        total = touch_total.get(node_key, 1)
+        if total <= 1:
+            return cx
+        n = touch_seen.get(node_key, 0)
+        touch_seen[node_key] = n + 1
+        # Clamped to this box's own bottom edge (never past it) - a node
+        # fanning out to more edges than its own width can space at 20px
+        # apart still gets every touch point distinct, just packed
+        # tighter near the edge, rather than drifting off the box
+        # entirely once the spread would otherwise exceed its half-width.
+        spread = min(20.0, max(10.0, (half_w - 12.0) / max(total - 1, 1)))
+        offset = (n - (total - 1) / 2.0) * spread
+        return cx + max(-(half_w - 8.0), min(half_w - 8.0, offset))
+
+    for edge, relation, rest in other_edges:
+        src = positions.get(edge.source)
+        tgt = positions.get(edge.target)
+        if not src or not tgt:
+            continue
+        marker_id = marker_ids.get(relation, marker_ids["association"])
+        marker_attr = f' marker-start="url(#{marker_id})"' if relation in ("composes", "aggregates") else ""
+        end_marker_attr = f' marker-end="url(#{marker_ids["association"]})"' if relation == "association" else ""
+        src_x = _touch_x(edge.source, src["cx"], src["half_w"])
+        tgt_x = _touch_x(edge.target, tgt["cx"], tgt["half_w"])
+        same_row = src["row_idx"] == tgt["row_idx"]
+        if same_row:
+            row_idx_int = int(src["row_idx"])
+            band_y = _band_y(row_idx_int)
+            row_gap_band_used.add(row_idx_int)
+            path_d = (
+                f'M{src_x:.1f},{src["bottom"]:.1f} L{src_x:.1f},{band_y:.1f} '
+                f'L{tgt_x:.1f},{band_y:.1f} L{tgt_x:.1f},{tgt["bottom"]:.1f}'
+            )
+            label_x, label_y = (src_x + tgt_x) / 2, band_y
+        else:
+            # Different rows - a real, confirmed bug in an earlier version
+            # of this branch: it ran its horizontal legs at the box's own
+            # CENTRE y, which sits at the exact SAME height as every
+            # sibling box in that row - any sibling positioned between the
+            # edge's own box and the side margin got cut straight through
+            # (edge_crosses_node, confirmed via validate_rendered_svg).
+            # Fixed by never running a horizontal leg anywhere but a row-
+            # GAP band (guaranteed empty across the row's full width, the
+            # same space the same-row branch above already uses safely):
+            # drop from each box's own BOTTOM edge into the gap band that
+            # follows ITS OWN row, run horizontally in that band out to
+            # the side margin, then bridge any height difference along the
+            # margin itself (always clear - every box is confined inside
+            # it by construction) before doing the same bottom-edge
+            # approach into the target.
+            src_row_idx = int(src["row_idx"])
+            tgt_row_idx = int(tgt["row_idx"])
+            src_band_y = _band_y(src_row_idx)
+            tgt_band_y = _band_y(tgt_row_idx)
+            row_gap_band_used.add(src_row_idx)
+            row_gap_band_used.add(tgt_row_idx)
+            side = "left" if min(src["cx"], tgt["cx"]) < canvas_w / 2 else "right"
+            lane_x = _lane_x(side)
+            path_d = (
+                f'M{src_x:.1f},{src["bottom"]:.1f} L{src_x:.1f},{src_band_y:.1f} '
+                f'L{lane_x:.1f},{src_band_y:.1f} L{lane_x:.1f},{tgt_band_y:.1f} '
+                f'L{tgt_x:.1f},{tgt_band_y:.1f} L{tgt_x:.1f},{tgt["bottom"]:.1f}'
+            )
+            label_x, label_y = lane_x, (src_band_y + tgt_band_y) / 2
+        elements.append(
+            f'<path d="{path_d}" fill="none" stroke="{theme.border_color}" stroke-width="2"'
+            f'{marker_attr}{end_marker_attr}/>'
+        )
+        if rest.strip():
+            elements.append(_edge_label(label_x, label_y, rest, theme, max_width=150.0))
+
+    extra_bottom = (_CLASS_ROW_GAP / 2 + 10.0) if row_gap_band_used and max(row_gap_band_used) == len(visual_rows) - 1 else 0.0
+    return elements, canvas_w, (content_bottom - top + extra_bottom)
+
+
 def _bisecting_angle(a1: float, a2: float) -> float:
     """The angle 'between' a1 and a2 along their *shorter* arc - e.g. bisect
     (10°, 350°) as 0°, not 180°. Averaging the two angles directly breaks
@@ -22499,6 +23122,8 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
         elements, content_h = _layout_nested_circles(spec.nodes, theme=theme, top=top)
     elif kind == "network_mesh":
         elements, canvas_w, content_h = _layout_network_mesh(spec.nodes, spec.edges, theme=theme, top=top)
+    elif kind == "class_diagram":
+        elements, canvas_w, content_h = _layout_class_diagram(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "flow_network":
         elements, canvas_w, content_h = _layout_flow_network(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "radial_flow":

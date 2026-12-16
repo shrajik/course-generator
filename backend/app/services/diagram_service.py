@@ -496,6 +496,28 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   above); if that metadata matters for this entity pair, give it its own
   `shape_role: "attribute"` child node instead, the same way any other
   column would be modelled.
+- The brief is specifically about a PROGRAMMING-LANGUAGE class/interface's
+  own structure and how classes relate to EACH OTHER in code (not a
+  database's tables - that's `er_diagram` above) -> class_diagram. Each
+  class/interface is its own node: `class_attributes` (one string per
+  field, e.g. "- radius: float", "static + PI: float") and
+  `class_methods` (one string per method, e.g. "+ area(): float",
+  "abstract + draw(): void") list its members one line each, in real UML
+  shorthand (+public/-private/#protected/~package visibility; a leading
+  "static "/"abstract " word is the ONLY supported modifier, parsed off
+  automatically - never invent other modifier keywords). An interface
+  gets `shape_role: "interface"`; an abstract class gets
+  `shape_role: "abstract"`. Every relationship is an edge whose `label`
+  starts with its real UML kind: "extends:"/"inherits:" (a subclass -
+  arrow points at the superclass), "implements:" (a class realising an
+  interface - dashed, arrow points at the interface), "composes:" (the
+  "whole" OWNS the "part" - filled diamond at the whole), "aggregates:"
+  (a looser has-a - hollow diamond at the whole), or no recognised prefix
+  at all for a plain association - whatever follows the prefix (e.g.
+  "composes:1..*") is a short multiplicity/role note shown beside the
+  line, never required. At least one edge is mandatory - a class diagram
+  with no relationships at all is just a list of boxes, better served by
+  `comparison` or a plain bullet list.
 - `swimlane` is RESTRICTED - do NOT choose it for a fresh diagram, regardless
   of how well the brief fits the "crosses roles/actors/systems" description
   it used to cover. Real, confirmed production cases (several, across

@@ -38,6 +38,7 @@ from app.render.diagram_renderer import (
     _CHAIN_LABEL_SIZE,
     _CHEVRON_DIAG_LABEL_SIZE,
     _CIRCUIT_LABEL_SIZE,
+    _CLASS_MEMBER_SIZE,
     _CUBE_BAND_DETAIL_SIZE,
     _DFD_LABEL_SIZE,
     _DISK_DETAIL_SIZE,
@@ -1124,6 +1125,16 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         label_base_size = _RANKED_BAR_LABEL_SIZE
     elif kind == "circuit_schematic":
         label_base_size = _CIRCUIT_LABEL_SIZE
+    elif kind == "class_diagram":
+        # Mixes a bold name (_CLASS_NAME_SIZE=18), an interface stereotype
+        # (_CLASS_STEREOTYPE_SIZE=12 - the smallest text this kind draws,
+        # but only on an interface box, not every class) and attribute/
+        # method lines (_CLASS_MEMBER_SIZE=14) - using the member size here
+        # is the conservative floor that's actually present on every real
+        # class diagram (the same "smaller of the shapes this kind mixes"
+        # reasoning er_diagram's own entry above already documents),
+        # without needing a third, rarely-hit stereotype-specific bucket.
+        label_base_size = _CLASS_MEMBER_SIZE
     elif kind == "periodic_table":
         label_base_size = _PT_SYMBOL_SIZE
     elif kind == "bowtie_diagram":

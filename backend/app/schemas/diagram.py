@@ -250,6 +250,31 @@ DIAGRAM_KINDS = (
     # categorisations, not a time sequence between them" already documents.
     # Joins RELATIONSHIP_KINDS below.
     "blue_green_deploy",
+    # class_diagram: a real, confirmed gap (research-driven - see UML class
+    # diagram notation) - genuine OOP/software-design structure (a class's
+    # own attributes/methods compartments, inheritance/implements/
+    # composition/aggregation between classes) that NO other kind actually
+    # draws: `hierarchy`/`architecture_diagram` have no attribute/method
+    # compartments or UML relationship markers at all, and `er_diagram`'s
+    # diamond-relationship notation is for DATA entities, not CODE classes.
+    # A STRUCTURE (which classes relate to which, and how), not a
+    # sequence - joins RELATIONSHIP_KINDS below. See DiagramNode.class_
+    # attributes/class_methods and DiagramEdge.label's own docstrings for
+    # the exact authoring convention.
+    "class_diagram",
+    # organic_mindmap: a real, confirmed gap left behind by `radial_
+    # mindmap`'s own restriction above - that kind is still registered but
+    # steered away from on fresh generation, and nothing else in this
+    # module draws the genuinely different Buzan-style visual language a
+    # brainstorm/overview topic calls for: short KEYWORD labels sitting
+    # directly ON a curved, tapering branch line (never inside a circle or
+    # box), colour-coded per main branch and inherited by its own sub-
+    # branches, radiating organically outward from one central topic.
+    # `radial_mindmap`'s own circle-and-spoke look is a structurally
+    # different metaphor (every idea boxed and explicitly wired), not a
+    # substitute. A STRUCTURE (a topic and its branching sub-ideas), not a
+    # sequence - joins RELATIONSHIP_KINDS below.
+    "organic_mindmap",
 )
 
 # Root-cause fix (kind-selection drift, confirmed twice this session: a
@@ -447,6 +472,10 @@ RELATIONSHIP_KINDS = (
     # environments that both exist right now (one live, one standby), not
     # a time sequence of steps.
     "blue_green_deploy",
+    # class_diagram: see its own comment in DIAGRAM_KINDS above - which
+    # classes relate to which (inheritance/composition/aggregation/
+    # association), not a time sequence of steps.
+    "class_diagram",
 )
 # "pyramid" deliberately joins neither tuple, the same reasoning "graph"
 # already documents above: its layers have a top-to-bottom ORDER (narrowest
@@ -787,6 +816,12 @@ class DiagramNode(BaseModel):
     #   same "never a hard failure" fallback architecture_diagram's own
     #   `parent_id` cycle-handling already follows), so a model that forgets
     #   the tag still gets a sensible diagram rather than none at all.
+    # class_diagram: "interface" = this class is a UML interface, not a
+    #   concrete class - drawn with a small "«interface»" stereotype line
+    #   above its own name (the real UML convention). "abstract" = an
+    #   abstract class - its own name is drawn in italics (the real UML
+    #   convention for an abstract class/method). "" (default) = an
+    #   ordinary concrete class.
     shape_role: str = ""
     # er_diagram only, and only meaningful when shape_role == "attribute":
     # the id of the entity/relationship node this attribute belongs to -
@@ -904,6 +939,11 @@ class DiagramNode(BaseModel):
     # from the person instead of from the label's own length. Clamped to a
     # safe range at render time (see _clamp_node_size_override) - a value
     # this field alone can't be trusted to keep sane after a sloppy drag.
+    # class_diagram: same editor-only provenance and "box drives the
+    # text" rule, applied to a class's own compartment box
+    # (_layout_class_diagram/_class_box_size) instead of a flowchart
+    # process box - every new diagram kind this session adds must stay
+    # drag-resizable like every existing one, not a one-off exception.
     width: float | None = None
     height: float | None = None
     # flow_chart only (process/decision shapes), same editor-only
@@ -918,8 +958,28 @@ class DiagramNode(BaseModel):
     # shrink further if the box is too small for even this size, but it
     # never grows past _MAX_NODE_FONT_OVERRIDE. Independent of width/
     # height above: enlarging the box alone does not change this, and
-    # setting this alone does not change the box's own size.
+    # setting this alone does not change the box's own size. class_diagram:
+    # same editor-only provenance, overrides this class's own name/
+    # attribute/method text size instead of a flowchart label.
     font_size: float | None = None
+    # class_diagram only: this class's own attribute compartment, one
+    # already-formatted line per entry (e.g. "+ id: int", "- name: String",
+    # "# balance: float") - the real UML visibility-symbol convention
+    # (+public, -private, #protected, ~package), typed directly into the
+    # line rather than a separate field, the same "a line is a line" rule
+    # DiagramEdge.label's own circuit_schematic/causal_loop prefix-tag
+    # convention already uses elsewhere in this module. A line that starts
+    # with the literal word "static " (stripped before display) draws
+    # underlined, matching UML's own static-member convention. Ignored by
+    # every other kind.
+    class_attributes: list[str] = Field(default_factory=list)
+    # class_diagram only: this class's own method/operation compartment,
+    # same one-line-per-entry convention as `class_attributes` just above
+    # (e.g. "+ getBalance(): float", "# validate(): bool"). A line that
+    # starts with the literal word "abstract " (stripped before display)
+    # draws in italics, matching UML's own abstract-method convention.
+    # Ignored by every other kind.
+    class_methods: list[str] = Field(default_factory=list)
     # comparison only: a short criterion-name -> value mapping - the
     # structured columns this node's own column fills in the comparison
     # table (rows = the union of every node's property keys, in first-seen
@@ -972,6 +1032,22 @@ class DiagramEdge(BaseModel):
     # (if non-blank) as a small label beside it; never a crash on an
     # unrecognised tag. See app.render.diagram_renderer._parse_circuit_
     # component for the exact parsing rule.
+    # class_diagram only: the SAME "parse a prefix off the front of a
+    # generic field" convention as circuit_schematic/causal_loop just
+    # above, so this needed no new schema field either. A leading tag
+    # (case-insensitive, up to its own colon) picks the real UML
+    # relationship line style: "extends:" or "inherits:" - generalisation
+    # (solid line, hollow triangle pointing at the PARENT/superclass -
+    # `target` is the parent, `source` the child). "implements:" -
+    # realisation (dashed line, hollow triangle at the interface, same
+    # direction). "composes:" - composition (solid line, filled diamond at
+    # the WHOLE/container end - `source` is the whole). "aggregates:" -
+    # aggregation (solid line, hollow diamond at the whole end, same
+    # direction). Anything else - blank, or no recognised tag - draws a
+    # plain association line with that full string (if non-blank) as a
+    # small label beside it; never a crash on an unrecognised tag. See
+    # app.render.diagram_renderer._parse_class_relation for the exact
+    # parsing rule.
     label: str = ""
     # Manual per-badge size override, set only by the editor's own per-shape
     # drag-resize (never by the writer) - meaningful ONLY for a genuine
@@ -1768,6 +1844,15 @@ class DiagramSpec(BaseModel):
             # for the same reason: the flow bands themselves ARE the
             # content - a bare list of nodes with nothing flowing between
             # them isn't a sankey diagram at all.
+            return bool(self.edges)
+        if kind == "class_diagram":
+            # The whole point is OOP structure - real relationships
+            # (inheritance/implements/composition/aggregation/association)
+            # between classes, same "a relationship IS its connections"
+            # reasoning concept_map/er_diagram/data_flow_diagram already
+            # use above. A bare list of unconnected classes isn't a class
+            # diagram, it's just `hierarchy`/`smart_art` with unused
+            # attribute/method fields.
             return bool(self.edges)
         if kind == "raci_matrix":
             # The whole point is role x task responsibility - at least one

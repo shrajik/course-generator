@@ -61,6 +61,12 @@ import type { DiagramEdge, DiagramNode, FlowchartSpec } from "@/lib/types/docume
  * this kind had before). */
 const NODE_RESIZE_SUPPORTED_KINDS = new Set([
   "flow_chart", "process", "decision_tree", "architecture_diagram", "flow_network", "data_flow_diagram",
+  // class_diagram's own box (_class_box_size in diagram_renderer.py) honours
+  // a per-node width AND height override the exact same way (via
+  // _clamp_node_size_override) as every other kind in this set - a real UML
+  // box's content-driven size (name/attribute/method compartments) genuinely
+  // varies enough that a fixed row/column width would never fit every class.
+  "class_diagram",
 ]);
 
 /** Kinds whose shared box-drawing primitive (`_node_block` in

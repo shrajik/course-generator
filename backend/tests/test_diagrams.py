@@ -17358,3 +17358,158 @@ def test_blue_green_deploy_defaults_active_to_the_last_node_when_neither_is_tagg
     text = svg_bytes.decode("utf-8")
     assert "LIVE" in text
     assert validate_rendered_svg(svg_bytes, kind="blue_green_deploy") == []
+
+
+def _class_diagram_shape_hierarchy_spec() -> DiagramSpec:
+    """Shape/Drawable/Circle/Square/Canvas/Point - one spec exercising
+    every real UML relationship kind this renderer supports at once:
+    generalisation (circle/square extend shape), realisation (circle/
+    square implement drawable, dashed), composition (canvas owns shape),
+    and aggregation (circle has-a point)."""
+    nodes = [
+        DiagramNode(
+            id="shape", label="Shape", shape_role="abstract",
+            class_attributes=["# color: String"],
+            class_methods=["+ area(): float", "abstract + draw(): void"],
+        ),
+        DiagramNode(
+            id="drawable", label="Drawable", shape_role="interface",
+            class_methods=["+ render(): void"],
+        ),
+        DiagramNode(
+            id="circle", label="Circle",
+            class_attributes=["- radius: float", "static + PI: float"],
+            class_methods=["+ area(): float", "+ draw(): void"],
+        ),
+        DiagramNode(
+            id="square", label="Square",
+            class_attributes=["- side: float"],
+            class_methods=["+ area(): float", "+ draw(): void"],
+        ),
+        DiagramNode(
+            id="canvas", label="Canvas",
+            class_attributes=["- shapes: List<Shape>"],
+            class_methods=["+ addShape(s: Shape): void", "+ renderAll(): void"],
+        ),
+        DiagramNode(id="point", label="Point", class_attributes=["- x: float", "- y: float"]),
+    ]
+    edges = [
+        DiagramEdge(source="circle", target="shape", label="extends:"),
+        DiagramEdge(source="square", target="shape", label="extends:"),
+        DiagramEdge(source="circle", target="drawable", label="implements:"),
+        DiagramEdge(source="square", target="drawable", label="implements:"),
+        DiagramEdge(source="canvas", target="shape", label="composes:1..*"),
+        DiagramEdge(source="circle", target="point", label="aggregates:center"),
+    ]
+    return DiagramSpec(kind="class_diagram", title="Shape hierarchy", nodes=nodes, edges=edges)
+
+
+def test_class_diagram_is_usable_only_with_a_real_relationship():
+    assert _class_diagram_shape_hierarchy_spec().is_usable()
+    # A bare list of classes with no relationship at all isn't a class
+    # diagram - it's better served by `comparison` or a plain list (see
+    # DIAGRAM_SYSTEM's own class_diagram dispatch bullet).
+    no_edges = DiagramSpec(
+        kind="class_diagram", title="t",
+        nodes=[DiagramNode(id="a", label="A"), DiagramNode(id="b", label="B")],
+    )
+    assert not no_edges.is_usable()
+
+
+_CLASS_CRITICAL_KINDS = (
+    "edge_crosses_node", "out_of_canvas", "unparseable_svg", "node_overlap",
+    "shared_edge_segment", "duplicate_arrowhead_side",
+)
+
+
+def test_class_diagram_renders_every_real_uml_relationship_cleanly():
+    theme = load_template("technical").theme
+    spec = _class_diagram_shape_hierarchy_spec()
+    svg_bytes, w, h = render_diagram_svg(spec, theme)
+    text = svg_bytes.decode("utf-8")
+    # A member line that doesn't fit one row wraps onto two (e.g. "# color:"
+    # / "String") - real, legitimate wrapping, never a word broken mid-word -
+    # so individual tokens, not whole phrases, are what's guaranteed intact.
+    for token in (
+        "color:", "String", "area():", "float", "draw():", "void", "render():",
+        "radius:", "PI:", "side:", "x:", "y:",
+    ):
+        assert token in text
+    assert "«interface»" in text  # Drawable's own stereotype line
+    issues = validate_rendered_svg(svg_bytes, kind="class_diagram")
+    assert not any(i.kind in _CLASS_CRITICAL_KINDS for i in issues), issues
+    assert w > 0 and h > 0
+
+
+def test_class_diagram_inheritance_edge_that_skips_an_intervening_row_never_crosses_it():
+    """Real, confirmed regression: `_dag_longest_path_levels` levels every
+    class by its LONGEST inheritance path, so a diamond-shaped hierarchy
+    (or, as here, a sibling class with no inheritance at all sitting
+    between two levels) routinely produces a generalisation/realisation
+    edge whose child and parent are MORE than one visual row apart. An
+    earlier version of this renderer's inheritance curve assumed every
+    row in between was empty space and drew straight through whatever
+    class actually occupied it (confirmed via validate_rendered_svg:
+    123 edge_crosses_node issues on this exact spec, all landing inside
+    `point`'s own box, before the fix below). `circle`/`square` both
+    extend `shape` - two rows below it once `point` (which has no
+    inheritance edge of its own) is placed in between."""
+    spec = _class_diagram_shape_hierarchy_spec()
+    svg_bytes, _w, _h = render_diagram_svg(spec, load_template("technical").theme)
+    issues = validate_rendered_svg(svg_bytes, kind="class_diagram")
+    assert issues == []
+
+
+def test_class_diagram_sibling_with_many_classes_wraps_into_several_visual_rows():
+    """A level with too many sibling classes side by side (a facade class
+    composed of many independent, unrelated components - no inheritance
+    among them at all) must wrap into narrower visual sub-rows rather
+    than growing one ever-widening row past the readability floor, the
+    same "don't let one dimension grow without bound" fix `_layout_
+    swimlane`/`_layout_circuit_schematic` already apply to their own
+    analogous case."""
+    nodes = [DiagramNode(id="hub", label="Hub", class_methods=["+ run(): void"])] + [
+        DiagramNode(
+            id=f"leaf{i}", label=f"LeafComponent{i}",
+            class_attributes=[f"- value{i}: int"], class_methods=[f"+ get{i}(): int"],
+        )
+        for i in range(6)
+    ]
+    edges = [DiagramEdge(source=f"leaf{i}", target="hub", label="composes:has") for i in range(6)]
+    spec = DiagramSpec(kind="class_diagram", title="Facade", nodes=nodes, edges=edges)
+    theme = load_template("technical").theme
+    svg_bytes, w, h = render_diagram_svg(spec, theme)
+    text = svg_bytes.decode("utf-8")
+    import re as _re
+    boxes = _re.findall(r'<rect class="diagram-box" x="([-\d.]+)" y="([-\d.]+)"', text)
+    row_ys = {round(float(y), 1) for _x, y in boxes}
+    assert len(row_ys) >= 2  # the 6 leaves could not all fit in one visual row
+    issues = validate_rendered_svg(svg_bytes, kind="class_diagram")
+    assert not any(i.kind in ("edge_crosses_node", "node_overlap", "unparseable_svg") for i in issues), issues
+    assert w > 0 and h > 0
+
+
+def test_class_diagram_node_size_and_font_overrides_are_honoured_for_drag_resize():
+    """Per-shape drag-resize (already live for flow_chart/process/
+    decision_tree/architecture_diagram/flow_network/data_flow_diagram)
+    must work identically for class_diagram - the same `width`/`height`/
+    `font_size` override fields, clamped the same way, and the same
+    `data-node-id` marker FlowchartEditor.tsx keys its drag handles off."""
+    nodes = [
+        DiagramNode(id="a", label="A", class_methods=["+ m(): void"], width=400.0, height=260.0, font_size=26.0),
+        DiagramNode(id="b", label="B", class_methods=["+ m(): void"]),
+    ]
+    edges = [DiagramEdge(source="b", target="a", label="extends:")]
+    spec = DiagramSpec(kind="class_diagram", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg_bytes.decode("utf-8")
+    assert 'data-node-id="a"' in text
+    assert 'data-node-id="b"' in text
+    boxes = ET.fromstring(svg_bytes)
+    a_box = next(
+        el for el in boxes.iter()
+        if _local_name(el.tag) == "rect" and "diagram-box" in (el.get("class") or "").split()
+        and float(el.get("width")) >= 390.0
+    )
+    assert float(a_box.get("width")) >= 390.0
+    assert float(a_box.get("height")) >= 250.0

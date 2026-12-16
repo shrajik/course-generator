@@ -930,7 +930,13 @@ How to produce blocks:
   inside a VPC inside an account, tiers inside an application) - where that
   grouping/nesting is itself part of what's being taught - gets
   `diagram_kind: architecture_diagram` (concept_experience's own entity-card
-  renderer has no way to draw one box visually INSIDE another).
+  renderer has no way to draw one box visually INSIDE another); a
+  PROGRAMMING-LANGUAGE class/interface's own structure - its fields/
+  methods compartments AND how it relates to other classes (extends,
+  implements, composes, aggregates) - gets `diagram_kind: class_diagram`
+  (concept_experience's cards have no compartments and no UML
+  relationship markers; `hierarchy`/`architecture_diagram` have no field/
+  method compartments either).
 - Every chapter that describes a SEQUENCE - steps that happen in order, a
   procedure, a decision path - and didn't already get `concept_experience`
   above (a one-shot technical procedure did; a REPEATING technical one
