@@ -40,16 +40,17 @@ _FLOW_TITLE_A = "Procedure 2"
 _FLOW_TITLE_B = "Procedure 14"
 
 # Two real titles whose own smart_art `_smart_art_style` hash, with a
-# fixed set of 5 labels, both naturally land on "arrow_wheel" - same
-# brute-force guarantee (12 eligible styles at node_count=5, found well
+# fixed set of 5 labels, both naturally land on "arrow_ring" - same
+# brute-force guarantee (13 eligible styles at node_count=5, found well
 # within 50 tries). Re-found because the previous pair ("Concepts 0"/
-# "Concepts 4") had already gone stale from an earlier, separate smart_art
-# style change in this same codebase - confirmed by _assert_fixtures_
-# still_collide below, which exists for exactly this "this file's own
-# fixtures silently went stale" scenario.
+# "Concepts 45") had already gone stale from adding the new "arrow_ring"
+# style to the rotation (the style tuple it divides against grew from 12
+# to 13 items) - confirmed by _assert_fixtures_still_collide below, which
+# exists for exactly this "this file's own fixtures silently went stale"
+# scenario.
 _SMART_ART_LABELS = ["A", "B", "C", "D", "E"]
-_SMART_ART_TITLE_A = "Concepts 0"
-_SMART_ART_TITLE_B = "Concepts 45"
+_SMART_ART_TITLE_A = "Concepts 9"
+_SMART_ART_TITLE_B = "Concepts 29"
 
 
 def _assert_fixtures_still_collide() -> None:
@@ -64,8 +65,8 @@ def _assert_fixtures_still_collide() -> None:
     assert _flow_chart_style(key_b, allow_standard_only=False) == "zigzag"
     key_a2 = _SMART_ART_TITLE_A + "|" + "|".join(_SMART_ART_LABELS)
     key_b2 = _SMART_ART_TITLE_B + "|" + "|".join(_SMART_ART_LABELS)
-    assert _smart_art_style(key_a2, node_count=5) == "arrow_wheel"
-    assert _smart_art_style(key_b2, node_count=5) == "arrow_wheel"
+    assert _smart_art_style(key_a2, node_count=5) == "arrow_ring"
+    assert _smart_art_style(key_b2, node_count=5) == "arrow_ring"
 
 
 def _linear_flow_spec(title: str) -> DiagramSpec:
@@ -230,7 +231,7 @@ def test_apply_style_diversity_reassigns_a_colliding_second_smart_art():
     changed = _apply_style_diversity("course_sa", spec_b)
     assert changed is True
     assert spec_b.style_override != ""
-    assert spec_b.style_override != "arrow_wheel"
+    assert spec_b.style_override != "arrow_ring"
     key_b = spec_b.title + "|" + "|".join(n.label for n in spec_b.nodes)
     rendered_style = _smart_art_style(key_b, node_count=len(spec_b.nodes), override=spec_b.style_override)
     assert rendered_style == spec_b.style_override

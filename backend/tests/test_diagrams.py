@@ -9652,6 +9652,96 @@ def test_radial_mindmap_draws_an_icon_badge_inside_a_node_with_an_icon_set():
     assert validate_rendered_svg(svg_bytes, kind="radial_mindmap") == []
 
 
+def test_radial_mindmap_connects_a_real_grandchild_to_its_own_branch_not_the_centre():
+    """Content-correctness bug (per DiagramNode.level's own documented
+    contract for this kind - "a branch's own children, if any, connect to
+    it via `edges`, same as hierarchy"): an earlier version flattened
+    EVERY non-centre node into a flat ring-1 spoke connected straight to
+    the centre, even when `edges` said its real parent was another branch.
+    A real, confirmed case: "Market analysis" is "Research"'s own child,
+    not a sibling branch of "Research" - it must connect to "Research"'s
+    own circle, never the centre's."""
+    spec = DiagramSpec(
+        kind="radial_mindmap", title="t",
+        nodes=[
+            DiagramNode(id="center", label="Project Plan", level=0),
+            DiagramNode(id="research", label="Research", level=1),
+            DiagramNode(id="market", label="Market analysis", level=2),
+            DiagramNode(id="design", label="Design", level=1),
+        ],
+        edges=[
+            DiagramEdge(source="center", target="research"),
+            DiagramEdge(source="center", target="design"),
+            DiagramEdge(source="research", target="market"),
+        ],
+    )
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+
+    def _node_xy(label: str) -> tuple[float, float]:
+        # The centre node is drawn without its own `data-node-id` (it's
+        # the hub, not a selectable/resizable node), so match every node's
+        # own `<title>` text instead - present for all of them alike.
+        match = re.search(
+            rf'<title>{re.escape(label)}</title><circle[^>]*cx="([-\d.]+)" cy="([-\d.]+)"',
+            text,
+        )
+        assert match, f"no <circle> found for node labelled {label!r}"
+        return float(match.group(1)), float(match.group(2))
+
+    center_xy = _node_xy("Project Plan")
+    research_xy = _node_xy("Research")
+    market_xy = _node_xy("Market analysis")
+
+    def _dist(a: tuple[float, float], b: tuple[float, float]) -> float:
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+
+    # "Market analysis" must sit near its real parent ("Research"), not
+    # anywhere near as close to the centre as a flattened ring-1 spoke
+    # would have placed it.
+    assert _dist(market_xy, research_xy) < _dist(market_xy, center_xy)
+    assert validate_rendered_svg(svg_bytes, kind="radial_mindmap") == []
+
+
+def test_radial_mindmap_siblings_of_the_same_branch_never_overlap_each_other():
+    """A branch with 2+ of its own children (ring-2) used to shrink their
+    angular step below the safe no-overlap minimum whenever the fan's
+    natural spread exceeded its angular window, instead of growing the
+    fan's own radius outward - causing a branch's OWN children to overlap
+    each other (never caught by the ring-1-vs-ring-1 neighbour-clearance
+    check alone, since the overlap is entirely WITHIN one branch's fan)."""
+    spec = DiagramSpec(
+        kind="radial_mindmap", title="t",
+        nodes=[
+            DiagramNode(id="center", label="Project Plan", level=0),
+            DiagramNode(id="research", label="Research", level=1),
+            DiagramNode(id="r1", label="Market analysis of competitor products", level=2),
+            DiagramNode(id="r2", label="User interviews", level=2),
+            DiagramNode(id="r3", label="Survey data collection", level=2),
+            DiagramNode(id="design", label="Design", level=1),
+            DiagramNode(id="d1", label="Wireframes", level=2),
+            DiagramNode(id="d2", label="Visual mockups", level=2),
+            DiagramNode(id="build", label="Build", level=1),
+            DiagramNode(id="launch", label="Launch", level=1),
+        ],
+        edges=[
+            DiagramEdge(source="center", target="research"),
+            DiagramEdge(source="center", target="design"),
+            DiagramEdge(source="center", target="build"),
+            DiagramEdge(source="center", target="launch"),
+            DiagramEdge(source="research", target="r1"),
+            DiagramEdge(source="research", target="r2"),
+            DiagramEdge(source="research", target="r3"),
+            DiagramEdge(source="design", target="d1"),
+            DiagramEdge(source="design", target="d2"),
+        ],
+    )
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    issues = validate_rendered_svg(svg_bytes, kind="radial_mindmap")
+    overlap_issues = [i for i in issues if i.kind == "node_overlap"]
+    assert overlap_issues == [], f"sibling nodes overlap: {overlap_issues}"
+
+
 def test_venn_is_usable_only_at_2_to_4_sets():
     assert not DiagramSpec(kind="venn", nodes=[DiagramNode(id="a", label="Only one")]).is_usable()
     assert DiagramSpec(
@@ -10427,11 +10517,11 @@ def test_flow_chart_scurve_big_number_never_overlaps_wrapped_text():
 
 def test_smart_art_style_rotation_covers_list_and_grid_and_is_deterministic():
     """Diagram-variety fix: a smart_art diagram with enough items (>=4) now
-    picks between the original single-column list and 12 alt styles (grid,
-    stems, circles, pipes, wheel, target, cluster, pinwheel, arrow_wheel,
-    segment_wheel, fan_wheel, converging_radial), deterministically per
-    diagram (never fewer than 4, where an alt style would read as
-    sparse)."""
+    picks between the original single-column list and 13 alt styles (grid,
+    stems, circles, pipes, wheel, target, cluster, pinwheel, arrow_ring,
+    arrow_wheel, segment_wheel, fan_wheel, converging_radial),
+    deterministically per diagram (never fewer than 4, where an alt style
+    would read as sparse)."""
     from app.render.diagram_renderer import _smart_art_style
 
     def key_for(count: int, title: str) -> str:
@@ -10442,8 +10532,8 @@ def test_smart_art_style_rotation_covers_list_and_grid_and_is_deterministic():
     for i in range(200):
         seen_styles.add(_smart_art_style(key_for(6, f"Smart art probe {i}"), node_count=6))
     assert seen_styles == {
-        "list", "grid", "stems", "circles", "pipes", "wheel", "target", "cluster", "pinwheel", "arrow_wheel",
-        "segment_wheel", "fan_wheel", "converging_radial",
+        "list", "grid", "stems", "circles", "pipes", "wheel", "target", "cluster", "pinwheel", "arrow_ring",
+        "arrow_wheel", "segment_wheel", "fan_wheel", "converging_radial",
     }
 
     for i in range(10):
@@ -10491,8 +10581,9 @@ def test_smart_art_grid_style_renders_cleanly_with_no_qa_issues():
     assert "target" in titles_by_style
     assert "cluster" in titles_by_style
     assert "pinwheel" in titles_by_style
+    assert "arrow_ring" in titles_by_style
 
-    for style in ("list", "grid", "stems", "circles", "pipes", "wheel", "target", "cluster", "pinwheel"):
+    for style in ("list", "grid", "stems", "circles", "pipes", "wheel", "target", "cluster", "pinwheel", "arrow_ring"):
         title = titles_by_style[style]
         for icon in ("", "idea"):
             nodes = [
@@ -10839,6 +10930,86 @@ def test_smart_art_pinwheel_blades_tile_with_zero_gap_and_zero_overlap():
             next_start_outer = _polar(0.0, 0.0, _PINWHEEL_OUTER_R, next_start)
             end_inner = _polar(0.0, 0.0, _PINWHEEL_HUB_R, end)
             next_start_inner = _polar(0.0, 0.0, _PINWHEEL_HUB_R, next_start)
+            assert end_outer == pytest.approx(next_start_outer, abs=0.01), f"count={count} index={index}"
+            assert end_inner == pytest.approx(next_start_inner, abs=0.01), f"count={count} index={index}"
+
+
+def test_smart_art_arrow_ring_style_renders_cleanly_with_no_qa_issues():
+    """`arrow_ring`: a hub circle ("N STEPS") surrounded by a near-complete
+    ring of skewed "arrow" blades (see `_arrow_ring_blade_path`), each
+    carrying its own white icon + ordinal number baked INSIDE the coloured
+    band, with the same proven-safe external caption/leader-line stacking
+    `pinwheel` already uses. Must render legible SVG at every node count
+    this style can be picked for (4..8 - see `_smart_art_style`'s own
+    ceiling), with an icon, a long unbroken word, and with/without detail
+    text."""
+    from app.render.diagram_renderer import _smart_art_style
+
+    def key_for(title: str, nodes: list[DiagramNode]) -> str:
+        return title + "|" + "|".join(n.label for n in nodes)
+
+    for count in (4, 5, 6, 7, 8):
+        for icon, detail in (
+            ("", ""),
+            ("idea", "Lorem ipsum dolor sit amet, consectetur adipiscing elit."),
+            ("", "Supercalifragilisticexpialidocious word with no spaces at all here."),
+        ):
+            nodes = [
+                DiagramNode(id=f"n{i}", label=f"Lorem ipsum heading {i}", detail=detail, icon=icon)
+                for i in range(count)
+            ]
+            title = None
+            for i in range(200):
+                probe_title = f"Arrow ring probe {count}-{icon}-{i}"
+                if _smart_art_style(key_for(probe_title, nodes), node_count=count) == "arrow_ring":
+                    title = probe_title
+                    break
+            assert title is not None, f"count={count} icon={icon!r}"
+
+            spec = DiagramSpec(kind="smart_art", title=title, nodes=nodes)
+            svg_bytes, width, height = render_diagram_svg(spec, TemplateTheme())
+            assert width > 0 and height > 0
+            issues = validate_rendered_svg(svg_bytes, kind="smart_art")
+            assert issues == [], f"count={count} icon={icon!r} issues={issues}"
+            text = svg_bytes.decode("utf-8")
+            assert "…" not in text
+            for node in nodes:
+                assert node.label in text
+            assert f"{count}" in text  # the hub's own "N STEPS" count
+            assert "STEPS" in text
+
+    # Past 8 items, "arrow_ring" must never be picked (see this style's own
+    # count ceiling, documented on `_smart_art_style`).
+    for count in (9, 12):
+        nodes = [DiagramNode(id=f"n{i}", label=f"Item {i}") for i in range(count)]
+        for i in range(100):
+            title = f"Arrow ring ceiling probe {count}-{i}"
+            assert _smart_art_style(key_for(title, nodes), node_count=count) != "arrow_ring"
+
+
+def test_smart_art_arrow_ring_blades_tile_with_zero_gap_and_zero_overlap():
+    """Real geometric invariant `_arrow_ring_blade_path`'s own docstring
+    relies on: each blade's end-side divider (outer point at `end_deg`,
+    inner point at `end_deg - skew_deg`) must be the EXACT same pair of
+    points as the next blade's start-side divider, for every node count -
+    confirmed directly here rather than only inferred from the absence of
+    a QA complaint (the overlap/crossing scan in diagram_render_qa never
+    even looks at this kind's blades, since they deliberately carry no
+    `diagram-box` class - see this style's own docstring)."""
+    from app.render.diagram_renderer import (
+        _ARROW_RING_HUB_R, _ARROW_RING_OUTER_R, _ARROW_RING_SKEW_FRACTION, _ARROW_RING_SKEW_MAX_DEG, _polar,
+    )
+
+    for count in (4, 5, 6, 7, 8, 12):
+        sweep = 360.0 / count
+        skew_deg = min(sweep * _ARROW_RING_SKEW_FRACTION, _ARROW_RING_SKEW_MAX_DEG)
+        for index in range(count):
+            start, end = index * sweep, (index + 1) * sweep
+            next_start = end if index < count - 1 else 0.0
+            end_outer = _polar(0.0, 0.0, _ARROW_RING_OUTER_R, end)
+            next_start_outer = _polar(0.0, 0.0, _ARROW_RING_OUTER_R, next_start)
+            end_inner = _polar(0.0, 0.0, _ARROW_RING_HUB_R, end - skew_deg)
+            next_start_inner = _polar(0.0, 0.0, _ARROW_RING_HUB_R, next_start - skew_deg)
             assert end_outer == pytest.approx(next_start_outer, abs=0.01), f"count={count} index={index}"
             assert end_inner == pytest.approx(next_start_inner, abs=0.01), f"count={count} index={index}"
 
@@ -11749,13 +11920,17 @@ class TestFlowNetworkStyle:
 class TestRadialFlowStyle:
     """`radial_flow`: a numbered circle per node (grow-to-fit, same
     `_circle_node` helper `cycle`'s own ring style uses) around a
-    decorative centre hub, with a single subtle guide ring behind them
-    (not the dated, overlapping "petal" blobs an earlier version used),
-    evenly spaced on a ring and joined by DIRECTED arrows - every edge
-    (adjacent or not) bows along a circle concentric with the ring, a
-    real, confirmed UI/UX fix for the old plain-rectangle-boxes-and-
-    straight-lines look reading as visually flat next to `cycle`'s own
-    richer style. Covers the real, confirmed bug classes reported: a
+    decorative centre hub, each cradled in its own soft, absolute-
+    coordinate "petal" wedge (see `class="diagram-decoration"` - restores
+    the genuine flower look a plain dashed-guide-ring-only version was
+    confirmed to read as flat/bare next to), evenly spaced on a ring and
+    joined by DIRECTED arrows, each coloured by its own SOURCE node's
+    colour (so a dense ring's several overlapping bows stay traceable by
+    colour alone) - every edge (adjacent or not) bows along a circle
+    concentric with the ring, a real, confirmed UI/UX fix for the old
+    plain-rectangle-boxes-and-straight-lines look reading as visually flat
+    next to `cycle`'s own richer style. Covers the real, confirmed bug
+    classes reported: a
     non-adjacent chord's control point landing almost on top of the very
     node it was meant to curve around (fixed by following the ring's own
     circular shape at a constant safe radius instead of a fixed
@@ -11842,19 +12017,25 @@ class TestRadialFlowStyle:
             svg_bytes, width, _h = self._render(count, edges)
             text = svg_bytes.decode("utf-8")
             cx = width / 2
-            # Edge arcs are the ONLY <path> elements this kind draws (the
-            # guide ring is a <circle>, the key table below uses no path
-            # commands at all), so isolating to path `d` strings specifically
-            # - rather than every coordinate anywhere in the SVG, which
-            # picks up unrelated noise like the legend/key table below and
-            # makes two genuinely different arc geometries read as
-            # identical - measures exactly the thing this test is about.
-            # Exclude the arrowhead marker's own path (a tiny, fixed
-            # "M0,0 L10,5 L0,10 z" shape defined once regardless of edge
-            # geometry - its small coordinates would otherwise dominate
-            # this measurement) by keeping only paths built from cubic
-            # curves, which is exclusively how this kind draws an edge.
-            path_ds = [d for d in re.findall(r'<path d="([^"]+)"', text) if "C" in d]
+            # Edge arcs are the only GENUINE connector `<path>` elements
+            # this kind draws (the decorative hub petals - see
+            # `class="diagram-decoration"` - are also built from cubic `C`
+            # curves, same as a real edge, so they must be stripped out
+            # here first, not just filtered by command letter, or their
+            # own fixed-per-render-count geometry would get measured as if
+            # it were an edge's), so isolating to path `d` strings
+            # specifically - rather than every coordinate anywhere in the
+            # SVG, which picks up unrelated noise like the legend/key
+            # table below and makes two genuinely different arc geometries
+            # read as identical - measures exactly the thing this test is
+            # about. Exclude the arrowhead marker's own path (a tiny,
+            # fixed "M0,0 L10,5 L0,10 z" shape defined once regardless of
+            # edge geometry - its small coordinates would otherwise
+            # dominate this measurement) by keeping only paths built from
+            # cubic curves, which is exclusively how this kind draws an
+            # edge.
+            text_no_petals = re.sub(r'<g class="diagram-decoration">.*?</g>', "", text, flags=re.DOTALL)
+            path_ds = [d for d in re.findall(r'<path d="([^"]+)"', text_no_petals) if "C" in d]
             xs = [float(x) for d in path_ds for x in re.findall(r'[MLC]?([\d.]+),[\d.]+', d)]
             return max(abs(x - cx) for x in xs)
 
@@ -11863,6 +12044,35 @@ class TestRadialFlowStyle:
             [(i, (i + 1) % count) for i in range(count) if (i, (i + 1) % count) != (0, 1)] + [(0, 2)]
         )
         assert with_one_skip_offset > adjacent_only_offset
+
+    def test_petals_are_purely_decorative_and_never_misread_as_a_connector(self):
+        """Real, confirmed bug when petals were reintroduced: a petal's
+        own `<path>` legitimately starts at the hub's own centre point (by
+        construction, every petal's base is the hub) - `_edge_segments`
+        (app.services.diagram_render_qa) treats ANY `<path>` generically
+        as a candidate connector, so without the `class="diagram-
+        decoration"` exemption this registered as an "edge" landing right
+        on top of the hub node, a pure false positive (see
+        `_iter_excluding_icons`'s own docstring, the same fix already
+        applied to icon artwork)."""
+        svg_bytes, _w, _h = self._render(5, [(0, 2), (1, 2), (3, 2), (4, 2)])
+        text = svg_bytes.decode("utf-8")
+        assert text.count('class="diagram-decoration"') == 1
+        issues = validate_rendered_svg(svg_bytes, kind="radial_flow")
+        assert not any(i.kind == "edge_crosses_node" for i in issues), issues
+
+    def test_each_edge_is_coloured_by_its_own_source_node(self):
+        """Real, confirmed "which arrow came from where" readability
+        complaint on a dense ring where several bows overlap visually: an
+        edge from node 0 and an edge from node 2 must draw in two
+        DIFFERENT stroke colours (each matching its own source's own
+        circle colour), the same "trace a connector back to its source by
+        colour" fix `_layout_architecture_diagram` already applies."""
+        svg_bytes, _w, _h = self._render(4, [(0, 1), (2, 3)])
+        text = svg_bytes.decode("utf-8")
+        edge_paths = [d for d in re.findall(r'<path[^>]*stroke="([^"]+)"[^>]*marker-end', text)]
+        assert len(edge_paths) == 2
+        assert edge_paths[0] != edge_paths[1], edge_paths
 
 
 class TestChainStyle:
@@ -12065,6 +12275,47 @@ def test_swimlane_genuine_branch_gets_a_real_inline_badge_on_its_direct_line():
         assert len(touching) >= 2, f"expected >=2 line endpoints touching badge bbox at ({bx},{by}), found {len(touching)}"
 
 
+def test_swimlane_direct_branch_badge_leaves_a_genuinely_visible_connecting_stub():
+    """A real, confirmed regression of the "bead on a wire" fix above: an
+    ordinary (non-rail) row gap is only 24px, and a branch badge is 22px
+    tall, so a near-vertical direct edge between two adjacent rows (same
+    lane, next row) left only ~1px of real line on each side of the badge
+    once split - the badge then reads as floating with no visible
+    connector at all, right where a neighbouring box's own border happened
+    to sit at that same height ("In stock"/"Out of stock" looked like they
+    were sitting on top of a box rather than inline on their own arrow).
+    A first fix (widening that gap to 40px, matching the rail case) was
+    itself a real, confirmed regression of its own: this module's own
+    arrowhead marker is ~7px long on its own, so a 9px stub was almost
+    entirely consumed by the marker, leaving no real straight line visible
+    before the arrowhead - the arrow read as crammed right against the
+    badge rather than a clear, legible connector. Any diagram with a
+    genuine branch badge must widen that gap enough (60px) to leave a
+    stub long enough for the marker PLUS a clearly visible line before
+    it - not just a technically-non-zero sliver."""
+    nodes = [
+        DiagramNode(id="a", label="Check inventory", lane="Warehouse"),
+        DiagramNode(id="b", label="Ship order", lane="Warehouse"),
+        DiagramNode(id="c", label="Notify out of stock", lane="Customer"),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="b", label="In stock"),
+        DiagramEdge(source="a", target="c", label="Out of stock"),
+    ]
+    spec = DiagramSpec(kind="swimlane", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="swimlane") == []
+    text = svg_bytes.decode("utf-8")
+    lines = re.findall(r'<line x1="([-\d.]+)" y1="([-\d.]+)" x2="([-\d.]+)" y2="([-\d.]+)"', text)
+    assert len(lines) == 4, f"expected 2 branches x 2 segments each = 4 lines, found {len(lines)}"
+    for x1, y1, x2, y2 in lines:
+        length = math.hypot(float(x2) - float(x1), float(y2) - float(y1))
+        assert length >= 15.0, (
+            f"connecting segment ({x1},{y1})->({x2},{y2}) is only {length:.1f}px - "
+            "too short to show a clear line past the ~7px arrowhead marker"
+        )
+
+
 def test_swimlane_genuine_branch_gets_a_real_inline_badge_on_a_rerouted_connector():
     """Same Phase 4 rule, pinned for swimlane's OTHER connector shape: a
     same-lane skip edge that would otherwise run straight through an
@@ -12095,6 +12346,33 @@ def test_swimlane_genuine_branch_gets_a_real_inline_badge_on_a_rerouted_connecto
     assert len(badge_pills) == 2, f"expected both branches to get a real badge, found {len(badge_pills)}"
     assert "Validate card details → Charge card" not in text
     assert "Validate card details → Reject payment immediately" not in text
+    # A real, confirmed regression independent of the badge-vs-Key-table
+    # rule above: this source node ALSO has a direct (non-rerouted)
+    # sibling edge ("Valid", straight down to the very next row), which
+    # exits at exactly the source box's own centre x. The rerouted
+    # "Invalid" badge's own lead-in/badge/lead-out always travel
+    # RIGHTWARD toward the rail - if its exit point is offset to the LEFT
+    # of that centre, the badge's own horizontal span straddles the
+    # sibling's vertical path, reading as the badge sitting on top of the
+    # "Valid" arrow. The badge must sit entirely on one side of the
+    # source's own centreline.
+    box_match = re.search(
+        r'data-node-id="b"[^>]*>(?:<title>[^<]*</title>)?'
+        r'<rect class="diagram-box" x="([-\d.]+)" y="[-\d.]+" width="([\d.]+)"',
+        text,
+    )
+    assert box_match, "could not locate source node b's own box to compute its centre x"
+    source_cx = float(box_match.group(1)) + float(box_match.group(2)) / 2.0
+    invalid_idx = text.index(">Invalid<")
+    badge_rect_matches = list(
+        re.finditer(r'<rect x="([-\d.]+)" y="[-\d.]+" width="([\d.]+)" height="22\.0" rx="11\.0"', text[:invalid_idx])
+    )
+    assert badge_rect_matches, "could not locate the Invalid badge's own rect"
+    badge_x, badge_w = (float(g) for g in badge_rect_matches[-1].groups())
+    assert not (badge_x - 1.0 <= source_cx <= badge_x + badge_w + 1.0), (
+        f"'Invalid' badge (x={badge_x}..{badge_x + badge_w}) straddles source node's own centre "
+        f"x={source_cx} - reads as sitting on top of the sibling 'Valid' arrow"
+    )
 
 
 def test_swimlane_genuine_branch_gets_a_real_inline_badge_on_a_reciprocal_bow_curve():

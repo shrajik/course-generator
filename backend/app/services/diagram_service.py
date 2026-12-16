@@ -569,17 +569,26 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   with no real 2-axis structure is still `matrix` - just more nodes (up to
   9), which renders as a plain grid instead of an axis cross. Leave `edges`
   empty.
-- The brief has ONE clear central topic with several distinct branching
-  sub-ideas (a brainstorm, a topic broken into its main themes, each
-  theme standing on its own rather than being parts/properties of a single
-  whole) -> radial_mindmap. Put the central topic as the node with
-  `level: 0`; every branch is another node, `level: 1`. This differs from
-  concept_map: concept_map's edges each carry a precise relationship label
-  (a force, a cause, a flow) between the centre and ITS OWN surrounding
-  parts; radial_mindmap's branches are independent sub-topics in their own
-  right, connected to the centre with no relationship label needed - leave
-  `edges` empty unless a branch genuinely has its own child idea (then add
-  one edge, branch -> child, no label).
+- `radial_mindmap` is RESTRICTED - do NOT choose it for a fresh diagram,
+  even for one clear central topic with several distinct branching
+  sub-ideas (a brainstorm, a topic broken into its main themes). Real,
+  confirmed client feedback: its circles-around-a-hub look reads as
+  visually weaker next to the newer smart_art wheel styles (arrow_wheel,
+  fan_wheel, segment_wheel, flower_petal, pinwheel, wheel) built for
+  exactly this "several related things around a centre" shape. A
+  brainstorm/central-topic brief is NOT lost - it maps onto an already-
+  working kind instead:
+  * If every branch is independent, standing on its own rather than being
+    parts/properties of a single whole, with no sub-branch of its own ->
+    use smart_art instead (see its own bullet below). Leave `edges` empty;
+    the central theme belongs in the diagram's own title, not a drawn
+    centre node.
+  * If a branch genuinely has its OWN child idea(s) (a real sub-branch, not
+    just more detail text) -> use hierarchy instead (see its own bullet
+    above - set every node's `level` to its real depth from the root, 0 =
+    the central topic), which supports any depth cleanly.
+  Never reach for radial_mindmap as a third option - one of the two
+  replacements above always applies.
 - The brief is specifically about what two or three things SHARE versus
   what's unique to each of them (overlapping categories, a Venn-style
   "things common to both X and Y" comparison) -> venn. Produce exactly 2 or
@@ -2563,6 +2572,11 @@ class DiagramService:
         # flow_network (real directed edges matter) or smart_art (they
         # don't), same combined-retry mechanism.
         needs_radial_flow_restriction = spec.normalised_kind() == "radial_flow"
+        # `radial_mindmap` is restricted the identical way, for the
+        # identical reason (see DIAGRAM_SYSTEM's own restriction bullet) -
+        # steered to hierarchy (a branch genuinely has its own children) or
+        # smart_art (it doesn't), same combined-retry mechanism.
+        needs_radial_mindmap_restriction = spec.normalised_kind() == "radial_mindmap"
         # A bounded procedure needs exactly one Start and one shared End -
         # a real, confirmed case: a spec with three separate terminal nodes
         # (Close, Escalate, Keep Task) none of which pointed at a single
@@ -2609,6 +2623,7 @@ class DiagramService:
             or needs_kind_correction or connectivity_issues or needs_density_retry
             or complexity_mismatch or usability_gap_feedback or dfd_branching_issue
             or needs_swimlane_restriction or needs_radial_flow_restriction
+            or needs_radial_mindmap_restriction
         ):
             feedback_parts: list[str] = []
             retry_kind_hint = spec.normalised_kind()
@@ -2700,6 +2715,17 @@ class DiagramService:
                 )
                 if not needs_kind_correction:
                     retry_kind_hint = "flow_network"
+            if needs_radial_mindmap_restriction:
+                feedback_parts.append(
+                    "You produced a 'radial_mindmap' diagram, but radial_mindmap is restricted - "
+                    "it is not an available choice (see the system prompt's own reasoning). If a "
+                    "branch genuinely has its own child idea(s), use hierarchy instead (set every "
+                    "node's level to its real depth from the root). If every branch is independent "
+                    "with no sub-branch of its own, use smart_art instead, leaving edges empty and "
+                    "the central theme in the diagram's own title rather than a drawn centre node."
+                )
+                if not needs_kind_correction:
+                    retry_kind_hint = "smart_art"
             if connectivity_issues:
                 feedback_parts.append(
                     "The rendered flowchart had structural problems: " + "; ".join(connectivity_issues) + ". "
@@ -2756,6 +2782,7 @@ class DiagramService:
                     (not needs_kind_correction or not _kind_conflicts(kind_hint, corrected_kind))
                     and (not needs_swimlane_restriction or corrected_kind != "swimlane")
                     and (not needs_radial_flow_restriction or corrected_kind != "radial_flow")
+                    and (not needs_radial_mindmap_restriction or corrected_kind != "radial_mindmap")
                 )
                 if (
                     allow_kind_switch_for_size

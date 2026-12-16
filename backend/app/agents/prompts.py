@@ -1153,12 +1153,15 @@ How to produce blocks:
     urgency vs. importance, a SWOT-style grid, a priority matrix) - a
     classification into more than 4 groups with no real 2-axis structure
     also fits here (renders as a plain grid instead).
-  * `diagram_kind: radial_mindmap` for ONE central topic with several
-    independent branching sub-ideas (a brainstorm, a topic broken into its
-    main themes) - distinct from `concept_map`, whose edges each name a
-    precise relationship between the centre and its parts; a mind map's
-    branches don't need a relationship label, just the branching structure
-    itself.
+  * `radial_mindmap` is RESTRICTED - never choose it, even for ONE central
+    topic with several independent branching sub-ideas (a brainstorm, a
+    topic broken into its main themes; see DIAGRAM_SYSTEM's own reasoning).
+    Use `hierarchy` instead if any branch genuinely has its own child
+    idea(s) (set every node's `level` to its real depth from the root), or
+    `smart_art` instead if every branch stands on its own with no
+    sub-branch (leave `edges` empty, put the central theme in the
+    diagram's own title). Distinct from `concept_map`, whose edges each
+    name a precise relationship between the centre and its parts.
   * `diagram_kind: venn` when the content is specifically about what two,
     three or four things SHARE versus what's unique to each (overlapping
     categories) - at 4, a symmetric four-circle "flower" overlap.
@@ -1181,8 +1184,10 @@ How to produce blocks:
     which is a branching parent/child tree, not a single nested sequence.
   * `diagram_kind: network_mesh` when many things genuinely connect to
     many others, not one central hub (a microservice topology, a social/
-    organisational network) - not `radial_mindmap`, which is one hub with
-    independent spokes that don't connect to each other.
+    organisational network) - not `radial_mindmap` (restricted; it would
+    have been one hub with independent spokes that don't connect to each
+    other) - use `smart_art`/`hierarchy` instead for that shape, per
+    `radial_mindmap`'s own restricted bullet above.
   * `diagram_kind: flow_network` for a process/data flow that genuinely
     BRANCHES, MERGES, or LOOPS BACK - not a single-file chain
     (`data_flow_diagram`/`flow_chart`/`process`), not naturally grouped
@@ -1232,9 +1237,9 @@ How to produce blocks:
     `value_pct` to that exact number, never invent one.
   * `diagram_kind: orbit_diagram` for ONE central concept with items at
     DIFFERENT, MEANINGFUL DISTANCES or tiers from it (layers of the
-    atmosphere, concentric rings of influence) - distinct from
-    `radial_mindmap`, whose branches are all equally independent with no
-    distance meaning.
+    atmosphere, concentric rings of influence) - distinct from the
+    restricted `radial_mindmap` shape (branches all equally independent
+    with no distance meaning), which maps to `smart_art` instead.
   * `diagram_kind: bridge_process` for a short sequence explicitly framed
     as CROSSING from one state to another (a migration, a transformation
     journey with a clear before/after framing). Keep this to at most 5
@@ -1245,8 +1250,9 @@ How to produce blocks:
     have no inherent order.
   * `diagram_kind: flower_petal` for ONE central theme with several
     related sub-topics orbiting it, when a softer, more decorative
-    presentation suits the content better than `radial_mindmap`'s plain
-    spokes (core values around a mission, themes radiating from one idea).
+    presentation suits the content (core values around a mission, themes
+    radiating from one idea) - this is the right choice for that shape,
+    not the restricted `radial_mindmap`.
   * `diagram_kind: hourglass_diagram` when the content weighs TWO OPPOSING
     FRAMINGS where EACH SIDE has its own internal layers worth showing as
     a stack (cost broken into several cost types vs. value broken into
@@ -1462,9 +1468,10 @@ How to produce blocks:
   tell which one was B, the surface normal, or the sign convention).
 - Set `diagram_kind` whenever you can tell which shape fits (flow_chart,
   process, cycle, concept_map, hierarchy, comparison, smart_art,
-  data_flow_diagram, er_diagram, sequence_diagram (NEVER swimlane or
-  radial_flow, both restricted - see DIAGRAM_SYSTEM's own reasoning), pyramid, funnel, honeycomb,
-  puzzle_pieces, gears_process, matrix, radial_mindmap, venn,
+  data_flow_diagram, er_diagram, sequence_diagram (NEVER swimlane,
+  radial_flow or radial_mindmap, all three restricted - see DIAGRAM_
+  SYSTEM's own reasoning), pyramid, funnel, honeycomb,
+  puzzle_pieces, gears_process, matrix, venn,
   chevron_process, timeline, staircase_process, balance_comparison,
   nested_circles, network_mesh, flow_network, decision_tree,
   fishbone, layered_diagram,

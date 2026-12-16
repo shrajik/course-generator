@@ -231,8 +231,18 @@ def _parse_points(raw: str) -> list[tuple[float, float]]:
 def _iter_excluding_icons(el: ET.Element):
     """Like `el.iter()`, but never descends into a `class="diagram-icon"`
     group - see `_edge_segments`'s own docstring on why icon artwork must
-    never be read as this module's "edge"/"node" geometry."""
-    if "diagram-icon" in (el.get("class") or "").split():
+    never be read as this module's "edge"/"node" geometry. Also skips
+    `class="diagram-decoration"` for the identical reason: a purely
+    decorative background shape (e.g. `_layout_radial_flow`'s own soft
+    petal wedges behind each node) is built from a `<path>`, exactly like
+    a real connector, and `_edge_segments` cannot otherwise tell the two
+    apart - without this, a petal's own base point (the hub centre every
+    petal legitimately starts from, by construction) is misread as an
+    "edge" landing right on top of the hub node, a structurally identical
+    false positive to the icon-coordinate one this function already
+    fixes."""
+    classes = (el.get("class") or "").split()
+    if "diagram-icon" in classes or "diagram-decoration" in classes:
         return
     yield el
     for child in el:

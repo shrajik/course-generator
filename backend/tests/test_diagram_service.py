@@ -711,7 +711,7 @@ async def test_cited_source_titles_reach_evaluate_content_unchanged(monkeypatch)
 # out of sync with a future edit to DIAGRAM_SYSTEM.
 # ---------------------------------------------------------------------------
 
-_NO_OWN_BULLET = {"schematic", "concept_experience", "swimlane", "radial_flow"}
+_NO_OWN_BULLET = {"schematic", "concept_experience", "swimlane", "radial_flow", "radial_mindmap"}
 _ALIASED_KINDS = {"conceptual": "concept_map"}
 
 

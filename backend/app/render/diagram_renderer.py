@@ -2290,6 +2290,218 @@ def _layout_smart_art_pinwheel(
     return elements, content_h
 
 
+_ARROW_RING_HUB_R = 95.0
+_ARROW_RING_OUTER_R = 210.0
+_ARROW_RING_SKEW_FRACTION = 0.3
+_ARROW_RING_SKEW_MAX_DEG = 16.0
+_ARROW_RING_CAPTION_GAP = 30.0
+_ARROW_RING_LABEL_SIZE = 17.0
+_ARROW_RING_DETAIL_SIZE = 15.0
+_ARROW_RING_MIN_ROW_H = 64.0
+_ARROW_RING_ICON_R = 17.0
+# Same real, confirmed bug fix `_PINWHEEL_LEADER_GAP` documents - clears a
+# full glyph's worth of whitespace between the leader line's landing point
+# and the caption text's own edge.
+_ARROW_RING_LEADER_GAP = 6.0
+
+
+def _arrow_ring_blade_path(
+    cx: float, cy: float, r_inner: float, r_outer: float, start_deg: float, end_deg: float, skew_deg: float,
+) -> str:
+    """One thick ring "blade" whose radial dividers are SKEWED by
+    `skew_deg` between the inner and outer arc (unlike `_donut_wedge_path`'s
+    own plain radial spoke) - every blade visually leans in the direction
+    of rotation, reading as an arrow pointing toward the next blade: the
+    real "circular arrow process"/"segmented cycle" SmartArt look. Adjoining
+    blades still tile with zero gap/overlap: this blade's end-side divider
+    (outer point at `end_deg`, inner point at `end_deg - skew_deg`) is, by
+    construction, the exact same two points as the NEXT blade's start-side
+    divider (outer point at its own `start_deg` == this blade's `end_deg`,
+    inner point at `start_deg - skew_deg` == this blade's `end_deg -
+    skew_deg`) - the same shared-boundary reasoning `_donut_wedge_path`'s
+    own arc pair already relies on."""
+    sweep = end_deg - start_deg
+    large_arc = 1 if abs(sweep) > 180 else 0
+    start_outer = _polar(cx, cy, r_outer, start_deg)
+    end_outer = _polar(cx, cy, r_outer, end_deg)
+    end_inner = _polar(cx, cy, r_inner, end_deg - skew_deg)
+    start_inner = _polar(cx, cy, r_inner, start_deg - skew_deg)
+    return (
+        f"M{start_outer[0]:.2f},{start_outer[1]:.2f} "
+        f"A{r_outer:.2f},{r_outer:.2f} 0 {large_arc} 1 {end_outer[0]:.2f},{end_outer[1]:.2f} "
+        f"L{end_inner[0]:.2f},{end_inner[1]:.2f} "
+        f"A{r_inner:.2f},{r_inner:.2f} 0 {large_arc} 0 {start_inner[0]:.2f},{start_inner[1]:.2f} Z"
+    )
+
+
+def _layout_smart_art_arrow_ring(
+    nodes: list[DiagramNode], *, theme: TemplateTheme, top: float,
+) -> tuple[list[str], float]:
+    """A hub circle ("N STEPS") surrounded by one thick, rotationally-
+    skewed ring "blade" per item (see `_arrow_ring_blade_path`), each
+    blade carrying its own white icon + big white ordinal number stacked
+    INSIDE the coloured band (unlike `_layout_smart_art_pinwheel`'s own
+    externally-badged number, and unlike `_layout_smart_art_arrow_wheel`'s
+    own captions drawn INSIDE the wedge), with heading + paragraph captions
+    OUTSIDE in two independent vertical stacks either side (left for
+    blades whose own outer-edge midpoint falls left of centre, right for
+    the rest) joined by a fanned-out leader line - a real "circular arrow
+    process"/"segmented cycle" SmartArt look: a near-complete coloured
+    ring, visually distinct from every other smart_art style (see this
+    kind's own style-rotation comment on `_smart_art_style`). Built on the
+    exact same proven-safe caption/leader-line architecture
+    `_layout_smart_art_pinwheel` already uses (including sorting each
+    side's rows by real vertical position, not raw wedge-index order, and
+    the same "small gap + dot" leader-line-landing convention - see that
+    function's own docstring for the bugs both fix), swapping only the
+    blade shape, its internal icon+number placement, and its external
+    reference point (each blade's own outer-edge midpoint, not a pointed
+    tip) for a genuinely different, more "ring-like" look.
+
+    The blades are deliberately bare decoration (no `diagram-box` class -
+    every blade's own inner boundary is a true arc, the same reason
+    `_layout_smart_art_pinwheel`'s own blades need this). Each item's real
+    hit-box is instead its own non-overlapping caption row within its own
+    side's stack, exactly as `_layout_smart_art_pinwheel` already does."""
+    count = len(nodes)
+    if count == 0:
+        return [], 0.0
+
+    label_size = _scaled_font_size(_ARROW_RING_LABEL_SIZE)
+    detail_size = _scaled_font_size(_ARROW_RING_DETAIL_SIZE)
+    cx = CANVAS_WIDTH / 2
+    caption_w = max(cx - _ARROW_RING_OUTER_R - MARGIN - _ARROW_RING_CAPTION_GAP, 140.0)
+    wrap_w = caption_w - 16.0
+    sweep = 360.0 / count
+    skew_deg = min(sweep * _ARROW_RING_SKEW_FRACTION, _ARROW_RING_SKEW_MAX_DEG)
+
+    sides: list[str] = []
+    ref_point: list[tuple[float, float]] = []
+    item_lines: list[tuple[list[str], list[str]]] = []
+    item_text_h: list[float] = []
+    for index, node in enumerate(nodes):
+        start = index * sweep
+        mid_deg = start + sweep / 2.0
+        rx, ry = _polar(0.0, 0.0, _ARROW_RING_OUTER_R, mid_deg)
+        ref_point.append((rx, ry))
+        sides.append("right" if rx >= 0 else "left")
+        label_lines = _wrap(node.label, font_size=label_size, width=wrap_w, max_lines=999, bold=True) or ["—"]
+        detail_lines = _wrap(node.detail, font_size=detail_size, width=wrap_w, max_lines=999)
+        text_h = len(label_lines) * label_size * LINE_HEIGHT
+        if detail_lines:
+            text_h += 6.0 + len(detail_lines) * detail_size * LINE_HEIGHT
+        item_lines.append((label_lines, detail_lines))
+        item_text_h.append(text_h)
+
+    row_h = max(_ARROW_RING_MIN_ROW_H, max(item_text_h, default=0.0) + 24.0)
+    left_count = sides.count("left")
+    right_count = sides.count("right")
+    content_h = max(left_count * row_h, right_count * row_h, 2 * _ARROW_RING_OUTER_R)
+    circle_cy = top + content_h / 2
+    rows_top = {
+        "left": top + (content_h - left_count * row_h) / 2,
+        "right": top + (content_h - right_count * row_h) / 2,
+    }
+    # Same "sort by real vertical position, not raw index" fix
+    # `_layout_smart_art_pinwheel`'s own docstring documents - required
+    # here for the identical reason.
+    row_index_for: dict[int, int] = {}
+    for side in ("left", "right"):
+        side_indices = [i for i in range(count) if sides[i] == side]
+        side_indices.sort(key=lambda i: ref_point[i][1])
+        for row_index, node_index in enumerate(side_indices):
+            row_index_for[node_index] = row_index
+
+    elements: list[str] = []
+    for index, node in enumerate(nodes):
+        start, end = index * sweep, (index + 1) * sweep
+        mid_deg = (start + end) / 2.0
+        fill, stroke = _cycling_color_bold(node, theme, index)
+        path = _arrow_ring_blade_path(cx, circle_cy, _ARROW_RING_HUB_R, _ARROW_RING_OUTER_R, start, end, skew_deg)
+        elements.append(f'<path d="{path}" fill="{fill}" stroke="{theme.surface_color}" stroke-width="2"/>')
+
+        thickness = _ARROW_RING_OUTER_R - _ARROW_RING_HUB_R
+        icon_cx, icon_cy = _polar(cx, circle_cy, _ARROW_RING_HUB_R + thickness * 0.70, mid_deg)
+        number_cx, number_cy = _polar(cx, circle_cy, _ARROW_RING_HUB_R + thickness * 0.30, mid_deg)
+        icon_svg = _draw_icon(node.icon, cx=icon_cx, cy=icon_cy, r=_ARROW_RING_ICON_R, color="#ffffff")
+        if icon_svg:
+            elements.append(icon_svg)
+        elements.append(
+            f'<text x="{number_cx:.1f}" y="{number_cy + 8.0:.1f}" font-size="24" font-weight="800" '
+            f'fill="#ffffff" text-anchor="middle" font-family="{escape(theme.font_family)}">{index + 1}</text>'
+        )
+
+        side = sides[index]
+        row_index = row_index_for[index]
+        row_y = rows_top[side] + row_index * row_h
+        row_cy = row_y + row_h / 2
+        label_lines, detail_lines = item_lines[index]
+        own_text_h = item_text_h[index]
+        tooltip = node.label.strip()
+        if node.detail.strip():
+            tooltip = f"{tooltip} — {node.detail.strip()}"
+        parts = [f"<title>{escape(tooltip)}</title>"]
+        if side == "left":
+            caption_x_end = cx - _ARROW_RING_OUTER_R - _ARROW_RING_CAPTION_GAP
+            caption_x_start = caption_x_end - caption_w
+            anchor = "end"
+            text_x = caption_x_end
+        else:
+            caption_x_start = cx + _ARROW_RING_OUTER_R + _ARROW_RING_CAPTION_GAP
+            anchor = "start"
+            text_x = caption_x_start
+        # Same right-edge box-widening fix `_layout_smart_art_pinwheel`'s
+        # own docstring explains in full, required for the identical
+        # reason.
+        box_right = caption_x_end + BOX_PADDING if side == "left" else caption_x_start + caption_w
+        parts.append(
+            f'<rect class="diagram-box" x="{caption_x_start:.1f}" y="{row_y + 1.0:.1f}" width="{box_right - caption_x_start:.1f}" '
+            f'height="{row_h - 2.0:.1f}" fill="{theme.surface_color}" opacity="0"/>'
+        )
+        ref_x, ref_y = ref_point[index]
+        edge_x, edge_y = ref_x + cx, ref_y + circle_cy
+        leader_x = (
+            caption_x_end + _ARROW_RING_LEADER_GAP if side == "left" else caption_x_start - _ARROW_RING_LEADER_GAP
+        )
+        parts.append(
+            f'<line class="diagram-icon" x1="{edge_x:.1f}" y1="{edge_y:.1f}" x2="{leader_x:.1f}" y2="{row_cy:.1f}" '
+            f'stroke="{stroke}" stroke-width="1.5"/>'
+        )
+        parts.append(f'<circle class="diagram-icon" cx="{leader_x:.1f}" cy="{row_cy:.1f}" r="3" fill="{stroke}"/>')
+        text_top = row_cy - own_text_h / 2
+        label_svg, label_h = _text(
+            text_x, text_top + label_size * 0.85, label_lines, font_size=label_size, weight=700,
+            color=stroke, font_family=theme.font_family, anchor=anchor,
+        )
+        parts.append(label_svg)
+        if detail_lines:
+            detail_svg, _ = _text(
+                text_x, text_top + label_h + 6.0 + detail_size * 0.85, detail_lines, font_size=detail_size,
+                weight=400, color=theme.muted_color, font_family=theme.font_family, anchor=anchor,
+            )
+            parts.append(detail_svg)
+        elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
+
+    hub_lines = [f"{count}", "STEPS"]
+    hub_svg = (
+        f'<circle cx="{cx:.1f}" cy="{circle_cy:.1f}" r="{_ARROW_RING_HUB_R:.1f}" fill="{theme.text_color}" '
+        f'filter="url(#{_SHADOW_FILTER_ID})"/>'
+    )
+    hub_text, _ = _text(
+        cx, circle_cy - 4.0, hub_lines[:1], font_size=26.0, weight=800,
+        color="#ffffff", font_family=theme.font_family,
+    )
+    hub_sub, _ = _text(
+        cx, circle_cy + 22.0, hub_lines[1:], font_size=13.0, weight=700,
+        color="#ffffff", font_family=theme.font_family,
+    )
+    elements.append(hub_svg)
+    elements.append(hub_text)
+    elements.append(hub_sub)
+
+    return elements, content_h
+
+
 _ARROW_WHEEL_HUB_R = 100.0
 _ARROW_WHEEL_OUTER_R = 425.0  # canvas-constrained: CANVAS_WIDTH/2 - a hair of margin
 _ARROW_WHEEL_LABEL_SIZE = 20.0
@@ -3119,6 +3331,7 @@ def _smart_art_eligible_styles(node_count: int) -> list[str]:
         styles.append("converging_radial")
     if node_count <= 8:
         styles.append("pinwheel")
+        styles.append("arrow_ring")
     return styles
 
 
@@ -3128,9 +3341,10 @@ def _smart_art_style(spec_key: str, *, node_count: int, override: str = "") -> s
     (`_layout_smart_art_circles`), "pipes" (`_layout_smart_art_pipes`),
     "wheel" (`_layout_smart_art_wheel`), "target" (`_layout_smart_art_
     target`), "cluster" (`_layout_smart_art_cluster`), "pinwheel"
-    (`_layout_smart_art_pinwheel`), "arrow_wheel" (`_layout_smart_art_
-    arrow_wheel`), "segment_wheel" (`_layout_smart_art_segment_wheel`),
-    "fan_wheel" (`_layout_smart_art_fan_wheel`) or "converging_radial"
+    (`_layout_smart_art_pinwheel`), "arrow_ring" (`_layout_smart_art_
+    arrow_ring`), "arrow_wheel" (`_layout_smart_art_arrow_wheel`),
+    "segment_wheel" (`_layout_smart_art_segment_wheel`), "fan_wheel"
+    (`_layout_smart_art_fan_wheel`) or "converging_radial"
     (`_layout_smart_art_converging_radial`) for a `smart_art` diagram.
     `override` (course-level
     style-diversity fix - see app.services.diagram_style_diversity's own
@@ -4508,6 +4722,17 @@ def _layout_swimlane(
         if node.id:
             rows_grouped.setdefault(rows[node.id], []).append(node)
 
+    # Computed here, before any row is placed, since whether a branch badge
+    # exists at all depends only on `nodes`/`edges` structure, never on
+    # positions - unlike `_needs_rail` below, which genuinely does need
+    # positions first. A node with 2+ outgoing edges is a genuine branch
+    # (same rule every other branching kind in this module uses - see
+    # `branch_sources`'s own fuller docstring further down, which reuses
+    # this same set rather than recomputing it).
+    _, _swimlane_out_edges_early = _flow_degrees(nodes, edges)
+    branch_sources = {nid for nid, lst in _swimlane_out_edges_early.items() if len(lst) > 1}
+    has_any_branch_badge = any(e.label.strip() and e.source in branch_sources for e in edges)
+
     def _place(reserve_rail: bool) -> tuple[
         dict[str, float], float, dict[str, tuple[float, float, float, float]], list[str],
         dict[int, tuple[float, float]], float,
@@ -4555,7 +4780,29 @@ def _layout_swimlane(
             # swimlane with several back-edges converging on the same gap
             # all landing on its exact literal midpoint). Every ordinary
             # swimlane's spacing stays exactly as before.
-            y += row_height + (40.0 if reserve_rail else 24.0)
+            # A wider still 60px gap is needed whenever this diagram has
+            # ANY genuine branch badge, even with no rail in play: a badge
+            # is 22px tall, and the ordinary 24px gap leaves only ~1px of
+            # real line on each side of it for a same-row-adjacent, near-
+            # vertical direct edge - a real, confirmed case ("In stock"/
+            # "Out of stock" badges reading as floating, with no visible
+            # connecting line, right where a box's own top border happened
+            # to sit at the same height). The FIRST fix for this (widening
+            # to the same 40px already used when a rail is reserved) was
+            # itself a real, confirmed regression of its own: the arrowhead
+            # marker this module's own `marker-end` draws is ~7px long on
+            # its own, so a 9px stub (half of 40, minus the badge) is
+            # almost entirely consumed by the marker itself, leaving no
+            # real straight line visible before the arrowhead - the arrow
+            # reads as crammed right against the badge rather than a clear,
+            # legible connector (confirmed: "In stock"'s own arrowhead into
+            # "Ship order" was barely distinguishable from the badge's own
+            # edge). 60px leaves a genuine ~19px stub on each side - enough
+            # for the marker PLUS a clearly visible line before it, the
+            # same generous-spacing philosophy `_layout_flow_network`'s own
+            # `_FLOW_NETWORK_ROW_GAP` (70px) already uses for this same
+            # "bead on a wire" badge integration.
+            y += row_height + (60.0 if has_any_branch_badge else (40.0 if reserve_rail else 24.0))
         return lane_x, lane_w, positions, node_elements, row_bounds, y
 
     def _needs_rail(positions: dict[str, tuple[float, float, float, float]]) -> bool:
@@ -4691,9 +4938,8 @@ def _layout_swimlane(
     # (see key_entries' own docstring just below for that original fix,
     # which this extends rather than replaces: a node with only ONE
     # outgoing edge still isn't a "branch", so its label still goes there
-    # unchanged).
-    _, _swimlane_out_edges = _flow_degrees(nodes, edges)
-    branch_sources = {nid for nid, lst in _swimlane_out_edges.items() if len(lst) > 1}
+    # unchanged). `branch_sources` itself was already computed above (see
+    # `has_any_branch_badge`'s own docstring), before any row was placed.
     # Diagram-correctness audit: edge labels used to be drawn directly
     # beside each connector - a real, confirmed complaint (several labels,
     # e.g. two separate "Identity events" edges both converging on the same
@@ -4772,7 +5018,24 @@ def _layout_swimlane(
             forward = target_row >= source_row
             max_offset = min(a[2], b[2]) / 2 - 15.0
             offset = _reroute_offset(max_offset)
-            sx = a[0] + offset
+            # A badged reroute's own lead-in/badge/lead-out always travels
+            # monotonically RIGHTWARD from its exit point toward `rail_x`
+            # (the rail baseline sits past every lane, to the right) -
+            # there is never any benefit to exiting LEFT of the source
+            # box's own centre first, and doing so is actively harmful: any
+            # ordinary DIRECT sibling edge from this same source typically
+            # exits at exactly that centre x (`a[0]`) on its way straight
+            # down to the next row, so a negative offset makes this
+            # reroute's own rightward-travelling lead-in horizontal run (and
+            # the badge itself) straddle that sibling's vertical path at the
+            # shared gap height - a real, confirmed case ("Validate card
+            # details" -> "Invalid" badge reads as sitting on top of the
+            # direct "Validate card details" -> "Charge card" arrow).
+            # Forcing a non-negative exit offset keeps the whole badged run
+            # entirely on one side of the source's own centreline, clear of
+            # any sibling that descends straight through it.
+            exit_offset = abs(offset) if has_branch_badge else offset
+            sx = a[0] + exit_offset
             sy = a[1] + (a[3] / 2 if forward else -a[3] / 2)
             tx = b[0] + offset
             # The exit offset above only guarantees THIS reroute's own stub
@@ -12734,18 +12997,57 @@ def _layout_radial_mindmap(
     lines at all ("parts/properties of X", shown by proximity/colour only -
     see its own docstring); a mind map's whole point IS the visible
     branching structure, so every branch is connected to the centre by a
-    real line. Two levels deep in this first pass: the centre (the node
-    with `level == 0`, or `nodes[0]`) and its direct branches (every other
-    node) - a branch's own further `edges` to a child node are deliberately
-    not drawn as a third ring here (documented simplification, not silently
-    dropped); that child node still appears, as a flat spoke off the
-    centre, so no content is ever lost, just not yet nested visually.
-    Canvas grows to fit (like _layout_cycle/_layout_concept_wheel) rather
-    than capping branch spacing, so a dense mind map never crowds."""
+    real line. Two levels deep (the centre, its direct ring-1 branches, and
+    each branch's own ring-2 sub-branches - this kind's own schema
+    docstring, DiagramNode.level's radial_mindmap paragraph, explicitly
+    promises exactly this: "a branch's own children, if any, connect to IT,
+    same as hierarchy"): a real, confirmed content-correctness bug this
+    function used to have was ignoring that promise entirely and drawing
+    EVERY non-centre node as a flat ring-1 spoke straight off the centre,
+    however deep its real parent chain in `edges` actually went - a
+    "Research" -> "Market analysis" sub-topic rendered connected directly
+    to the hub by its own arrow, reading as a sibling of "Research" rather
+    than a child of it (wrong structure, not just a wrong arrow). Any
+    chain deeper than 2 levels (3+, not promised by this kind's own
+    docstring) still loses no content - it flattens onto its nearest
+    ring-1 ancestor rather than being dropped. Canvas grows to fit (like
+    _layout_cycle/_layout_concept_wheel) rather than capping branch
+    spacing, so a dense mind map never crowds."""
     if not nodes:
         return [], CANVAS_WIDTH, 0.0
     center = next((n for n in nodes if n.level == 0), nodes[0])
-    branches = [n for n in nodes if n is not center]
+    by_id = {n.id: n for n in nodes if n.id}
+    parent_of: dict[str, str] = {e.target: e.source for e in edges if e.target and e.source}
+
+    def _ring1_anchor(node_id: str) -> str:
+        current = node_id
+        for _ in range(len(nodes) + 1):
+            parent = parent_of.get(current)
+            if parent is None or parent == center.id or parent not in by_id:
+                return current
+            current = parent
+        return current
+
+    ring1: list[DiagramNode] = []
+    ring2_of: dict[str, list[DiagramNode]] = {}
+    for n in nodes:
+        if n is center:
+            continue
+        anchor_id = _ring1_anchor(n.id) if n.id else n.id
+        if not n.id or anchor_id == n.id:
+            ring1.append(n)
+        else:
+            ring2_of.setdefault(anchor_id, []).append(n)
+    # A ring-2 entry whose own "anchor" id never actually landed in ring1
+    # (e.g. a chain that bottoms out at a node id not present in `nodes` at
+    # all) still can't be silently dropped - promote it to its own flat
+    # ring-1 branch instead, the same safe fallback every node without a
+    # resolvable parent chain already gets.
+    ring1_ids = {n.id for n in ring1 if n.id}
+    for ghost_id in [k for k in ring2_of if k not in ring1_ids]:
+        ring1.extend(ring2_of.pop(ghost_id))
+
+    branches = ring1
     branch_count = len(branches)
 
     def _has_icon(node: DiagramNode) -> bool:
@@ -12773,6 +13075,15 @@ def _layout_radial_mindmap(
         for b in branches
     ]
     max_branch_r = max((r for _, r in branch_sizings), default=0.0)
+    # Ring-2 (a branch's own children): smaller than a ring-1 branch - read
+    # as a visibly SUBORDINATE level, the same size-signals-hierarchy
+    # convention `hierarchy`'s own depth-based sizing already uses.
+    sub_sizings_of: dict[str, list[tuple[list[str], float]]] = {
+        bid: [_circle_node_size(s.label, min_radius=48.0 + (18.0 if _has_icon(s) else 0.0), font_size=12.0) for s in subs]
+        for bid, subs in ring2_of.items()
+    }
+    max_sub_r = max((r for sizings in sub_sizings_of.values() for _, r in sizings), default=0.0)
+    has_ring2 = bool(ring2_of)
 
     # Same chord-length "keep neighbours from touching" math
     # _layout_ring_process/_layout_concept_wheel already use for their own
@@ -12814,14 +13125,97 @@ def _layout_radial_mindmap(
     dx, dy = 1 - math.cos(2 * half_angle), -math.sin(2 * half_angle)
     chebyshev = max(abs(dx), abs(dy))
     bbox_safety_ratio = math.hypot(dx, dy) / chebyshev if chebyshev > 1e-9 else 1.0
+    # A branch's own angular "slot" (computed here, before `r1`, since it
+    # only needs `branch_count`) bounds how far its ring-2 children may fan
+    # out around it - see the per-branch placement loop below for the
+    # actual fan. A branch with 2+ children fanned out this wide reaches
+    # well past its own circle in the TANGENTIAL direction too (toward its
+    # neighbours, not just further from the centre) - a real, confirmed
+    # bug the plain per-branch `max_branch_r` below never accounted for:
+    # two adjacent ring-1 branches, each fanning 2-3 children of their own,
+    # measured comfortably far apart centre-to-centre while their own
+    # FANNED CHILDREN still landed on top of each other, because the
+    # existing chord-clearance formula only ever reasoned about a branch's
+    # own bare circle, never the much wider "flower" shape a fanned branch
+    # actually occupies. `effective_branch_r` below is that flower's own
+    # worst-case half-width - the same radius fed into the SAME formula.
+    slot_width = (2 * math.pi / branch_count) if branch_count >= 1 else (2 * math.pi)
+    max_fan = min(slot_width * 0.82, math.radians(100.0))
+
+    def _branch_fan_geometry(branch_r: float, sub_count: int, sub_r_max: float) -> tuple[float, float, float]:
+        """Where a branch's own ring-2 children sit: `(local_r2, spread,
+        step)` - the shared radius every one of this branch's children is
+        placed on, the total angular width they fan across, and the angle
+        between adjacent ones. Returns `(0.0, 0.0, 0.0)` for `sub_count<=1`
+        (a lone child sits directly on the branch's own outward ray - see
+        the placement loop below). A REAL, CONFIRMED bug the first version
+        of this had: capping `spread` at `max_fan` and then shrinking
+        `step` to fit (`step = min(spread, max_fan) / (sub_count - 1)`)
+        made several-sibling fans land CLOSER together than the no-overlap
+        chord distance required, once `max_fan` was narrower than the
+        comfortable spread a wide branch's own children naturally need
+        (confirmed: a 4-branch mind map where two branches each fanned 2-3
+        children of their own - their OWN siblings, not a neighbouring
+        branch's - landed on top of each other). The fix: `spread` never
+        shrinks the STEP below the safe minimum - when the angular window
+        is tight, `local_r2` grows instead (push the whole fan further
+        from the branch), never crams siblings closer together."""
+        if sub_count <= 1:
+            return 0.0, 0.0, 0.0
+        local_r2 = branch_r + sub_r_max + 30.0
+        chord_needed = 2 * sub_r_max + 16.0
+        natural_step = 2 * math.asin(min(1.0, chord_needed / (2 * local_r2)))
+        natural_spread = (sub_count - 1) * natural_step
+        if natural_spread <= max_fan:
+            return local_r2, natural_spread, natural_step
+        step = max_fan / (sub_count - 1)
+        half_step = step / 2.0
+        if half_step > 1e-6:
+            local_r2 = max(local_r2, chord_needed / (2 * math.sin(half_step)))
+        return local_r2, max_fan, step
+
+    def _effective_branch_r(branch_r: float, sub_count: int, sub_r_max: float) -> float:
+        # A lone child sits directly on the branch's own outward ray - it
+        # needs no extra TANGENTIAL clearance from a neighbouring branch at
+        # all (see `_branch_fan_geometry`'s own docstring); its extra
+        # RADIAL reach is accounted for separately, by `ring2_reach` below.
+        if sub_count <= 1:
+            return branch_r
+        local_r2, spread, _step = _branch_fan_geometry(branch_r, sub_count, sub_r_max)
+        return branch_r + local_r2 * math.sin(spread / 2.0) + sub_r_max
+
+    branch_sub_counts = [len(ring2_of.get(b.id, [])) for b in branches]
+    branch_sub_r_maxes = [
+        max((sr for _, sr in sub_sizings_of.get(b.id, [])), default=0.0) for b in branches
+    ]
+    effective_branch_rs = [
+        _effective_branch_r(r, sc, sr)
+        for (_, r), sc, sr in zip(branch_sizings, branch_sub_counts, branch_sub_r_maxes)
+    ]
+    max_effective_branch_r = max(effective_branch_rs, default=max_branch_r)
     neighbour_clearance_radius = (
-        (2 * max_branch_r + 24.0) / (2 * math.sin(math.pi / branch_count)) * bbox_safety_ratio
+        (2 * max_effective_branch_r + 24.0) / (2 * math.sin(math.pi / branch_count)) * bbox_safety_ratio
         if branch_count >= 2 else 0.0
     )
+    # A branch WITH its own ring-2 children reaches further out than
+    # `max_branch_r` alone - computed from the SAME `_branch_fan_geometry`
+    # the actual placement loop below uses (never a separate, looser
+    # estimate that could drift from what's really drawn, the exact
+    # `local_r2`-growing-when-the-fan-is-tight case this function's own
+    # docstring explains), so this is a genuine upper bound, not a guess.
+    max_local_r2 = max(
+        (
+            (branch_r + sub_r + 30.0) if sc <= 1 else _branch_fan_geometry(branch_r, sc, sub_r)[0]
+            for (_, branch_r), sc, sub_r in zip(branch_sizings, branch_sub_counts, branch_sub_r_maxes)
+            if sc >= 1
+        ),
+        default=0.0,
+    )
+    ring2_reach = (max_local_r2 + max_sub_r) if has_ring2 else max_branch_r
     r1 = max(150.0, neighbour_clearance_radius, center_sizing[1] + max_branch_r + 30.0)
-    cx = max(CANVAS_WIDTH / 2, r1 + max_branch_r + MARGIN)
+    cx = max(CANVAS_WIDTH / 2, r1 + ring2_reach + MARGIN)
     canvas_w = 2 * cx
-    cy = top + r1 + max(center_sizing[1], max_branch_r) + 40.0
+    cy = top + r1 + max(center_sizing[1], ring2_reach) + 40.0
 
     elements = [_arrow_marker("diagram-arrow", theme.accent_color)]
     center_svg, center_r = _circle_node(
@@ -12831,6 +13225,10 @@ def _layout_radial_mindmap(
     )
     elements.append(center_svg)
     key_entries: list[tuple[str, str, str]] = [("", center.label, center.detail)]
+    # `slot_width`/`max_fan` (how far a branch's own ring-2 children may
+    # fan out) were already computed above, before `r1`, since the ring's
+    # own neighbour-clearance radius needs them too.
+    lowest_bottom = 0.0
 
     for index, branch in enumerate(branches):
         angle = (2 * math.pi * index / max(branch_count, 1)) - math.pi / 2
@@ -12840,15 +13238,60 @@ def _layout_radial_mindmap(
         branch_svg, branch_r = _circle_node(
             branch.label, cx=bx, cy=by, theme=theme, number="", fill=fill, stroke=stroke,
             min_radius=75.0, font_size=13.5, detail=branch.detail, sizing=branch_sizings[index],
-            icon=branch.icon,
+            icon=branch.icon, node_id=branch.id,
         )
         start = (cx + center_r * ux, cy + center_r * uy)
         end = (bx - branch_r * ux, by - branch_r * uy)
         elements.append(_curved_connector(start[0], start[1], end[0], end[1], cx=cx, cy=cy, theme=theme))
         elements.append(branch_svg)
         key_entries.append((str(index + 1), branch.label, branch.detail))
+        lowest_bottom = max(lowest_bottom, by + branch_r)
 
-    bottom = cy + r1 + max_branch_r + 40.0
+        subs = ring2_of.get(branch.id, [])
+        if not subs:
+            continue
+        sub_sizings = sub_sizings_of[branch.id]
+        sub_count = len(subs)
+        # A single child sits directly in line with its own parent's own
+        # outward ray (no fan needed, and reads most naturally as a direct
+        # continuation of the branch); 2+ fan out symmetrically around that
+        # same ray, each separated by the same chord-based angular step
+        # _layout_ring_process's own neighbour-clearance math already uses.
+        # All of a branch's own children share ONE radius (`local_r2`) -
+        # never each its own, individually-sized one - both so they read
+        # as a clean, even arc, and so this is exactly the same `local_r2`
+        # `_branch_fan_geometry`'s own sizing-pass call above already
+        # reasoned the canvas's own margin around (never a separate,
+        # independently-drifting computation - see that function's own
+        # docstring on the real, confirmed sibling-overlap bug this
+        # shared-source-of-truth avoids).
+        sub_r_max = branch_sub_r_maxes[index]
+        if sub_count > 1:
+            local_r2, spread, step = _branch_fan_geometry(branch_r, sub_count, sub_r_max)
+            start_offset = -spread / 2.0
+        else:
+            local_r2 = branch_r + sub_r_max + 30.0
+            step = 0.0
+            start_offset = 0.0
+        for sub_index, sub in enumerate(subs):
+            sub_angle = angle + start_offset + sub_index * step
+            sux, suy = math.cos(sub_angle), math.sin(sub_angle)
+            sub_r = sub_sizings[sub_index][1]
+            sx, sy = bx + local_r2 * sux, by + local_r2 * suy
+            sub_fill, sub_stroke = _cycling_color_bold(sub, theme, index)
+            sub_svg, drawn_sub_r = _circle_node(
+                sub.label, cx=sx, cy=sy, theme=theme, number="", fill=sub_fill, stroke=sub_stroke,
+                min_radius=48.0, font_size=12.0, detail=sub.detail, sizing=sub_sizings[sub_index],
+                icon=sub.icon, node_id=sub.id,
+            )
+            sub_start = (bx + branch_r * sux, by + branch_r * suy)
+            sub_end = (sx - sub_r * sux, sy - sub_r * suy)
+            elements.append(_curved_connector(sub_start[0], sub_start[1], sub_end[0], sub_end[1], cx=bx, cy=by, theme=theme))
+            elements.append(sub_svg)
+            key_entries.append((f"{index + 1}.{sub_index + 1}", sub.label, sub.detail))
+            lowest_bottom = max(lowest_bottom, sy + drawn_sub_r)
+
+    bottom = max(cy + r1 + max_branch_r + 40.0, lowest_bottom + 40.0)
     key_gap = 28.0
     key_elements, key_h = _key_table_rows(
         key_entries, top=bottom + key_gap, width=canvas_w - 2 * MARGIN, theme=theme
@@ -14600,12 +15043,16 @@ def _layout_radial_flow(
 ) -> tuple[list[str], float, float]:
     """An interconnection map with no natural top-to-bottom order (Microsoft's
     own "Radial Cluster"/circular-flowchart SmartArt convention) - numbered
-    circles evenly spaced on a ring around a decorative centre hub, with soft
-    "petal" wedges behind them (the exact same visual vocabulary
-    `_layout_ring_process` uses for `cycle`/flow_chart's own "ring" alt
-    style - a real, confirmed complaint that this kind's OLD plain
-    rectangle-boxes-on-a-ring look was visually flat/"bekar" next to that
-    style), joined by DIRECTED curved arrows showing which one feeds which.
+    circles evenly spaced on a ring around a decorative centre hub, each
+    cradled in its own soft, absolute-coordinate "petal" wedge pointing
+    outward from the hub (the same teardrop-path vocabulary `_layout_
+    flower_petal` itself draws, reused here as a purely decorative layer
+    behind the real node circles rather than as the node - a real,
+    confirmed "flat/bekar next to a genuine flower layout" complaint about
+    an earlier plain-dashed-ring-only version this restores the flower
+    look for, without reintroducing that version's own since-fixed
+    `transform="rotate()"` QA-blindness bug), joined by DIRECTED curved
+    arrows showing which one feeds which.
     Distinct from network_mesh (undirected, unlabelled lines - for "many
     things relate to many others" with no notion of direction) and from
     flow_network (leveled columns by real dependency depth - for content
@@ -14651,25 +15098,82 @@ def _layout_radial_flow(
         positions.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
 
     by_id = {n.id: i for i, n in enumerate(labelled)}
-    # Real, confirmed design complaint: the old flower/pinwheel "petal"
-    # shapes (translucent, overlapping colour blobs behind every node) read
-    # as a dated, cluttered PowerPoint-2007-era look next to the clean,
-    # flat, generous-whitespace style real circular-process templates use
-    # (SlideModel/Venngage-style "N-step circular process" infographics: a
-    # single thin track ring, no overlapping fills). Replaced with ONE
-    # subtle, non-overlapping guide ring at the node radius - purely
-    # decorative and zero-risk-to-geometry exactly like the petals were (no
-    # `diagram-box`/`diagram-icon` class, drawn first so everything layers
-    # on top), but reads as a clean "steps on a track" composition instead
-    # of a busy flower.
-    track_ring_svg = (
-        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}" fill="none" '
-        f'stroke="{theme.border_color}" stroke-width="1.5" stroke-dasharray="3,6" opacity="0.6"/>'
-    )
-    elements: list[str] = [track_ring_svg, _arrow_marker("diagram-arrow", theme.accent_color)]
-    key_entries: list[tuple[str, str, str]] = []
     node_sizing = [_circle_node_size(n.label, min_radius=node_radius, font_size=RING_LABEL_SIZE) for n in labelled]
     node_radii = [s[1] for s in node_sizing]
+
+    # Real, confirmed design complaint (twice over, in opposite
+    # directions): the ORIGINAL flower/pinwheel petals here used a
+    # rotated, LOCAL-space `<ellipse transform="rotate(...)">` - the exact
+    # "a rotated local-space shape is read as if its LOCAL coordinates
+    # were absolute ones" bug `_layout_flower_petal`'s own docstring
+    # documents (confirmed back then as spurious `node_overlap`/
+    # `excessive_whitespace` findings) - so a LATER pass replaced them
+    # outright with one plain dashed guide ring. That swap then drew its
+    # own real complaint: a flat ring of circles with no petals at all
+    # reads as visually bare/"bekar" next to a genuine flower layout. The
+    # fix for BOTH complaints at once is the same one `_layout_flower_
+    # petal` itself already uses: a `<path>` teardrop built from absolute,
+    # trig-computed control points (never a `transform`), so the petals
+    # read correctly AND their raw coordinates are already their true
+    # bounding box - no QA exemption needed. Each petal is purely
+    # decorative (the real, functional node is still its own circle,
+    # drawn separately below, exactly as before) - given NO `diagram-box`/
+    # `diagram-node` class, the same "ignored by every overlap/crossing
+    # check" convention the track ring it replaces already relied on.
+    petal_svgs: list[str] = []
+    for index in range(count):
+        angle = 2 * math.pi * index / count - math.pi / 2
+        ux, uy = math.cos(angle), math.sin(angle)
+        px, py = -math.sin(angle), math.cos(angle)
+        petal_fill, _unused_stroke = _cycling_palette(theme)[index % len(_cycling_palette(theme))]
+        # Reaches from the hub out to just past the node's own far edge -
+        # the node circle (drawn later, on top) ends up sitting at the
+        # petal's tip, the same "node cradled inside its own petal" look
+        # `_layout_flower_petal` itself draws, but with the node as a real
+        # separate, independently-styled circle rather than the petal
+        # being the node.
+        petal_len = radius + node_radii[index] * 0.65
+        bulge = max(node_radii[index] * 0.85, 34.0)
+        tip_x, tip_y = cx + petal_len * ux, cy + petal_len * uy
+        c1 = (cx + 0.35 * petal_len * ux + bulge * px, cy + 0.35 * petal_len * uy + bulge * py)
+        c2 = (cx + 0.82 * petal_len * ux + bulge * 0.4 * px, cy + 0.82 * petal_len * uy + bulge * 0.4 * py)
+        c3 = (cx + 0.82 * petal_len * ux - bulge * 0.4 * px, cy + 0.82 * petal_len * uy - bulge * 0.4 * py)
+        c4 = (cx + 0.35 * petal_len * ux - bulge * px, cy + 0.35 * petal_len * uy - bulge * py)
+        path = (
+            f"M{cx:.1f},{cy:.1f} "
+            f"C{c1[0]:.1f},{c1[1]:.1f} {c2[0]:.1f},{c2[1]:.1f} {tip_x:.1f},{tip_y:.1f} "
+            f"C{c3[0]:.1f},{c3[1]:.1f} {c4[0]:.1f},{c4[1]:.1f} {cx:.1f},{cy:.1f} Z"
+        )
+        petal_svgs.append(f'<path d="{path}" fill="{petal_fill}" opacity="0.8"/>')
+
+    # Wrapped in a `class="diagram-decoration"` group so `_edge_segments`
+    # (app.services.diagram_render_qa) skips every petal's own `<path>` -
+    # without this, each petal's base point (the hub centre every one of
+    # them legitimately starts from, by construction) is misread as a
+    # real connector "landing" right on top of the hub node - a real,
+    # confirmed false positive once petals were reintroduced, the exact
+    # same class of bug `_iter_excluding_icons`'s own docstring already
+    # documents for icon artwork.
+    petals_group = f'<g class="diagram-decoration">{"".join(petal_svgs)}</g>'
+
+    # Real, confirmed "confusing flow" complaint once several directed
+    # edges shared one ring (a genuinely dense radial_flow case bows
+    # multiple long arcs past each other, all drawn in the SAME flat
+    # accent colour - indistinguishable which arrow belongs to which
+    # source at a glance): colour each edge by its own SOURCE node's own
+    # circle colour instead, the exact same "trace a connector back to
+    # where it started, by colour alone" fix `_layout_architecture_
+    # diagram` already applies for its own dense fan-out case. A `<marker>`
+    # can't inherit its `<path>`'s own stroke colour at use-time, so - same
+    # reasoning as that fix - every distinctly-coloured edge needs its own
+    # marker id, not one shared `"diagram-arrow"` id for all of them.
+    edge_strokes: dict[str, str] = {
+        node.id: _cycling_color_bold(node, theme, index)[0]
+        for index, node in enumerate(labelled)
+        if node.id
+    }
+    elements: list[str] = [petals_group]
+    key_entries: list[tuple[str, str, str]] = []
 
     # Real, confirmed bug: two edges between the SAME pair of nodes (e.g. a
     # mutual/bidirectional relationship, A feeds B and B feeds back to A)
@@ -14810,9 +15314,12 @@ def _layout_radial_flow(
                 f"C{ctrl1[0]:.1f},{ctrl1[1]:.1f} {ctrl2[0]:.1f},{ctrl2[1]:.1f} {seg_end_x:.1f},{seg_end_y:.1f} "
             )
             prev_end_x, prev_end_y = seg_end_x, seg_end_y
+        edge_stroke = edge_strokes.get(edge.source, theme.accent_color)
+        edge_marker_id = f"radial-flow-arrow-{si}-{ti}-{parallel_index}"
+        elements.append(_arrow_marker(edge_marker_id, edge_stroke))
         elements.append(
             f'<path d="M{start_x:.1f},{start_y:.1f} {"".join(path_cmds)}" '
-            f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+            f'fill="none" stroke="{edge_stroke}" stroke-width="2" marker-end="url(#{edge_marker_id})"/>'
         )
         if edge.label.strip():
             key_entries.append(("", f"{labelled[si].label} → {labelled[ti].label}", edge.label.strip()))
@@ -22113,6 +22620,8 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
             elements, content_h = _layout_smart_art_target(spec.nodes, theme=theme, top=top)
         elif smart_art_style == "pinwheel":
             elements, content_h = _layout_smart_art_pinwheel(spec.nodes, theme=theme, top=top)
+        elif smart_art_style == "arrow_ring":
+            elements, content_h = _layout_smart_art_arrow_ring(spec.nodes, theme=theme, top=top)
         elif smart_art_style == "arrow_wheel":
             elements, content_h = _layout_smart_art_arrow_wheel(spec.nodes, theme=theme, top=top)
         elif smart_art_style == "segment_wheel":
