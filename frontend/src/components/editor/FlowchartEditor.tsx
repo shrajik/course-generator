@@ -123,7 +123,14 @@ function measureNodeBox(container: HTMLDivElement, nodeId: string): NodeBoxMeasu
   if (!svg) return null;
   const group = svg.querySelector(`[data-node-id="${CSS.escape(nodeId)}"]`);
   const boxEl = group?.querySelector(".diagram-box") as SVGGraphicsElement | null | undefined;
-  if (!boxEl || typeof boxEl.getBBox !== "function" || typeof boxEl.getScreenCTM !== "function") return null;
+  return boxEl ? measureBoxElement(container, boxEl) : null;
+}
+
+/** Shared by `measureNodeBox` (an id'd, resizable shape) and the fixed-size
+ * notice (a pill, which has no id to look up by) - both just need one
+ * already-found `.diagram-box` element's on-screen rect. */
+function measureBoxElement(container: HTMLDivElement, boxEl: SVGGraphicsElement): NodeBoxMeasurement | null {
+  if (typeof boxEl.getBBox !== "function" || typeof boxEl.getScreenCTM !== "function") return null;
   const bbox = boxEl.getBBox();
   const ctm = boxEl.getScreenCTM();
   if (!ctm || bbox.width <= 0 || bbox.height <= 0) return null;
@@ -196,6 +203,19 @@ export function FlowchartEditor({
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  // A click DID land on a real shape (a start/end pill, say), but that
+  // shape has no `data-node-id` at all (see `measureNodeBox`'s own
+  // docstring: a pill's fixed oval size/font aren't wired to any
+  // override, so it's deliberately never made selectable for resize) -
+  // tracked separately from `selectedNodeId` so this case still shows a
+  // brief, dismissible frame + caption instead of looking IDENTICAL to a
+  // click that missed every shape entirely. A real, confirmed gap: a
+  // person who happens to click the most visually obvious shape in a
+  // flow_chart (its own Start or End pill) got precisely zero visible
+  // feedback - indistinguishable from "the whole feature is broken".
+  const [fixedSizeRect, setFixedSizeRect] = useState<{ left: number; top: number; width: number; height: number } | null>(
+    null,
+  );
   const [overlayRect, setOverlayRect] = useState<{ left: number; top: number; width: number; height: number } | null>(
     null,
   );
@@ -253,6 +273,7 @@ export function FlowchartEditor({
     setPreviewSvg(null);
     setSelectedNodeId(null);
     setOverlayRect(null);
+    setFixedSizeRect(null);
     (async () => {
       try {
         const loaded = hasStoredSpec
@@ -307,6 +328,7 @@ export function FlowchartEditor({
       setOverlayRect(null);
       return;
     }
+    setFixedSizeRect(null);
     const measured = measureNodeBox(previewContainerRef.current, selectedNodeId);
     setOverlayRect(
       measured ? { left: measured.left, top: measured.top, width: measured.width, height: measured.height } : null,
@@ -375,8 +397,22 @@ export function FlowchartEditor({
   // NODE_RESIZE_SUPPORTED_KINDS) ---------------------------------------
   const handlePreviewClick = (event: React.MouseEvent<HTMLDivElement>) => {
     if (!spec || !NODE_RESIZE_SUPPORTED_KINDS.has(spec.kind)) return;
-    const group = (event.target as HTMLElement).closest("[data-node-id]");
-    setSelectedNodeId(group?.getAttribute("data-node-id") ?? null);
+    const idGroup = (event.target as HTMLElement).closest("[data-node-id]");
+    const nodeId = idGroup?.getAttribute("data-node-id") ?? null;
+    setSelectedNodeId(nodeId);
+    if (nodeId) {
+      setFixedSizeRect(null);
+      return;
+    }
+    // No `data-node-id` on the closest group - either the click missed
+    // every shape, or it landed on a pill (start/end), which is real but
+    // not resizable. Tell the two apart so a pill click still SHOWS
+    // something rather than looking like the click did nothing.
+    const plainGroup = (event.target as HTMLElement).closest(".diagram-node");
+    const boxEl = plainGroup?.querySelector(".diagram-box") as SVGGraphicsElement | null | undefined;
+    const measured =
+      boxEl && previewContainerRef.current ? measureBoxElement(previewContainerRef.current, boxEl) : null;
+    setFixedSizeRect(measured);
   };
 
   const beginNodeResize = (handle: HandleId, event: React.PointerEvent) => {
@@ -748,6 +784,7 @@ export function FlowchartEditor({
             {supportsNodeResize ? (
               <p className="mb-1.5 text-[11px] text-ink-400">
                 Click a shape to select it, then drag a handle to resize that one shape directly.
+                {fixedSizeRect ? " Start/End shapes have a fixed size and can't be resized." : ""}
               </p>
             ) : null}
             <div
@@ -776,6 +813,19 @@ export function FlowchartEditor({
                 >
                   <SelectionBox editing={false} onHandlePointerDown={beginNodeResize} />
                 </div>
+              ) : null}
+              {supportsNodeResize && !overlayRect && fixedSizeRect ? (
+                <span
+                  data-testid="shape-fixed-size-notice"
+                  aria-hidden
+                  className="absolute z-20 rounded-[3px] border border-dashed border-ink-300"
+                  style={{
+                    left: fixedSizeRect.left,
+                    top: fixedSizeRect.top,
+                    width: fixedSizeRect.width,
+                    height: fixedSizeRect.height,
+                  }}
+                />
               ) : null}
             </div>
           </div>

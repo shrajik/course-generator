@@ -16175,11 +16175,11 @@ def _layout_org_chart(
     return elements, (y - row_gap - top), canvas_w
 
 
-_ARCH_LEAF_WIDTH = 190.0
+_ARCH_LEAF_WIDTH = 230.0
 _ARCH_PAD = 18.0
 _ARCH_HEADER_H = 30.0
 _ARCH_GAP = 30.0
-_ARCH_MAX_ROW_WIDTH = 640.0
+_ARCH_MAX_ROW_WIDTH = 750.0
 _ARCH_EMPTY_CONTAINER_W = 220.0
 _ARCH_EMPTY_CONTAINER_H = 110.0
 _ARCH_LABEL_SIZE = 19.0  # diagram-correctness audit: raised from <19 to clear this module's own >=14px post-scale readability target (raw >=18.5 - see LABEL_SIZE's docstring)
@@ -16544,12 +16544,86 @@ def _layout_architecture_diagram(
             leaf_boxes[node.id] = (origin_x + width / 2, origin_y + height / 2, width, height)
             leaf_strokes[node.id] = root_stroke
 
-    root_sizes = [compute_size(r) for r in roots]
-    root_positions, content_w, content_h = _pack_grid(root_sizes, gap=_ARCH_GAP, max_width=_ARCH_MAX_ROW_WIDTH)
+    # Real, confirmed bug (the user's own "AWS federation bridge" screenshot
+    # - IdP -> SAML/OIDC -> IAM Identity Center -> STS -> Console): roots
+    # used to be packed purely by AUTHORED ORDER into fixed-width rows
+    # (`_pack_grid` below, unchanged as a primitive), with zero knowledge of
+    # the actual edges between them - so a genuinely sequential chain (IdP
+    # depth 0; SAML/OIDC depth 1; IAM depth 2; STS depth 3; Console depth 4)
+    # got squashed into just 2 rows (3 nodes happened to fit a row's own
+    # width budget, not 3 nodes that share a real dependency depth), forcing
+    # STS and Console into the SAME row as IAM even though both sit
+    # strictly downstream of it. Every connector between two nodes
+    # separated by more than one row-wrap then had to detour sideways and
+    # back on itself - exactly the "confusing, looping arrows" reported -
+    # not a routing bug (`_try_bus`/`_grid_route` already draw the
+    # shortest/cleanest path AVAILABLE), but a layout bug one level up: the
+    # rows themselves didn't reflect the graph's real shape.
+    #
+    # Fixed with the same textbook layered-graph-drawing technique
+    # `_dag_longest_path_levels` already documents and
+    # `_layout_flow_chart_tree`/`_layout_decision_tree`/`_swimlane_rows`
+    # already use: each root's row is its own longest-path depth among
+    # edges that connect two ROOTS (an edge into/out of a container's CHILD
+    # never constrains the container's own row - the container is still
+    # just one box at the top level), not a greedy pack-by-width guess. A
+    # root with no root-to-root edges at all (the common case - independent,
+    # parallel "layer" boxes like Frontend/Backend/Database with no direct
+    # top-level edge between them) keeps level 0 like every other such
+    # root, which reduces to EXACTLY the old single-row `_pack_grid` call on
+    # the full list in its original order - this change is a strict no-op
+    # for every diagram that never had this bug.
+    #
+    # Within a level holding more than one node, a light barycenter pass
+    # (the other half of the same standard technique - order each level by
+    # the average row-position of its already-placed predecessors in the
+    # level above) keeps related nodes vertically aligned, cutting down
+    # further avoidable crossings instead of leaving same-level siblings in
+    # arbitrary authored order once depth has already grouped them
+    # correctly.
+    root_ids_set = {r.id for r in roots if r.id}
+    root_preds: dict[str, list[str]] = {}
+    for edge in edges:
+        if edge.source in root_ids_set and edge.target in root_ids_set and edge.source != edge.target:
+            root_preds.setdefault(edge.target, []).append(edge.source)
+    root_levels = _dag_longest_path_levels([r.id for r in roots if r.id], root_preds)
+
+    by_level: dict[int, list[DiagramNode]] = {}
+    for root in roots:
+        by_level.setdefault(root_levels.get(root.id, 0) if root.id else 0, []).append(root)
+
+    level_rows: list[tuple[list[tuple[float, float]], list[DiagramNode], float, float]] = []
+    prev_order_index: dict[str, int] = {}
+    for level in sorted(by_level):
+        level_nodes = by_level[level]
+        if prev_order_index and len(level_nodes) > 1:
+            original_index = {id(n): i for i, n in enumerate(level_nodes)}
+
+            def _barycenter(n: DiagramNode, _preds=root_preds, _prev=prev_order_index) -> float:
+                idxs = [_prev[p] for p in _preds.get(n.id, []) if p in _prev]
+                return sum(idxs) / len(idxs) if idxs else float(len(_prev))
+
+            level_nodes = sorted(level_nodes, key=lambda n: (_barycenter(n), original_index[id(n)]))
+        level_sizes = [compute_size(n) for n in level_nodes]
+        level_positions, level_w, level_h = _pack_grid(level_sizes, gap=_ARCH_GAP, max_width=_ARCH_MAX_ROW_WIDTH)
+        level_rows.append((level_positions, level_nodes, level_w, level_h))
+        prev_order_index = {n.id: i for i, n in enumerate(level_nodes) if n.id}
+
+    content_w = max((lw for _, _, lw, _ in level_rows), default=0.0)
+    rel_pos_by_obj: dict[int, tuple[float, float]] = {}
+    y_cursor = 0.0
+    for level_positions, level_nodes, level_w, level_h in level_rows:
+        x_center_offset = (content_w - level_w) / 2
+        for (rel_x, rel_y), node in zip(level_positions, level_nodes):
+            rel_pos_by_obj[id(node)] = (rel_x + x_center_offset, rel_y + y_cursor)
+        y_cursor += level_h + _ARCH_GAP
+    content_h = max(0.0, y_cursor - _ARCH_GAP)
+
     canvas_w = max(content_w + 2 * MARGIN, CANVAS_WIDTH)
     x_offset = MARGIN + max(0.0, (canvas_w - 2 * MARGIN - content_w) / 2)
-    for index, ((rel_x, rel_y), root) in enumerate(zip(root_positions, roots)):
+    for index, root in enumerate(roots):
         _, root_stroke = _cycling_color(root, theme, index)
+        rel_x, rel_y = rel_pos_by_obj[id(root)]
         place(root, origin_x=x_offset + rel_x, origin_y=top + rel_y, depth=0, root_stroke=root_stroke)
 
     # A direct centre-to-boundary line (below) is only safe when NOTHING
@@ -16647,7 +16721,7 @@ def _layout_architecture_diagram(
     def _try_bus(hub_id: str, member_idxs: list[int], *, hub_is_source: bool) -> bool:
         if len(member_idxs) < 2:
             return False
-        hcx, hcy, _hw, hh = leaf_boxes[hub_id]
+        hcx, hcy, hw, hh = leaf_boxes[hub_id]
         members = [
             (idx, leaf_boxes[edges[idx].target if hub_is_source else edges[idx].source])
             for idx in member_idxs
@@ -16683,6 +16757,38 @@ def _layout_architecture_diagram(
             # below) lets it do that instead of this same-row bus ever
             # engaging again.
             return False  # not a clean above/below fan - use direct/routed lines instead
+
+        # Real, confirmed bug: every fan-IN member used to END its own path
+        # at the hub's one fixed (hcx, hub_edge_y) point - since an
+        # arrowhead marks a path's END, 2+ members converging on the same
+        # hub landed their arrowheads at the exact same pixel (QA's own
+        # `duplicate_arrowhead_issues`, "2 arrowheads 0.0px apart"), reading
+        # as one smudged blob instead of two distinct, followable
+        # relationships - confirmed on the "SAML -> IAM" / "OIDC -> IAM"
+        # fan-in once the layered root layout above centred both members
+        # directly over their shared hub. Spreading members evenly across
+        # the hub's own edge (by their own x order, so lines never cross
+        # each other on the way in) keeps every arrowhead visually
+        # distinct. A plain per-member CLAMP of each member's own x
+        # (tried first) isn't enough on its own: two members sitting close
+        # together above the hub clamp to nearly the same point too - an
+        # explicit minimum step between NEIGHBOURING entry points,
+        # generously above `diagram_render_qa`'s own 20px
+        # `_DUPLICATE_LANDING_TOLERANCE`, is required regardless of how
+        # close together the real members happen to sit.
+        entry_x_by_idx: dict[int, float] = {}
+        if not hub_is_source:
+            order = sorted(range(len(members)), key=lambda i: members[i][1][0])
+            k = len(order)
+            if k == 1:
+                entry_x_by_idx[members[order[0]][0]] = hcx
+            else:
+                margin = 16.0
+                usable_span = max(hw - 2 * margin, 0.0)
+                step = max(usable_span / (k - 1), 24.0)
+                start = hcx - step * (k - 1) / 2
+                for rank, mi in enumerate(order):
+                    entry_x_by_idx[members[mi][0]] = start + rank * step
 
         # Verify every segment this bus WOULD draw actually clears every
         # OTHER leaf before committing to it - a real, confirmed gap this
@@ -16748,7 +16854,8 @@ def _layout_architecture_diagram(
             if hub_is_source:
                 d = f"M{hcx:.1f},{hub_edge_y:.1f} L{hcx:.1f},{bus_y:.1f} L{mcx:.1f},{bus_y:.1f} L{mcx:.1f},{m_edge_y:.1f}"
             else:
-                d = f"M{mcx:.1f},{m_edge_y:.1f} L{mcx:.1f},{bus_y:.1f} L{hcx:.1f},{bus_y:.1f} L{hcx:.1f},{hub_edge_y:.1f}"
+                entry_x = entry_x_by_idx[idx]
+                d = f"M{mcx:.1f},{m_edge_y:.1f} L{mcx:.1f},{bus_y:.1f} L{entry_x:.1f},{bus_y:.1f} L{entry_x:.1f},{hub_edge_y:.1f}"
             elements.append(
                 f'<path d="{d}" fill="none" stroke="{edge_stroke}" stroke-width="2.5" '
                 f'marker-end="url(#{bus_marker_id})"/>'
@@ -16977,13 +17084,45 @@ def _layout_architecture_diagram(
         left/right when the horizontal separation does) - a straight line
         when the two already share an axis, a single clean Z-bend
         (3 segments, bending at the midpoint of whichever axis isn't
-        shared) otherwise."""
+        shared) otherwise.
+
+        Real, confirmed bug (once leaf boxes grew wider - see
+        `_ARCH_LEAF_WIDTH`'s own docstring - two boxes a row apart became
+        far likelier to overlap along x even while their CENTRES still sit
+        further apart in x than in y): picking the bend axis from centre
+        distance alone ("abs(dy) >= abs(dx)") assumes the chosen exit/entry
+        SIDE naturally ends up in the right order (exit before entry, never
+        the reverse) - true whenever the two boxes don't overlap on the
+        axis being exited through, but false the instant they do: e.g. two
+        leaves stacked one above the other, wide enough to overlap in x,
+        still get routed left/right because their centres happen to differ
+        more in x than in y - the exit point (the source's own right edge)
+        then sits PAST the entry point (the target's own left edge) along
+        that axis, so the straight run between them has to double back
+        THROUGH the source's own interior before ever really leaving it
+        (confirmed: "pref_svc" -> "cache", exiting pref_svc's right edge
+        then immediately running backward into it to reach cache's own,
+        further-left entry point). Checking which axis's RANGES (not
+        centres) genuinely don't overlap picks the axis actually safe to
+        exit through - a vertical connection whenever the two boxes share
+        any x, horizontal whenever they share any y - falling back to the
+        original centre-distance heuristic only for the genuinely diagonal
+        case (neither axis overlaps), where either choice is equally safe,
+        exactly preserving today's behaviour there."""
         sx, sy, sw, sh = source
         tx, ty, tw, th = target
         dx, dy = tx - sx, ty - sy
         if abs(dx) < 1.0 and abs(dy) < 1.0:
             return [(sx, sy), (tx, ty)]
-        if abs(dy) >= abs(dx):
+        x_ranges_overlap = (sx - sw / 2) < (tx + tw / 2) and (tx - tw / 2) < (sx + sw / 2)
+        y_ranges_overlap = (sy - sh / 2) < (ty + th / 2) and (ty - th / 2) < (sy + sh / 2)
+        if x_ranges_overlap and not y_ranges_overlap:
+            vertical = True
+        elif y_ranges_overlap and not x_ranges_overlap:
+            vertical = False
+        else:
+            vertical = abs(dy) >= abs(dx)
+        if vertical:
             exit_y = sy + sh / 2 if dy > 0 else sy - sh / 2
             entry_y = ty - th / 2 if dy > 0 else ty + th / 2
             if abs(sx - tx) < 1.0:
@@ -16996,6 +17135,38 @@ def _layout_architecture_diagram(
             return [(exit_x, sy), (entry_x, ty)]
         mid_x = (exit_x + entry_x) / 2
         return [(exit_x, sy), (mid_x, sy), (mid_x, ty), (entry_x, ty)]
+
+    def _arch_orthogonal_path_alt(
+        source: tuple[float, float, float, float], target: tuple[float, float, float, float],
+    ) -> list[tuple[float, float]]:
+        """The OTHER valid right-angle elbow between the same two boxes -
+        `_arch_orthogonal_path` always bends on whichever axis the two
+        boxes are LESS separated on; this tries the other axis order
+        instead. Real, confirmed use: once leaf boxes grew wider (see
+        `_ARCH_LEAF_WIDTH`'s own docstring), a tightly-nested multi-
+        container sample ("Profile Service: bulkhead pools, cache, queue
+        & rate limiting") left `_grid_route` with no clear grid path at
+        all for one long cross-container edge - a real, confirmed case the
+        grid router's own "always has a route" assumption doesn't actually
+        guarantee for every obstacle arrangement. `_route_edge`'s fallback
+        used to ship the EXACT elbow it had already rejected for crossing
+        another box the instant `_grid_route` gave up, rather than trying
+        this other, independently-valid right-angle shape first - a real
+        second chance before resorting to a known-bad line."""
+        sx, sy, sw, sh = source
+        tx, ty, tw, th = target
+        dx, dy = tx - sx, ty - sy
+        if abs(dx) < 1.0 or abs(dy) < 1.0:
+            return _arch_orthogonal_path(source, target)
+        if abs(dy) >= abs(dx):
+            exit_x = sx + sw / 2 if dx > 0 else sx - sw / 2
+            entry_x = tx - tw / 2 if dx > 0 else tx + tw / 2
+            mid_x = (exit_x + entry_x) / 2
+            return [(exit_x, sy), (mid_x, sy), (mid_x, ty), (entry_x, ty)]
+        exit_y = sy + sh / 2 if dy > 0 else sy - sh / 2
+        entry_y = ty - th / 2 if dy > 0 else ty + th / 2
+        mid_y = (exit_y + entry_y) / 2
+        return [(sx, exit_y), (sx, mid_y), (tx, mid_y), (tx, entry_y)]
 
     def _route_edge(
         source: tuple[float, float, float, float], target: tuple[float, float, float, float],
@@ -17043,8 +17214,34 @@ def _layout_architecture_diagram(
         x2, y2 = _arch_rect_exit_point(tx, ty, tw, th, sx, sy)
         obstacles = [b for nid, b in leaf_boxes.items() if nid not in exclude]
         routed = _grid_route(x1, y1, x2, y2, obstacles, relevant_headers, [source, target])
-        return routed if routed is not None else elbow
+        if routed is not None:
+            return routed
+        # `_grid_route` reporting no path at all should be rare, but a real
+        # confirmed case exists (see `_arch_orthogonal_path_alt`'s own
+        # docstring) - try the OTHER right-angle elbow shape before
+        # resorting to the one already rejected above for crossing/hugging
+        # something.
+        alt_elbow = _arch_orthogonal_path_alt(source, target)
+        if not _polyline_crosses_other_leaf(alt_elbow, exclude, relevant_headers) and not _polyline_hugs_other_leaf_border(
+            alt_elbow, exclude
+        ):
+            return alt_elbow
+        return elbow
 
+    # Real, confirmed bug: each of these per-edge routed paths is computed
+    # in total isolation from every OTHER edge that happens to land on the
+    # SAME target - two edges approaching that target from genuinely
+    # different directions can independently settle on entry points only a
+    # few px apart (confirmed: "auth_pool" and "cache" both entering
+    # "auth_svc" at its own top side, 13.7px apart - well under
+    # `diagram_render_qa`'s own 20px `_DUPLICATE_LANDING_TOLERANCE` - once
+    # leaf boxes grew wider, same root cause and same fix idea as the
+    # fan-IN bus spacing above, just for the plain per-edge router instead
+    # of the bus). Routing every remaining edge FIRST, then nudging any
+    # genuinely too-close pair of entry points on the same target side
+    # apart before any of them are drawn, catches this independently of
+    # which path (elbow, alt elbow or grid-routed detour) each one took.
+    pending: list[tuple[int, DiagramEdge, list[tuple[float, float]]]] = []
     for idx, edge in enumerate(edges):
         if idx in drawn:
             continue
@@ -17052,7 +17249,67 @@ def _layout_architecture_diagram(
         target = leaf_boxes.get(edge.target)
         if not source or not target:
             continue
-        points = _route_edge(source, target, (edge.source, edge.target))
+        pending.append((idx, edge, _route_edge(source, target, (edge.source, edge.target))))
+
+    side_tol = 6.0
+    landings: dict[tuple[str, str], list[int]] = {}  # (target_id, side) -> indexes into `pending`
+    for pi, (_, edge, points) in enumerate(pending):
+        target = leaf_boxes.get(edge.target)
+        if not target or len(points) < 2:
+            continue
+        tcx, tcy, tw, th = target
+        ex, ey = points[-1]
+        x0, x1 = tcx - tw / 2, tcx + tw / 2
+        y0, y1 = tcy - th / 2, tcy + th / 2
+        if abs(ey - y0) < side_tol and x0 - side_tol <= ex <= x1 + side_tol:
+            side = "top"
+        elif abs(ey - y1) < side_tol and x0 - side_tol <= ex <= x1 + side_tol:
+            side = "bottom"
+        elif abs(ex - x0) < side_tol and y0 - side_tol <= ey <= y1 + side_tol:
+            side = "left"
+        elif abs(ex - x1) < side_tol and y0 - side_tol <= ey <= y1 + side_tol:
+            side = "right"
+        else:
+            continue
+        landings.setdefault((edge.target, side), []).append(pi)
+
+    for (_, side), group_idxs in landings.items():
+        if len(group_idxs) < 2:
+            continue
+        along_axis = 0 if side in ("top", "bottom") else 1
+        group_idxs.sort(key=lambda pi: pending[pi][2][-1][along_axis])
+        positions = [pending[pi][2][-1][along_axis] for pi in group_idxs]
+        # 20.0 mirrors diagram_render_qa's own _DUPLICATE_LANDING_TOLERANCE
+        # exactly (a private constant of that module, not imported here -
+        # same "mirror the number, note why" convention _ARCH_EDGE_BORDER_
+        # CLEARANCE's own module-level comment already uses for the same
+        # module's _BORDER_CLEARANCE/_BORDER_OVERLAP_MIN).
+        if all(b - a >= 20.0 for a, b in zip(positions, positions[1:])):
+            continue
+        min_gap = 20.0 + 4.0
+        centre = sum(positions) / len(positions)
+        spread_start = centre - min_gap * (len(positions) - 1) / 2
+        for rank, pi in enumerate(group_idxs):
+            new_along = spread_start + rank * min_gap
+            _, edge, points = pending[pi]
+            last = points[-1]
+            new_last = (new_along, last[1]) if along_axis == 0 else (last[0], new_along)
+            # The point immediately before the final one shares the final
+            # point's OWN perpendicular coordinate whenever the last
+            # segment is a straight run into the target (the common case,
+            # every elbow/grid-route/direct-line path this module draws
+            # here ends that way) - moving it in lock-step keeps that
+            # last segment a clean straight line into its new spot instead
+            # of introducing a stray diagonal.
+            if len(points) >= 2:
+                second_last = points[-2]
+                if along_axis == 0 and abs(second_last[0] - last[0]) < 1.0:
+                    points[-2] = (new_along, second_last[1])
+                elif along_axis == 1 and abs(second_last[1] - last[1]) < 1.0:
+                    points[-2] = (second_last[0], new_along)
+            points[-1] = new_last
+
+    for idx, edge, points in pending:
         # The edge's own SOURCE node's colour, via its own dedicated arrow
         # marker (an SVG `<marker>`'s fill can't be set per-use the way a
         # `<path>`'s stroke can, so a distinctly-coloured arrowhead needs

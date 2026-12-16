@@ -13519,23 +13519,36 @@ def test_architecture_diagram_fan_out_and_fan_in_never_cross_a_sibling():
 
 def test_architecture_diagram_adjacent_same_row_siblings_get_a_short_direct_line():
     """Real, confirmed bug (production course, "AWS federation bridge" -
-    a flat IdP -> SAML/OIDC -> IAM Identity Center -> STS chain with no
-    real containers): when the HUB itself shares a row with its own
-    fan-out members - not a parent sitting above/below a row of siblings,
-    the genuine case `_try_bus`'s above/below branches already serve -
-    the old same-row branch routed EVERY member's entry through the gap
-    below the whole row, so even an immediately adjacent neighbour (IdP
-    -> SAML, nothing between them at all) swung on a pointless loop under
-    the entire row instead of a short, direct side-to-side line, and the
-    two near-identical loops read as confusing "spaghetti" rather than a
-    clean architecture diagram. Confirmed via git-stash against the
-    pre-fix code: both connectors below looped through the row's own
-    gap and tripped a genuine `shared_edge_segment` finding; post-fix,
-    the adjacent pair is a plain 2-point line and no issue is raised."""
+    a flat IdP -> SAML/OIDC -> IAM Identity Center -> STS chain): when the
+    HUB itself shares a row with its own fan-out members - not a parent
+    sitting above/below a row of siblings, the genuine case `_try_bus`'s
+    above/below branches already serve - the old same-row branch routed
+    EVERY member's entry through the gap below the whole row, so even an
+    immediately adjacent neighbour (IdP -> SAML, nothing between them at
+    all) swung on a pointless loop under the entire row instead of a
+    short, direct side-to-side line, and the two near-identical loops read
+    as confusing "spaghetti" rather than a clean architecture diagram.
+    Confirmed via git-stash against the pre-fix code: both connectors
+    below looped through the row's own gap and tripped a genuine
+    `shared_edge_segment` finding; post-fix, the adjacent pair is a plain
+    2-point line and no issue is raised.
+
+    Wrapped in one CONTAINER: a separate, later fix made every TOP-LEVEL
+    root's own row reflect its real DAG depth (see
+    `test_architecture_diagram_follows_its_real_dag_depth_not_authored_
+    order_or_width`), so three flat, directly-connected ROOT siblings like
+    this no longer land in the same row at all any more - hub and members
+    are correctly placed in two separate rows instead, which is strictly
+    better, not a regression. A CONTAINER's own children are still packed
+    by plain authored order (`_pack_grid`, unchanged - a grouping box's
+    children aren't a DAG to be layered, just a grid to fill), so nesting
+    these same three nodes inside one preserves the exact same-row
+    geometry this test exists to guard, independent of that later fix."""
     nodes = [
-        DiagramNode(id="a", label="Hub Service"),
-        DiagramNode(id="b", label="Member One"),
-        DiagramNode(id="c", label="Member Two"),
+        DiagramNode(id="sys", label="System", shape_role="container"),
+        DiagramNode(id="a", label="Hub Service", parent_id="sys"),
+        DiagramNode(id="b", label="Member One", parent_id="sys"),
+        DiagramNode(id="c", label="Member Two", parent_id="sys"),
     ]
     edges = [DiagramEdge(source="a", target="b"), DiagramEdge(source="a", target="c")]
     spec = DiagramSpec(kind="architecture_diagram", title="Same row fan", nodes=nodes, edges=edges)
@@ -13561,14 +13574,26 @@ def test_architecture_diagram_non_adjacent_same_row_fan_prefers_the_shortest_det
     Dijkstra (weighted by each hop's own real length, see _grid_route's own
     comment) fixes this directly: the detour this test asserts on is now
     provably no longer than going around every other leaf box's own full
-    row-to-row span."""
+    row-to-row span.
+
+    Wrapped in one CONTAINER for the same reason as the adjacent-pair test
+    above: at the TOP level this exact chain is now laid out by real DAG
+    depth (IdP, then SAML/OIDC, then IAM, ...), which already draws IdP ->
+    OIDC as its own clean bus-drop with no detour needed at all - a strictly
+    better outcome, but one that stops exercising `_grid_route`'s own
+    Dijkstra fix. Nesting the same nodes as one container's children keeps
+    them on the old, unchanged `_pack_grid` authored-order row packing, so
+    the IdP -> OIDC pair is still forced into one literal same row with
+    SAML genuinely blocking the direct line between them, exactly like
+    before."""
     nodes = [
-        DiagramNode(id="idp", label="Identity Provider (IdP)", detail="Contains: User, corporate directory; enforced at IdP; Caption: Authentication; releases claims"),
-        DiagramNode(id="saml", label="SAML - signed XML assertion", detail="Format: signed XML; Use: redirect (signed)"),
-        DiagramNode(id="oidc", label="OIDC - JWT via REST", detail="Format: JWT; Use: compact token"),
-        DiagramNode(id="iam", label="AWS IAM Identity Center", detail="Function: central SSO hub; Integrates: corporate directory"),
-        DiagramNode(id="sts", label="AWS STS", detail="Function: issues short-lived creds; Scope: scoped by role; Risk: session lifetime & revocation gap"),
-        DiagramNode(id="console", label="AWS Console / API", detail="Access: temporary credentials"),
+        DiagramNode(id="sys", label="System", shape_role="container"),
+        DiagramNode(id="idp", label="Identity Provider (IdP)", detail="Contains: User, corporate directory; enforced at IdP; Caption: Authentication; releases claims", parent_id="sys"),
+        DiagramNode(id="saml", label="SAML - signed XML assertion", detail="Format: signed XML; Use: redirect (signed)", parent_id="sys"),
+        DiagramNode(id="oidc", label="OIDC - JWT via REST", detail="Format: JWT; Use: compact token", parent_id="sys"),
+        DiagramNode(id="iam", label="AWS IAM Identity Center", detail="Function: central SSO hub; Integrates: corporate directory", parent_id="sys"),
+        DiagramNode(id="sts", label="AWS STS", detail="Function: issues short-lived creds; Scope: scoped by role; Risk: session lifetime & revocation gap", parent_id="sys"),
+        DiagramNode(id="console", label="AWS Console / API", detail="Access: temporary credentials", parent_id="sys"),
     ]
     edges = [
         DiagramEdge(source="idp", target="saml"), DiagramEdge(source="idp", target="oidc"),
@@ -13582,15 +13607,76 @@ def test_architecture_diagram_non_adjacent_same_row_fan_prefers_the_shortest_det
     assert idp_to_oidc is not None
     points = [tuple(map(float, p.split(","))) for p in re.findall(r"[ML]([\d.]+,[\d.]+)", idp_to_oidc.group(1))]
     path_length = sum(abs(x2 - x1) + abs(y2 - y1) for (x1, y1), (x2, y2) in zip(points, points[1:]))
-    # The pre-fix (plain BFS) path for this exact sample measured 615px -
-    # diving all the way down through the NEXT row's own inter-row gap and
-    # back up. The genuinely shortest clear detour (going just above this
-    # row instead) measures 481px - comfortably under this threshold, which
-    # sits well below the old BFS result so a regression back to "first
-    # valid path found" rather than "shortest" is still caught.
-    assert path_length < 550.0, f"IdP -> OIDC should take the shortest clear detour, got a {path_length:.0f}px path"
+    # Nested in a container, going ABOVE this row is blocked by the
+    # container's own header strip, so the genuinely shortest available
+    # detour here dips BELOW the row instead, through the gap before the
+    # next one (measured 584px for this exact sample/leaf width). A
+    # regression back to "first valid path found" rather than "shortest"
+    # (the pre-fix plain-BFS bug) reliably produces a visibly longer path
+    # than this - comfortably caught well under 700px.
+    assert path_length < 700.0, f"IdP -> OIDC should take the shortest clear detour, got a {path_length:.0f}px path"
     issues = validate_rendered_svg(svg, kind="architecture_diagram")
     assert not any(i.kind in _ARCH_CRITICAL_KINDS for i in issues)
+
+
+def test_architecture_diagram_follows_its_real_dag_depth_not_authored_order_or_width():
+    """Real, confirmed bug (the user's own "AWS federation bridge"
+    screenshot): TOP-LEVEL (root) nodes used to be packed purely by
+    AUTHORED ORDER into fixed-width rows, with zero knowledge of the
+    actual edges between them - a genuinely sequential 5-step chain (IdP
+    -> SAML/OIDC -> IAM Identity Center -> STS -> Console) got squashed
+    into just 2 rows (3 nodes happened to fit a row's own width budget),
+    forcing STS and Console into the SAME row as IAM even though both sit
+    strictly downstream of it, and every connector spanning more than one
+    row-wrap had to detour sideways and back on itself - read by the user
+    as "confusing, looping arrows", not a clean diagram. Fixed with the
+    same layered-graph-drawing technique (`_dag_longest_path_levels`)
+    `_layout_flow_chart_tree`/`_layout_decision_tree`/`_swimlane_rows`
+    already use elsewhere in this module: each root's own row is now its
+    real longest-path depth among edges connecting two roots, so a strict
+    5-step chain renders as 5 strictly separate rows, one per step, each
+    directly below the one before it."""
+    nodes = [
+        DiagramNode(id="idp", label="Identity Provider (IdP)"),
+        DiagramNode(id="saml", label="SAML"),
+        DiagramNode(id="oidc", label="OIDC"),
+        DiagramNode(id="iam", label="AWS IAM Identity Center"),
+        DiagramNode(id="sts", label="AWS STS"),
+        DiagramNode(id="console", label="AWS Console / API"),
+    ]
+    edges = [
+        DiagramEdge(source="idp", target="saml"), DiagramEdge(source="idp", target="oidc"),
+        DiagramEdge(source="saml", target="iam"), DiagramEdge(source="oidc", target="iam"),
+        DiagramEdge(source="iam", target="sts"), DiagramEdge(source="sts", target="console"),
+    ]
+    spec = DiagramSpec(kind="architecture_diagram", title="AWS federation bridge", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg.decode("utf-8")
+
+    def _center_y(node_id: str) -> float:
+        m = re.search(
+            rf'data-node-id="{node_id}"[^>]*>.*?<rect class="diagram-box" x="[\d.]+" y="([\d.]+)"'
+            rf'[^>]*height="([\d.]+)"',
+            text,
+        )
+        assert m is not None, f"no box found for {node_id}"
+        y, height = float(m.group(1)), float(m.group(2))
+        return y + height / 2
+
+    idp_y, saml_y, oidc_y = _center_y("idp"), _center_y("saml"), _center_y("oidc")
+    iam_y, sts_y, console_y = _center_y("iam"), _center_y("sts"), _center_y("console")
+    # Every real depth step must be a strictly LOWER row than the one
+    # before it - the exact ordering the authored-order packer used to
+    # get wrong for "sts"/"console" (previously squashed into iam's own
+    # row instead of continuing further down).
+    assert idp_y < saml_y and idp_y < oidc_y
+    assert saml_y < iam_y and oidc_y < iam_y
+    assert iam_y < sts_y
+    assert sts_y < console_y
+    # SAML and OIDC share one real depth (both depend only on IdP) - they
+    # must land in the SAME row, not be arbitrarily spread across two.
+    assert abs(saml_y - oidc_y) < 1.0
+    assert validate_rendered_svg(svg, kind="architecture_diagram") == []
 
 
 def test_architecture_diagram_leaf_width_grows_with_its_own_font_size_override():
