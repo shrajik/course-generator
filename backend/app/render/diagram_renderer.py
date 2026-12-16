@@ -4091,12 +4091,31 @@ def _layout_dfd(
     weaving back through the stack, which risks crossing or overlapping the
     boxes between them; a real course topic that needs one can still name it
     in an edge label without drawing the loop, or use two adjacent nodes and
-    describe the feedback in the surrounding text instead."""
+    describe the feedback in the surrounding text instead.
+
+    A manual per-node WIDTH override (the editor's drag-resize overlay) is
+    honoured for every shape here - an entity/store box (ordinarily drawn at
+    the full page content width, since this kind is a single column with
+    nothing ever sharing a row to budge) can be narrowed or widened within
+    the usual `_MIN_NODE_OVERRIDE_W`/`_MAX_NODE_OVERRIDE_W` bounds, and a
+    process circle's own diameter floor grows/shrinks with it the same way.
+    Height is deliberately NOT read for a process circle (a circle has one
+    real size dimension, not two independent ones the way a box does, and
+    `_circle_node` has no notion of an ellipse) - a known, narrow gap: the
+    editor's drag overlay is offered per KIND, not per node shape, so a
+    height drag on a circle-shaped node has no visible effect, the same
+    category of accepted gap architecture_diagram's own container header
+    strips already have ("still have no override" - see that kind's own
+    docstring). An entity/store box fully honours both handles."""
     edge_labels = {(e.source, e.target): e.label for e in edges}
     label_by_id = {n.id: n.label for n in nodes if n.id}
-    box_w = CANVAS_WIDTH - 2 * MARGIN
+    full_w = CANVAS_WIDTH - 2 * MARGIN
+    # Every node is centred on this SAME x regardless of its own (possibly
+    # overridden) width, so the connector's own `mid_x` below never has to
+    # be recomputed per node - a box centred within `full_w` always has its
+    # own midpoint at exactly `CANVAS_WIDTH / 2`, whatever its width is.
+    center_x = CANVAS_WIDTH / 2
     gap = 60.0
-    x = MARGIN
     y = top
     elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
     # Diagram-correctness audit: an edge label used to be drawn directly on
@@ -4109,9 +4128,8 @@ def _layout_dfd(
     previous_bottom: float | None = None
     for index, node in enumerate(nodes):
         if previous_bottom is not None:
-            mid_x = x + box_w / 2
             elements.append(
-                f'<line x1="{mid_x:.1f}" y1="{previous_bottom:.1f}" x2="{mid_x:.1f}" '
+                f'<line x1="{center_x:.1f}" y1="{previous_bottom:.1f}" x2="{center_x:.1f}" '
                 f'y2="{y - 4:.1f}" stroke="{theme.accent_color}" stroke-width="2" '
                 f'marker-end="url(#diagram-arrow)"/>'
             )
@@ -4125,8 +4143,20 @@ def _layout_dfd(
         role = node.shape_role.strip().lower()
         colors = _DFD_COLORS.get(role, _DFD_COLORS[""])
         if role in ("entity", "store"):
+            # A manual per-node WIDTH override (the editor's drag-resize
+            # overlay) - this box ordinarily spans the full page content
+            # width (nothing else ever shares this single column to budge),
+            # so the override can both widen it up to the usual
+            # `_MAX_NODE_OVERRIDE_W` ceiling and narrow it down to the usual
+            # floor, unlike e.g. architecture_diagram's leaf override (which
+            # is only ever a floor over a tighter content-driven default).
+            node_w = (
+                full_w if node.width is None
+                else min(_MAX_NODE_OVERRIDE_W, max(_MIN_NODE_OVERRIDE_W, node.width))
+            )
+            node_x = center_x - node_w / 2
             svg, height = _node_block(
-                node, x=x, y=y, width=box_w, theme=theme,
+                node, x=node_x, y=y, width=node_w, theme=theme,
                 box_shape="sharp" if role == "entity" else "store", colors=colors,
             )
             elements.append(svg)
@@ -4147,13 +4177,24 @@ def _layout_dfd(
             # 13.0 `_fit_boxed_text` base_size - a real, confirmed
             # regression that fix itself introduced: labels stopped
             # truncating but came out too small to read.
-            sizing = _circle_node_size(node.label, min_radius=_DFD_PROCESS_R, font_size=_DFD_LABEL_SIZE)
+            #
+            # A manual per-node WIDTH override raises this floor exactly
+            # the same way - `_circle_node_size`'s own "grows past its
+            # minimum, never shrinks below content need" guarantee means a
+            # smaller override never truncates a label that genuinely needs
+            # more room, the same safety every other override in this
+            # module already has.
+            min_radius = (
+                _DFD_PROCESS_R if node.width is None
+                else min(_MAX_NODE_OVERRIDE_W, max(_MIN_NODE_OVERRIDE_W, node.width)) / 2
+            )
+            sizing = _circle_node_size(node.label, min_radius=min_radius, font_size=_DFD_LABEL_SIZE)
             radius = sizing[1]
             cy = y + radius
             fill, stroke = colors
             svg, radius = _circle_node(
-                node.label, cx=x + box_w / 2, cy=cy, theme=theme, number="", fill=fill, stroke=stroke,
-                min_radius=_DFD_PROCESS_R, font_size=_DFD_LABEL_SIZE, detail=node.detail, sizing=sizing,
+                node.label, cx=center_x, cy=cy, theme=theme, number="", fill=fill, stroke=stroke,
+                min_radius=min_radius, font_size=_DFD_LABEL_SIZE, detail=node.detail, sizing=sizing,
             )
             elements.append(svg)
             height = radius * 2
@@ -4162,7 +4203,7 @@ def _layout_dfd(
 
     total_height = y - gap - top if nodes else 0.0
     if key_entries:
-        key_rows, key_h = _key_table_rows(key_entries, top=top + total_height + 24.0, width=box_w, theme=theme)
+        key_rows, key_h = _key_table_rows(key_entries, top=top + total_height + 24.0, width=full_w, theme=theme)
         elements.extend(key_rows)
         total_height += 24.0 + key_h
     return elements, total_height
@@ -13557,6 +13598,37 @@ _FLOW_NETWORK_SELF_LOOP_TOP_RESERVE = _FLOW_NETWORK_SELF_LOOP_RISE + 12.0
 _LOOPBACK_COLOR = "#b45309"
 
 
+def _flow_network_node_width(node: DiagramNode) -> float:
+    """Each box's own width - content-driven growth past the
+    `_FLOW_NETWORK_BOX_W` floor (the same "a long unbreakable word must
+    widen the box, never mid-word-break it" rule architecture_diagram's own
+    leaf sizing already follows, adapted here since every box in this kind
+    shares that same `_node_block` primitive) plus a manual per-node WIDTH
+    override (the editor's drag-resize overlay) as a further floor on top,
+    mirroring `_clamp_node_size_override`'s own "override only ever grows
+    the box, an auto-fit pass never exists to safely shrink back below what
+    the text needs" convention. Deliberately a per-node floor, not the flat
+    shared `box_w` every row used to draw at regardless of content - a real,
+    confirmed complaint (a production course's "Federated sign-in flow"
+    diagram: every box rendered at the same cramped ~190px regardless of
+    how much label/detail text it actually held, and the editor had no
+    width/height drag control for this kind at all, unlike flow_chart/
+    process/decision_tree/architecture_diagram)."""
+    node_font = _clamp_node_font_override(node, LABEL_SIZE)
+    label_size = _scaled_font_size(node_font)
+    detail_size = _scaled_font_size(node_font * (DETAIL_SIZE / LABEL_SIZE))
+    longest_label_word = max((len(w) for w in node.label.split()), default=0)
+    longest_detail_word = max((len(w) for w in node.detail.split()), default=0)
+    needed_inner_w = max(
+        longest_label_word * label_size * _BOLD_RATIO,
+        longest_detail_word * detail_size * _SANS_RATIO,
+    )
+    width = max(_FLOW_NETWORK_BOX_W, needed_inner_w + 2 * BOX_PADDING + 6.0)
+    if node.width is not None:
+        width = max(width, min(_MAX_NODE_OVERRIDE_W, max(_MIN_NODE_OVERRIDE_W, node.width)))
+    return width
+
+
 def _layout_flow_network(
     nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
 ) -> tuple[list[str], float, float]:
@@ -13576,7 +13648,21 @@ def _layout_flow_network(
     stage" apart at a glance. Every edge's own label lives in the Key
     table below, same convention network_mesh/feedback_loop_process
     already use, keeping the diagram itself uncluttered regardless of how
-    many connections it has."""
+    many connections it has.
+
+    Each box's own width is now content-driven (and honours a manual
+    per-node WIDTH override, via `_flow_network_node_width`) rather than
+    one flat `_FLOW_NETWORK_BOX_W` for every box regardless of content -
+    see that function's own docstring for the real, confirmed complaint
+    this fixes (a branching data_flow_diagram's content, once correctly
+    retried/pinned to this kind - see `_dfd_branching_issue` - still
+    rendered every box at the exact same cramped width, with the
+    editor's drag-resize overlay not even offered for this kind at all).
+    A lone single-item row (the common shape a purely sequential stretch
+    of an otherwise-branching network falls into) stretches to the page's
+    own full content width, the same fix already shipped for
+    architecture_diagram/decision_tree's identical "doesn't use the full
+    page" bug."""
     node_ids = [n.id for n in nodes if n.id]
     if not node_ids:
         return [], CANVAS_WIDTH, 0.0
@@ -13643,9 +13729,32 @@ def _layout_flow_network(
         and row_index[level[edge.target]] - row_index[level[edge.source]] >= 2
     }
 
-    box_w = _FLOW_NETWORK_BOX_W
     gap_x = _FLOW_NETWORK_COL_GAP
-    row_widths = {lv: len(rows[lv]) * box_w + (len(rows[lv]) - 1) * gap_x for lv in row_levels}
+    box_widths: dict[str, float] = {nid: _flow_network_node_width(by_id[nid]) for nid in node_ids}
+    # A row holding exactly ONE node - the common shape a purely sequential
+    # (non-branching) stretch of an otherwise-branching network falls into
+    # at that particular depth - has an entire row's worth of width to
+    # itself with nothing else ever sharing it to budge, so stretching it
+    # to the page's own full content width costs nothing and is what
+    # actually fixes "doesn't use the full page": the exact same real,
+    # confirmed bug (and the exact same fix - see `_layered_dag_rows`'s own
+    # docstring) already found and fixed for architecture_diagram and
+    # decision_tree's own lone-row case. Gated to `len(row_levels) > 1` (a
+    # genuine multi-row network, never a standalone single-node/single-row
+    # diagram that would otherwise balloon to fill the page for no reason)
+    # and to `node.width is None` (never overriding a user's own manual
+    # drag-resize choice).
+    if len(row_levels) > 1:
+        stretch_target = CANVAS_WIDTH - 2 * MARGIN
+        for lv in row_levels:
+            if len(rows[lv]) == 1:
+                nid = rows[lv][0]
+                if by_id[nid].width is None:
+                    box_widths[nid] = max(box_widths[nid], stretch_target)
+    row_widths = {
+        lv: sum(box_widths[nid] for nid in rows[lv]) + _FLOW_NETWORK_COL_GAP * (len(rows[lv]) - 1)
+        for lv in row_levels
+    }
     max_row_width = max(row_widths.values(), default=0.0)
     special_edge_count = len(back_edges) + len(skip_forward_pairs)
     rail_margin = (_FLOW_NETWORK_RAIL_GAP + 36.0 * max(0, special_edge_count - 1)) if special_edge_count else 0.0
@@ -13662,16 +13771,17 @@ def _layout_flow_network(
         row_top, row_height = y, 0.0
         for node_id in row_ids:
             node = by_id[node_id]
+            node_w = box_widths[node_id]
             role = _process_role(node)
             colors = (
                 _node_colors(node, role) if role in ("start", "end")
                 else _cycling_color_bold(node, theme, node_ids.index(node_id))
             )
-            svg, height = _node_block(node, x=x, y=y, width=box_w, theme=theme, colors=colors)
+            svg, height = _node_block(node, x=x, y=y, width=node_w, theme=theme, colors=colors)
             elements.append(svg)
-            positions[node_id] = (x + box_w / 2, y, y + height)
+            positions[node_id] = (x + node_w / 2, y, y + height)
             row_height = max(row_height, height)
-            x += box_w + gap_x
+            x += node_w + gap_x
         row_bounds[lv] = (row_top, row_top + row_height)
         y += row_height + _FLOW_NETWORK_ROW_GAP
 

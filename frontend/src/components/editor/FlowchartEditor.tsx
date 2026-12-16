@@ -45,8 +45,23 @@ import type { DiagramEdge, DiagramNode, FlowchartSpec } from "@/lib/types/docume
  * too, as a floor over the content-driven width - the same "grows but
  * never shrinks below what the text needs" convention `_node_block`'s own
  * height-override floor already uses for this kind (see
- * `_layout_architecture_diagram`'s `compute_size`). */
-const NODE_RESIZE_SUPPORTED_KINDS = new Set(["flow_chart", "process", "decision_tree", "architecture_diagram"]);
+ * `_layout_architecture_diagram`'s `compute_size`).
+ *
+ * flow_network moved here from NODE_FONT_RESIZE_SUPPORTED_KINDS below -
+ * `_flow_network_node_width` now honours `node.width` too (previously every
+ * box in this kind drew at one flat, often-cramped shared width with no
+ * override possible at all - a real, confirmed gap on a production
+ * "Federated sign-in flow" course diagram). data_flow_diagram's own single
+ * column (`_layout_dfd`) now honours `node.width` on every shape it draws -
+ * an entity/store box fully (as both a widen-past and narrow-below-default
+ * override, since this kind's box ordinarily spans the full page width with
+ * nothing to share a row with), and a process circle's own diameter floor
+ * (its `node.height` has no effect on a circle - a known, narrow gap, see
+ * `_layout_dfd`'s own docstring - never worse than the no-control-at-all
+ * this kind had before). */
+const NODE_RESIZE_SUPPORTED_KINDS = new Set([
+  "flow_chart", "process", "decision_tree", "architecture_diagram", "flow_network", "data_flow_diagram",
+]);
 
 /** Kinds whose shared box-drawing primitive (`_node_block` in
  * diagram_renderer.py) respects DiagramNode.font_size (and, as a floor,
@@ -65,10 +80,11 @@ const NODE_RESIZE_SUPPORTED_KINDS = new Set(["flow_chart", "process", "decision_
  * never exposed a control for any of them. */
 const NODE_FONT_RESIZE_SUPPORTED_KINDS = new Set([
   "hierarchy", "er_diagram", "canary_deploy", "blue_green_deploy", "swimlane",
-  "vertical", "cycle", "flow_network",
-  // architecture_diagram moved to NODE_RESIZE_SUPPORTED_KINDS above - its
-  // leaves now take a full width+height drag overlay, which already
-  // implies font-size-stepper support too (see supportsNodeFontResize).
+  "vertical", "cycle",
+  // architecture_diagram and flow_network moved to
+  // NODE_RESIZE_SUPPORTED_KINDS above - both now take a full width+height
+  // drag overlay, which already implies font-size-stepper support too (see
+  // supportsNodeFontResize).
   "feedback_loop_process", "input_process_output", "stage_gate_process",
   "converging_arrows",
   // Standalone-card kinds (not drawn through _node_block itself, but given
@@ -457,13 +473,33 @@ export function FlowchartEditor({
     // under the pointer the same frame it moves, the way a real direct-
     // manipulation handle does; the overlay self-corrects to the exact
     // real box once the debounced preview lands (see the effect above).
+    //
+    // Real, confirmed bug: a "w"/"n" (west/north) handle grew the box's
+    // width/height correctly but always kept `left`/`top` pinned at the
+    // drag's STARTING position - so dragging the LEFT edge visibly grew
+    // the box out of its RIGHT edge instead (the opposite of what every
+    // other resize handle in this codebase does - see Canvas.tsx's own
+    // `handlePointerMove`, which already shifts `x`/`y` by exactly
+    // `origin.width - next` for the same handles). A west/north drag must
+    // move that edge while keeping the OPPOSITE edge fixed: the position
+    // shift is derived from the ACTUAL (floor-clamped) width/height change,
+    // not the raw unclamped pointer delta, so the box never visually jumps
+    // once a drag hits MIN_NODE_OVERLAY_PX.
     let widthPx = drag.startWidthPx;
     let heightPx = drag.startHeightPx;
+    let overlayLeft = drag.overlayLeft;
+    let overlayTop = drag.overlayTop;
     if (drag.handle.includes("e")) widthPx = Math.max(MIN_NODE_OVERLAY_PX, drag.startWidthPx + dxPx);
-    if (drag.handle.includes("w")) widthPx = Math.max(MIN_NODE_OVERLAY_PX, drag.startWidthPx - dxPx);
+    if (drag.handle.includes("w")) {
+      widthPx = Math.max(MIN_NODE_OVERLAY_PX, drag.startWidthPx - dxPx);
+      overlayLeft = drag.overlayLeft + (drag.startWidthPx - widthPx);
+    }
     if (drag.handle.includes("s")) heightPx = Math.max(MIN_NODE_OVERLAY_PX, drag.startHeightPx + dyPx);
-    if (drag.handle.includes("n")) heightPx = Math.max(MIN_NODE_OVERLAY_PX, drag.startHeightPx - dyPx);
-    setOverlayRect({ left: drag.overlayLeft, top: drag.overlayTop, width: widthPx, height: heightPx });
+    if (drag.handle.includes("n")) {
+      heightPx = Math.max(MIN_NODE_OVERLAY_PX, drag.startHeightPx - dyPx);
+      overlayTop = drag.overlayTop + (drag.startHeightPx - heightPx);
+    }
+    setOverlayRect({ left: overlayLeft, top: overlayTop, width: widthPx, height: heightPx });
 
     // The actual spec value, in the SVG's own user units (what
     // DiagramNode.width/height and the backend clamp both speak) -

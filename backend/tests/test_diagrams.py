@@ -8145,6 +8145,45 @@ def test_data_flow_diagram_store_box_with_a_short_detail_line_is_still_centred()
     assert 'text-anchor="start"' not in text
 
 
+def test_data_flow_diagram_entity_box_honours_a_manual_width_override():
+    """Real, confirmed gap: this kind's editor drag-resize overlay was never
+    offered at all - an entity/store box always drew at the full page
+    content width with no way to narrow or widen it, even though every
+    other list-style kind in this module already supports a per-node WIDTH
+    override. An entity box ordinarily spans ~800px (nothing else ever
+    shares this single column), so the override here is exercised by
+    NARROWING it - the one direction a plain floor-only override (like
+    architecture_diagram's) could never achieve."""
+    spec = DiagramSpec(
+        kind="data_flow_diagram",
+        nodes=[DiagramNode(id="a", label="External IdP", shape_role="entity", width=300.0)],
+        edges=[],
+    )
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    match = re.search(r'<rect class="diagram-box"[^>]*? width="([\d.]+)"', text)
+    assert match, "expected a diagram-box rect"
+    assert 290.0 <= float(match.group(1)) <= 310.0
+
+
+def test_data_flow_diagram_process_circle_honours_a_manual_width_override():
+    """The width override's diameter counterpart for a process circle (see
+    `_layout_dfd`'s own docstring on why height has no effect here) -
+    confirmed both ways: a bigger override grows the circle past its
+    ordinary `_DFD_PROCESS_R` floor, exactly like a real drag-resize."""
+    spec = DiagramSpec(
+        kind="data_flow_diagram",
+        nodes=[DiagramNode(id="a", label="Validate", width=500.0)],
+        edges=[],
+    )
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    match = re.search(r'<circle class="diagram-box"[^>]*? r="([\d.]+)"', text)
+    assert match, "expected a diagram-box circle"
+    radius = float(match.group(1))
+    assert radius >= 245.0, f"expected the circle to grow with the width override, got r={radius}"
+
+
 # ---------------------------------------------------------------------------
 # er_diagram: entities, a relationship diamond, and attribute ovals
 # ---------------------------------------------------------------------------
@@ -10924,6 +10963,72 @@ class TestFlowNetworkStyle:
         text = svg_bytes.decode("utf-8")
         assert "retry once" in text
         assert "retry twice" in text
+
+    def _box_width(self, svg_bytes: bytes, node_id: str) -> float:
+        text = svg_bytes.decode("utf-8")
+        match = re.search(
+            rf'data-node-id="{node_id}"[^>]*>.*?<rect class="diagram-box"[^>]*? width="([\d.]+)"',
+            text,
+        )
+        assert match, f"no diagram-box found for node {node_id!r}"
+        return float(match.group(1))
+
+    def test_a_lone_row_in_an_otherwise_branching_network_stretches_to_fill_the_page(self):
+        """Real, confirmed bug: every box in this kind used to draw at one
+        flat `_FLOW_NETWORK_BOX_W` (190px) regardless of how much of the
+        page sat empty around a row holding just one node, in a diagram
+        that otherwise genuinely branches (so the fix can't simply be
+        skipped the way a standalone single-row diagram correctly is - see
+        the sibling `test_an_adjacent_row_edge_still_uses_the_plain_curve_
+        not_the_rail` above, a genuine 2-row/1-item-each case that must stay
+        at `CANVAS_WIDTH`, not balloon past it for no reason)."""
+        nodes = [
+            DiagramNode(id="client", label="Client"),
+            DiagramNode(id="a", label="Service A"),
+            DiagramNode(id="b", label="Service B"),
+            DiagramNode(id="gateway", label="Gateway"),
+        ]
+        edges = [
+            DiagramEdge(source="client", target="a"),
+            DiagramEdge(source="client", target="b"),
+            DiagramEdge(source="a", target="gateway"),
+            DiagramEdge(source="b", target="gateway"),
+        ]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        assert self._box_width(svg_bytes, "client") > 600.0
+        assert self._box_width(svg_bytes, "gateway") > 600.0
+
+    def test_a_manual_width_override_is_honoured_and_never_overridden_by_the_stretch(self):
+        """A real per-node drag-resize override (the editor's own width
+        handle) must win over BOTH the plain content-driven default AND the
+        lone-row auto-stretch above - confirmed by making the un-overridden
+        sibling share the SAME lone-row shape (so the auto-stretch alone
+        would otherwise make both equally wide) and asserting the override
+        stays visibly its own, smaller, explicit value."""
+        nodes = [
+            DiagramNode(id="a", label="A"),
+            DiagramNode(id="b", label="B", width=250.0),
+        ]
+        edges = [DiagramEdge(source="a", target="b")]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        width_a = self._box_width(svg_bytes, "a")
+        width_b = self._box_width(svg_bytes, "b")
+        assert width_a > 600.0, "the un-overridden sibling should still auto-stretch"
+        assert 240.0 <= width_b <= 260.0, "the manual override must win over the auto-stretch"
+
+    def test_a_long_unbreakable_word_widens_the_box_rather_than_breaking_it(self):
+        nodes = [
+            DiagramNode(id="a", label="Trigger"),
+            DiagramNode(id="b", label="Containerizationability"),
+        ]
+        edges = [DiagramEdge(source="a", target="b")]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        text = svg_bytes.decode("utf-8")
+        fragments = _node_label_fragments(text, "b")
+        _assert_no_fragment_is_a_mid_word_break(fragments, "Containerizationability")
 
 
 class TestRadialFlowStyle:
