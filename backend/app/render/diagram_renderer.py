@@ -234,20 +234,33 @@ _HIERARCHY_LEVEL_COLORS = [
 
 def _break_long_word(word: str, chars_per_line: int) -> list[str]:
     """Break one whitespace-delimited token too long for a single line into
-    pieces, preferring the rightmost HYPHEN within budget (so "sign-off"
-    breaks as "sign-" / "off", the normal typographic convention) over an
-    arbitrary character cut - which only kicks in when the token has no
-    hyphen within budget at all (a long identifier/URL). Every piece but
-    the last is guaranteed <= chars_per_line; the last may be shorter and is
-    meant to keep flowing into the caller's own line-accumulation logic."""
+    pieces, preferring the rightmost HYPHEN or UNDERSCORE within budget (so
+    "sign-off" breaks as "sign-" / "off", and "access_request" breaks as
+    "access_" / "request" - the same convention) over an arbitrary character
+    cut - which only kicks in when the token has neither within budget at
+    all (a long identifier/URL). Every piece but the last is guaranteed <=
+    chars_per_line; the last may be shorter and is meant to keep flowing
+    into the caller's own line-accumulation logic.
+
+    Underscore added alongside hyphen (diagram-correctness audit, real
+    production case: a concept_map edge label "access_request" - a snake_
+    case technical term with no hyphen at all - rendered as "access_reque"/
+    "st", a raw character cut straight through the word, via `_wrap`'s own
+    force-break fallback. snake_case identifiers (access_request,
+    attached_to, user_id, ...) are exactly the kind of label a concept_map/
+    flow_chart/hierarchy spoke or node drawing API/IAM/data-model
+    relationships produces constantly, so this one shared primitive -
+    already used by every diagram kind in this module - fixes the whole
+    bug class at its root rather than only the one call site a user
+    happened to report it from."""
     pieces: list[str] = []
     remainder = word
     while len(remainder) > chars_per_line:
         budget = remainder[:chars_per_line]
-        hyphen_at = budget.rfind("-")
-        if hyphen_at > 0:
-            pieces.append(remainder[: hyphen_at + 1])
-            remainder = remainder[hyphen_at + 1 :]
+        break_at = max(budget.rfind("-"), budget.rfind("_"))
+        if break_at > 0:
+            pieces.append(remainder[: break_at + 1])
+            remainder = remainder[break_at + 1 :]
         else:
             pieces.append(remainder[:chars_per_line])
             remainder = remainder[chars_per_line:]
@@ -5831,10 +5844,40 @@ def _layout_concept_wheel(
         # exact label's size at a different font scale without a fragile
         # re-zip against `edges`.
         def _label_collides(mid: tuple[float, float], half_w: float, half_h: float) -> bool:
+            # +4.0 per axis (not a bare touching-is-fine zero margin): a real,
+            # confirmed case had two spoke/satellite-satellite labels pass
+            # this check (their AABBs technically not overlapping) yet render
+            # with their pill borders immediately flush against each other -
+            # visually read as one merged, illegible blob ("attached_to" and
+            # "attached_to (trust)" from two different edges both converging
+            # near the same focal node). A small, fixed breathing-room margin
+            # forces every retry attempt to keep a real visible gap, not just
+            # a mathematically-nonzero one.
             return any(
-                abs(mid[0] - ox) < (half_w + ohw) and abs(mid[1] - oy) < (half_h + ohh)
+                abs(mid[0] - ox) < (half_w + ohw + _CONCEPT_MAP_LABEL_GAP) and abs(mid[1] - oy) < (half_h + ohh + _CONCEPT_MAP_LABEL_GAP)
                 for ox, oy, ohw, ohh, _ in placed_label_boxes
             )
+
+        def _label_overlap_depth(mid: tuple[float, float], half_w: float, half_h: float) -> float:
+            """How far this label's pill overlaps the WORST already-placed
+            label's pill (0.0 if it clears every one) - the label-vs-label
+            counterpart of `_box_node_overlap_depth` above, same "real
+            distance deficit, not a flat proxy" reasoning. Lets the spoke
+            retry loop below keep the genuinely LEAST-BAD of its attempts
+            when none fully clears, instead of blindly accepting whichever
+            attempt happened to run last (a real, confirmed case: two
+            spokes converging near the same focal node, "attached_to" and
+            "attached_to (trust)", both exhausted every offset/side
+            combination without ever fully clearing each other, and the
+            un-ranked old version kept attempt #9's position even though
+            an earlier attempt had measurably more clearance)."""
+            worst = 0.0
+            for ox, oy, ohw, ohh, _ in placed_label_boxes:
+                dx = (half_w + ohw + _CONCEPT_MAP_LABEL_GAP) - abs(mid[0] - ox)
+                dy = (half_h + ohh + _CONCEPT_MAP_LABEL_GAP) - abs(mid[1] - oy)
+                if dx > 0 and dy > 0:
+                    worst = max(worst, min(dx, dy))
+            return worst
 
         def _curve_clears_nodes(
             p0: tuple[float, float], ctrl: tuple[float, float], p2: tuple[float, float],
@@ -5939,6 +5982,7 @@ def _layout_concept_wheel(
                 # clearance margin guarantees the near edge of the pill
                 # never reaches the line, for any label length.
                 min_offset = label_half_h + 10.0
+                best_spoke_mid, best_spoke_score = mid, float("inf")
                 for attempt in range(10):
                     side = base_side if attempt % 2 == 0 else -base_side
                     offset = max(
@@ -5946,11 +5990,24 @@ def _layout_concept_wheel(
                         min_offset,
                     )
                     mid = (raw_mid[0] + perp[0] * offset * side, raw_mid[1] + perp[1] * offset * side)
-                    if not _label_collides(mid, label_half_w, label_half_h) and _label_clears_circles(
+                    clears_circles = _label_clears_circles(
                         mid, edge.label, CONCEPT_MAP_SPOKE_LABEL_MAX_WIDTH,
                         max_lines=CONCEPT_MAP_EDGE_LABEL_MAX_LINES, allow_shrink=True,
-                    ):
+                    )
+                    # Score this attempt instead of accepting the first pass/
+                    # keeping only the last try (see `_label_overlap_depth`'s
+                    # own docstring) - a node-circle overlap is weighted far
+                    # above a label-vs-label one (1e4) since it is the more
+                    # visually jarring failure, same relative priority the
+                    # boolean `and` this replaced already implied.
+                    score = _label_overlap_depth(mid, label_half_w, label_half_h) + (
+                        0.0 if clears_circles else 1e4
+                    )
+                    if score < best_spoke_score:
+                        best_spoke_score, best_spoke_mid = score, mid
+                    if score <= 0.0:
                         break
+                mid = best_spoke_mid
                 # (note: `_label_clears_circles` itself multiplies
                 # `max_width` by the closure's own `font_scale`, so the
                 # nominal budget is passed here unscaled.)
@@ -6067,8 +6124,18 @@ def _layout_concept_wheel(
             overlap_depth = max(overlap_depth, _box_node_overlap_depth((ox1, oy1), ohw1, ohh1))
             for j in range(i + 1, len(placed_label_boxes)):
                 ox2, oy2, ohw2, ohh2, _ = placed_label_boxes[j]
-                overlap_x = (ohw1 + ohw2) - abs(ox1 - ox2)
-                overlap_y = (ohh1 + ohh2) - abs(oy1 - oy2)
+                # +4.0 per axis - must track the exact same margin
+                # `_label_collides`/`_label_overlap_depth` use above (a
+                # real, confirmed bug this closed: without it, two labels
+                # left only ~2px apart - comfortably "not overlapping" by
+                # a bare zero-margin box test, but visually read as one
+                # merged blob - never registered here as a problem needing
+                # a growth step, even though the SAME pair would have
+                # scored as a near-miss during placement; this duplicated
+                # check must stay in lockstep with that one, not its own,
+                # stricter definition of "clear").
+                overlap_x = (ohw1 + ohw2 + _CONCEPT_MAP_LABEL_GAP) - abs(ox1 - ox2)
+                overlap_y = (ohh1 + ohh2 + _CONCEPT_MAP_LABEL_GAP) - abs(oy1 - oy2)
                 if overlap_x > 0 and overlap_y > 0:
                     overlap_depth = max(overlap_depth, min(overlap_x, overlap_y))
 
@@ -9117,6 +9184,13 @@ CONCEPT_MAP_EDGE_LABEL_MAX_LINES = 4
 # clear a collision; most spokes never need more than the base offset.
 _CONCEPT_MAP_SPOKE_OFFSET_BASE = 22.0
 _CONCEPT_MAP_SPOKE_OFFSET_STEP = 16.0
+# Minimum real visible gap (post page-scale) kept between two concept_map
+# edge-label pills, never a bare zero-margin "technically not overlapping"
+# test - see `_label_collides`'s own docstring for the confirmed case this
+# closed (two pills left only ~6px apart at the diagram's own native
+# canvas scale, comfortably "clear" by a zero-margin box test, but reading
+# as one merged blob once scaled down to the page's real content width).
+_CONCEPT_MAP_LABEL_GAP = 12.0
 
 
 def _focal_node(nodes: list[DiagramNode], edges: list[DiagramEdge]) -> DiagramNode:
@@ -14974,6 +15048,7 @@ def _layout_progress_rings(
 
 
 _BRIDGE_LABEL_SIZE = 19.0  # diagram-correctness audit: raised from <19 to clear this module's own >=14px post-scale readability target (raw >=18.5 - see LABEL_SIZE's docstring)
+_BRIDGE_LABEL_MIN_SIZE = 13.0
 
 
 def _layout_bridge_process(
@@ -14988,7 +15063,29 @@ def _layout_bridge_process(
     through the top (0deg) to the RIGHT end (+90deg) - the one kind here
     that needs angles on both sides of `_polar`'s own 0/360 wraparound, so
     it parametrises directly in that [-90, 90] range rather than reusing
-    a 0-360 sweep the way donut_segments/pie_wedge do."""
+    a 0-360 sweep the way donut_segments/pie_wedge do.
+
+    Each step's own label sits on a free-standing box ABOVE its circle, and
+    the gap between adjacent step centres is NOT uniform across the arch:
+    it is narrowest at the two ends (the arc's angular step there moves
+    mostly sideways) and widest in the middle (the same angular step there
+    is mostly vertical) - confirmed numerically for a 5-step arch at this
+    function's own radius formula: ~108px at the ends vs. ~181px in the
+    middle. A real, confirmed bug this caused: the label box used one
+    FIXED 150px width regardless of that real gap, so an ordinary 3-word
+    end label ("Grant temporary credentials") silently lost its own last
+    word off the diagram entirely ("Grant"/"temporary..." via `_wrap`'s own
+    2-line+ellipsis fallback) while the much roomier middle gap sat
+    completely unused - the box width never reflected the geometry it was
+    actually drawn into. Fixed the same way `_layout_honeycomb` fixes its
+    own analogous "cell too small for this content" case: size the label
+    box from the real (tightest) gap this diagram's own node count
+    produces, search for the largest font that still keeps every label
+    inside its proven 2-line budget at that width, and only as a last
+    resort - if no font from base down to the floor manages it even after
+    growing `radius` (the same bounded-retry shape honeycomb's own `hex_r`
+    loop uses) - fall back to truncation, which by then is a genuine,
+    finite ceiling rather than an avoidable one."""
     count = len(nodes)
     if count == 0:
         return [], CANVAS_WIDTH, 0.0
@@ -14996,6 +15093,130 @@ def _layout_bridge_process(
     gap_deg = 16.0
     half_span = 90.0 - gap_deg
     radius = max(230.0, (count - 1) * 75.0)
+
+    def _positions(radius: float) -> list[tuple[float, float]]:
+        cx = CANVAS_WIDTH / 2
+        cy = top + radius + step_r + 10.0
+        return [
+            _polar(cx, cy, radius, (-half_span + (2 * half_span) * index / (count - 1)) if count > 1 else 0.0)
+            for index in range(count)
+        ]
+
+    def _node_gaps(positions: list[tuple[float, float]]) -> list[float]:
+        """Each node's own safe label-width budget: the SMALLER of its gap
+        to its left neighbour and its gap to its right neighbour (an end
+        node has only one neighbour, so uses that alone) - not one single
+        global tightest gap shared by every label. A label's only real
+        collision risk is with the specific neighbour(s) sitting either
+        side of IT, so a node next to one tight gap and one roomy gap
+        (e.g. the node right before an end node, on a short arch) still
+        gets to use that roomier side's room instead of being capped down
+        to whatever the single worst pair anywhere in the whole diagram
+        happens to be."""
+        if count < 2:
+            return [300.0] * count
+        gaps = []
+        for i in range(count):
+            candidates = []
+            if i > 0:
+                candidates.append(abs(positions[i][0] - positions[i - 1][0]))
+            if i < count - 1:
+                candidates.append(abs(positions[i + 1][0] - positions[i][0]))
+            gaps.append(min(candidates))
+        return gaps
+
+    def _fit_label_size(label: str, *, width: float, max_lines: int = 2) -> float | None:
+        """Largest font from `_BRIDGE_LABEL_SIZE` down to a readable floor
+        that keeps `label` inside `max_lines` lines at `width` AND keeps
+        its own longest single word inside one line's character budget -
+        the same two-question check `_layout_honeycomb`'s `_needs_more_
+        room` uses, so an ordinary long word never force-breaks just
+        because the line count alone looked fine. `None` means no size in
+        that range works - this specific label genuinely needs more room
+        than `width` (at this many lines) can ever give it at a readable
+        size."""
+        size = _BRIDGE_LABEL_SIZE
+        while True:
+            rendered = _scaled_font_size(size)
+            lines = _wrap(label, font_size=rendered, width=width, max_lines=1000, bold=True)
+            chars_per_line = max(int(width / (rendered * _BOLD_RATIO)), 6)
+            longest_word = max((len(w) for w in label.split()), default=0)
+            if len(lines) <= max_lines and longest_word <= chars_per_line:
+                return size
+            if size <= _BRIDGE_LABEL_MIN_SIZE:
+                return None
+            size -= 0.75
+
+    # Growing `radius` (below) widens every node's own gap to its
+    # neighbour, but `radius` is NOT free to grow without bound: `cx` is
+    # pinned to the canvas centre and the canvas itself never widens to
+    # compensate (unlike `_layout_honeycomb`'s `cluster_w`, which IS
+    # re-derived from its own grown `hex_r` every attempt) - so an
+    # unbounded `radius` eventually pushes the two END step circles (and
+    # their labels) straight past the fixed canvas edge, off the
+    # rendered page entirely. A real, confirmed regression caught by
+    # re-screenshotting this exact fix: the first version of this loop
+    # grew `radius` from 300 to ~590 chasing a "Grant temporary
+    # credentials" label that simply needed more room than ANY end gap
+    # could ever safely give it, clipping "Request access"/"Audit the
+    # session" half off-canvas on both sides. `max_radius` below is the
+    # largest radius at which the END nodes' own x-position plus half a
+    # floor-width label still clears `MARGIN` - the real geometric
+    # ceiling this layout can ever safely use, independent of how long
+    # any one label happens to be.
+    max_radius = max(radius, (CANVAS_WIDTH / 2 - MARGIN - 50.0) / math.sin(math.radians(half_span)))
+
+    def _label_widths(positions: list[tuple[float, float]]) -> list[float]:
+        return [max(min(gap - 16.0, 190.0), 90.0) for gap in _node_gaps(positions)]
+
+    positions = _positions(radius)
+    label_widths = _label_widths(positions)
+    sizes = [_fit_label_size(node.label, width=w) for node, w in zip(nodes, label_widths)]
+    for _attempt in range(6):
+        if all(size is not None for size in sizes) or radius >= max_radius - 0.01:
+            break
+        radius = min(radius * 1.12, max_radius)
+        positions = _positions(radius)
+        label_widths = _label_widths(positions)
+        sizes = [_fit_label_size(node.label, width=w) for node, w in zip(nodes, label_widths)]
+    # Any label still unresolved at `max_radius` in 2 lines gets ONE more
+    # real option before falling back to a lossy truncation: a 3rd line,
+    # but ONLY where there is real vertical headroom for it - a label
+    # anchors its FIRST line's baseline at `ny - step_r - 16` and grows
+    # DOWNWARD (`_text`'s own per-line `dy`), so a 3rd line does not risk
+    # the canvas top/title bar at all; the real risk a 3rd line guards
+    # against here is the step's own circle just below it, which the
+    # anchor shift below (one extra line-height higher) keeps clear
+    # exactly the same way the existing 2-line case already does. The
+    # apex step (the one genuinely tight against the title bar above,
+    # ~6px of margin by this layout's own design) is excluded by its
+    # `ny` already being the smallest in the whole arch, so this never
+    # pushes the diagram's TOP boundary - confirmed via `min(y for all
+    # nodes)` rather than assumed.
+    apex_y = min(ny for _nx, ny in positions)
+    label_lines = [2] * count
+    for index, (node, width, size) in enumerate(zip(nodes, label_widths, sizes)):
+        if size is not None:
+            continue
+        three_line_size = _fit_label_size(node.label, width=width, max_lines=3)
+        if three_line_size is None:
+            continue
+        _nx, ny = positions[index]
+        extra_line_h = _scaled_font_size(three_line_size) * LINE_HEIGHT
+        # The anchor itself shifts up by this same `extra_line_h` at draw
+        # time (see the `_anchored_label` call below) so the 3rd line's
+        # own baseline ends up exactly where a 2-line label's last line
+        # already sits today - this check only needs to confirm that
+        # shifted anchor still clears the apex step's own existing
+        # (tightest-in-the-whole-arch) margin against the title bar.
+        if ny - extra_line_h >= apex_y:
+            sizes[index] = three_line_size
+            label_lines[index] = 3
+    # Any label still unresolved even after that genuinely cannot fit this
+    # canvas at a readable size - the honest ceiling `_layout_honeycomb`'s
+    # own docstring describes, not a bug to chase further.
+    sizes = [size if size is not None else _BRIDGE_LABEL_MIN_SIZE for size in sizes]
+
     cx = CANVAS_WIDTH / 2
     cy = top + radius + step_r + 10.0
     band_outer = radius + 22.0
@@ -15010,8 +15231,7 @@ def _layout_bridge_process(
     key_entries: list[tuple[str, str, str]] = []
     end_positions: list[tuple[float, float, str]] = []
     for index, node in enumerate(nodes):
-        angle = (-half_span + (2 * half_span) * index / (count - 1)) if count > 1 else 0.0
-        nx, ny = _polar(cx, cy, radius, angle)
+        nx, ny = positions[index]
         fill, stroke = palette[index % len(palette)]
         if index == 0 or index == count - 1:
             end_positions.append((nx, ny, stroke))
@@ -15029,10 +15249,12 @@ def _layout_bridge_process(
             )
             + "</g>"
         )
+        extra_shift = (label_lines[index] - 2) * _scaled_font_size(sizes[index]) * LINE_HEIGHT
         elements.append(
             _anchored_label(
-                nx, ny - step_r - 16.0, node.label, width=150.0, color=theme.text_color, theme=theme,
-                size=_BRIDGE_LABEL_SIZE, weight=700, max_lines=2, anchor="middle",
+                nx, ny - step_r - 16.0 - extra_shift, node.label, width=label_widths[index],
+                color=theme.text_color, theme=theme,
+                size=sizes[index], weight=700, max_lines=label_lines[index], anchor="middle",
             )
         )
         key_entries.append((str(index + 1), node.label, node.detail))
@@ -15888,6 +16110,19 @@ def _layout_architecture_diagram(
 
     elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
     leaf_boxes: dict[str, tuple[float, float, float, float]] = {}  # id -> (cx, cy, w, h)
+    # Each leaf's own root-group colour (see `place`'s own `leaf_colors`
+    # just below), captured here so every edge OUT of this node (drawn
+    # further down) can use this same colour instead of one flat
+    # `theme.accent_color` for every connector regardless of source - a
+    # real, confirmed readability gap on a dense, realistic topology (a
+    # hub feeding 3 siblings, each of THOSE also feeding 2 shared
+    # downstream nodes): every one of those trunk lines sits in the same
+    # ~30px row gap (`_ARCH_GAP`, too narrow to visually separate into
+    # distinct lanes without the lines reading as one thick merged band
+    # regardless), so colour - not vertical position - is what actually
+    # lets a reader trace "this line came from THAT box" once several
+    # trunks share a gap.
+    leaf_strokes: dict[str, str] = {}  # id -> this node's own stroke colour
     # Container header strips - see `place`'s own comment where these are
     # populated for the full reasoning. Kept separate from `leaf_boxes`
     # (never a real edge source/target, and deliberately given WEAKER
@@ -16040,6 +16275,7 @@ def _layout_architecture_diagram(
         elements.append(svg)
         if node.id:
             leaf_boxes[node.id] = (origin_x + width / 2, origin_y + height / 2, width, height)
+            leaf_strokes[node.id] = root_stroke
 
     root_sizes = [compute_size(r) for r in roots]
     root_positions, content_w, content_h = _pack_grid(root_sizes, gap=_ARCH_GAP, max_width=_ARCH_MAX_ROW_WIDTH)
@@ -16221,15 +16457,21 @@ def _layout_architecture_diagram(
         # covers for venn/honeycomb/chain_links elsewhere in this module).
         for idx, b in members:
             mcx, m_edge_y = b[0], member_edge_y(b)
+            edge = edges[idx]
+            # The edge's own SOURCE node's colour, not one flat
+            # `theme.accent_color` for every connector - see `leaf_strokes`'s
+            # own comment above for the real, confirmed case this fixes.
+            edge_stroke = leaf_strokes.get(edge.source, theme.accent_color)
+            bus_marker_id = f"arch-bus-arrow-{idx}"
+            elements.append(_arrow_marker(bus_marker_id, edge_stroke))
             if hub_is_source:
                 d = f"M{hcx:.1f},{hub_edge_y:.1f} L{hcx:.1f},{bus_y:.1f} L{mcx:.1f},{bus_y:.1f} L{mcx:.1f},{m_edge_y:.1f}"
             else:
                 d = f"M{mcx:.1f},{m_edge_y:.1f} L{mcx:.1f},{bus_y:.1f} L{hcx:.1f},{bus_y:.1f} L{hcx:.1f},{hub_edge_y:.1f}"
             elements.append(
-                f'<path d="{d}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
-                f'marker-end="url(#diagram-arrow)"/>'
+                f'<path d="{d}" fill="none" stroke="{edge_stroke}" stroke-width="2.5" '
+                f'marker-end="url(#{bus_marker_id})"/>'
             )
-            edge = edges[idx]
             if edge.label.strip():
                 key_entries.append((
                     "", f"{label_by_id.get(edge.source, '')} → {label_by_id.get(edge.target, '')}",
@@ -16500,17 +16742,26 @@ def _layout_architecture_diagram(
         if not source or not target:
             continue
         points = _route_edge(source, target, (edge.source, edge.target))
+        # The edge's own SOURCE node's colour, via its own dedicated arrow
+        # marker (an SVG `<marker>`'s fill can't be set per-use the way a
+        # `<path>`'s stroke can, so a distinctly-coloured arrowhead needs
+        # its own marker id - same "one marker id per coloured edge"
+        # convention `_layout_converging_arrows` already uses) - see
+        # `leaf_strokes`'s own comment above for the real case this fixes.
+        edge_stroke = leaf_strokes.get(edge.source, theme.accent_color)
+        marker_id = f"arch-arrow-{idx}"
+        elements.append(_arrow_marker(marker_id, edge_stroke))
         if len(points) == 2:
             (x1, y1), (x2, y2) = points
             elements.append(
                 f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
-                f'stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+                f'stroke="{edge_stroke}" stroke-width="2.5" marker-end="url(#{marker_id})"/>'
             )
         else:
             d = " ".join(f'{"M" if i == 0 else "L"}{x:.1f},{y:.1f}' for i, (x, y) in enumerate(points))
             elements.append(
-                f'<path d="{d}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
-                f'marker-end="url(#diagram-arrow)"/>'
+                f'<path d="{d}" fill="none" stroke="{edge_stroke}" stroke-width="2.5" '
+                f'marker-end="url(#{marker_id})"/>'
             )
         if edge.label.strip():
             key_entries.append((

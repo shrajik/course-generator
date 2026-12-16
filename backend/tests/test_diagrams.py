@@ -165,6 +165,40 @@ def test_an_explicit_null_for_a_plain_string_field_is_coerced_not_rejected():
     assert DiagramNode(id="a", label="A", x_pct=None).x_pct is None
 
 
+def test_leaked_authoring_meta_prefix_is_stripped_from_label_and_detail():
+    """Diagram-correctness audit, real production case: a generated
+    architecture_diagram's node `detail` came back from the model as
+    literal "label_note: Human access (people)" and, for a different node,
+    "bullet1: Policy Simulator or one action at a time; bullet2: Verify
+    caller identity before testing" - the model's own internal authoring
+    vocabulary (this schema's own field names, or the "bulletN" convention
+    several kinds already use for a folded-in list) leaking verbatim into
+    the field's VALUE, rendered as literal, meaningless text inside a real
+    reader's box. Stripped at every occurrence (start of string, or right
+    after a "; "/", " item separator - confirmed real cases had the SECOND
+    leaked token sitting mid-string, past the first semicolon, not just at
+    the very start), but only for these specific, distinctly-technical
+    tokens - a bare "note:"/"caption:" that could legitimately start a real
+    sentence is deliberately left untouched."""
+    node = DiagramNode(id="n", label="Testing", detail="label_note: Human access (people)")
+    assert node.detail == "Human access (people)"
+
+    node2 = DiagramNode(
+        id="n2", label="Testing",
+        detail="bullet1: Policy Simulator or one action at a time; bullet2: Verify caller identity before testing",
+    )
+    assert node2.detail == "Policy Simulator or one action at a time; Verify caller identity before testing"
+    assert "bullet" not in node2.detail.lower()
+
+    # A genuinely unrelated, legitimate use of similar-looking words must
+    # survive untouched - this is a conservative, narrow fix, not a blanket
+    # "strip anything before a colon" rule.
+    untouched = DiagramNode(id="n3", label="Testing", detail="Note: MFA is required for this role")
+    assert untouched.detail == "Note: MFA is required for this role"
+    untouched2 = DiagramNode(id="n4", label="Testing", detail="A bulleted list of items")
+    assert untouched2.detail == "A bulleted list of items"
+
+
 # ---------------------------------------------------------------------------
 # renderer (pure, AI-free)
 # ---------------------------------------------------------------------------
@@ -3760,6 +3794,108 @@ def test_concept_map_satellite_to_satellite_label_never_renders_off_canvas():
         assert x >= MARGIN - 1.0 and x + w <= canvas_w - MARGIN + 1.0
 
 
+def test_break_long_word_prefers_underscore_same_as_hyphen():
+    """Diagram-correctness audit, real production case: a concept_map edge
+    label "access_request" (a snake_case technical term, no hyphen at all)
+    rendered as "access_reque"/"st" - a raw character cut straight through
+    the word - because `_break_long_word` only ever looked for a hyphen as
+    a natural break point, never an underscore. snake_case identifiers
+    (access_request, attached_to, user_id, ...) are exactly what a
+    concept_map/flow_chart/hierarchy node or edge label describing an
+    API/IAM/data-model relationship produces constantly."""
+    from app.render.diagram_renderer import _break_long_word
+
+    assert _break_long_word("access_request", 10) == ["access_", "request"]
+    assert _break_long_word("attached_to", 10) == ["attached_", "to"]
+    # Existing hyphen behaviour must stay byte-for-byte unchanged.
+    assert _break_long_word("sign-off", 6) == ["sign-", "off"]
+
+
+def test_concept_map_edge_label_with_underscore_never_mid_word_breaks():
+    """End-to-end regression for the same bug, via `_edge_label` directly
+    at a width tight enough to force the same multi-line wrap decision a
+    real, crowded concept_map spoke makes (`allow_shrink` off, so this
+    always reaches `_wrap`'s own force-break path deterministically,
+    rather than depending on how far a shrink search happens to lower the
+    font at some other width/line-count budget) - the full render-level
+    scenario (font-scale and shrink search both live) is covered
+    separately by `test_concept_map_edge_labels_from_different_edges_
+    keep_a_visible_gap`.
+
+    Checked inline rather than via `_assert_no_fragment_is_a_mid_word_break`:
+    that shared helper only flags a break that leaves a strict substring of
+    the original word on the glued-together pair, so a word that happens to
+    force-break into exactly two pieces which together reconstruct the
+    *whole* word slips past it undetected (confirmed: it still passed this
+    exact scenario against the pre-fix, hyphen-only `_break_long_word`,
+    whose raw cut produced `['access_reque', 'st']`). Every call site of
+    that helper elsewhere in this file uses a word long enough to always
+    force 3+ pieces, where the blind spot never triggers, so the shared
+    helper is left as-is; this one test checks the real invariant directly
+    instead."""
+    from app.render.diagram_renderer import _edge_label
+
+    svg = _edge_label(100.0, 100.0, "access_request", TemplateTheme(), max_width=130.0, max_lines=4)
+    fragments = re.findall(r'<tspan[^>]*>([^<]*)</tspan>', svg)
+    assert fragments, "the 'access_request' edge label must have been drawn"
+    assert "".join(fragments) == "access_request"
+    for fragment in fragments[:-1]:
+        assert fragment.endswith("-") or fragment.endswith("_"), (
+            f"mid-word raw cut: fragment {fragment!r} in {fragments!r} does not "
+            "end with a hyphen/underscore boundary"
+        )
+
+
+def test_concept_map_edge_labels_from_different_edges_keep_a_visible_gap():
+    """Diagram-correctness audit, real production case: two DIFFERENT
+    edges converging near the same focal node (one spoke, "Role"-
+    >"Permission Policy", and one satellite-to-satellite relationship,
+    "Role"->"Trust Policy") placed their own edge-label pills only ~6px
+    apart at the diagram's native canvas scale - comfortably "not
+    overlapping" by a bare zero-margin box test, but reading as one merged,
+    illegible blob once scaled down to the page's real content width (the
+    exact "icon/text merge" defect class reported against a real generated
+    course). `_CONCEPT_MAP_LABEL_GAP` must keep every pair of edge-label
+    pills a real, visible distance apart, not just a mathematically
+    nonzero one."""
+    from app.render.diagram_renderer import _CONCEPT_MAP_LABEL_GAP
+
+    nodes = [
+        DiagramNode(id="perm", label="Permission Policy", level=0),
+        DiagramNode(id="users", label="Users (IAM principals)"),
+        DiagramNode(id="trust", label="Trust Policy"),
+        DiagramNode(id="group", label="Group"),
+        DiagramNode(id="role", label="Role"),
+        DiagramNode(id="s3", label="S3 Bucket (Resource)"),
+    ]
+    edges = [
+        DiagramEdge(source="users", target="perm", label="attached_to"),
+        DiagramEdge(source="users", target="group", label="members"),
+        DiagramEdge(source="role", target="trust", label="attached_to (trust)"),
+        DiagramEdge(source="perm", target="s3", label="access_request"),
+        DiagramEdge(source="group", target="perm", label="attached_to"),
+        DiagramEdge(source="role", target="perm", label="attached_to"),
+    ]
+    spec = DiagramSpec(kind="concept_map", title="IAM at a glance", nodes=nodes, edges=edges)
+    svg_bytes, _canvas_w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    labels = _rects_by_class(text, "diagram-edge-label")
+    assert len(labels) >= 2
+    for i in range(len(labels)):
+        x1, y1, w1, h1 = labels[i]
+        for j in range(i + 1, len(labels)):
+            x2, y2, w2, h2 = labels[j]
+            gap_x = max(x1, x2) - min(x1 + w1, x2 + w2)
+            gap_y = max(y1, y2) - min(y1 + h1, y2 + h2)
+            # Two pills clear each other if EITHER axis keeps the real
+            # minimum gap - they only read as "merged" when BOTH axes are
+            # closer than that at once.
+            assert gap_x >= _CONCEPT_MAP_LABEL_GAP - 1.0 or gap_y >= _CONCEPT_MAP_LABEL_GAP - 1.0, (
+                f"labels {i} {labels[i]} and {j} {labels[j]} are closer than "
+                f"{_CONCEPT_MAP_LABEL_GAP}px on both axes"
+            )
+
+
 def test_edge_label_wraps_long_text_instead_of_overflowing_its_pill():
     from app.render.diagram_renderer import _edge_label
 
@@ -4797,16 +4933,20 @@ def _node_label_fragments(text: str, node_id: str) -> list[str]:
 
 def _assert_no_fragment_is_a_mid_word_break(fragments: list[str], original_word: str) -> None:
     """A correct wrap never splits a single word across two fragments
-    without a hyphen boundary - each fragment must either be a whole word
-    (or several whole words) or end in a hyphen (the normal, accepted
-    typographic convention `_break_long_word`'s own docstring documents).
-    Reassembling all fragments with no separator must not contain the
-    original word broken into two adjacent lowercase-letter-only
-    fragments with no hyphen between them."""
+    without a hyphen or underscore boundary - each fragment must either be
+    a whole word (or several whole words) or end in one of those two
+    separators (the normal, accepted typographic convention
+    `_break_long_word`'s own docstring documents; underscore added
+    alongside hyphen for the same reason that function was - a snake_case
+    identifier like "access_request" has no hyphen at all, so without this
+    it force-breaks via a raw character cut same as any other mid-word
+    break would). Reassembling all fragments with no separator must not
+    contain the original word broken into two adjacent lowercase-letter-
+    only fragments with no hyphen/underscore between them."""
     for earlier, later in zip(fragments, fragments[1:]):
         if not earlier or not later:
             continue
-        if earlier.endswith("-"):
+        if earlier.endswith("-") or earlier.endswith("_"):
             continue
         # A genuine mid-word break leaves the trailing fragment lowercase
         # and the leading fragment is itself not a complete, separately
@@ -12835,6 +12975,60 @@ def test_bridge_process_pillars_connect_visually_to_their_end_steps():
     assert validate_rendered_svg(svg, kind="bridge_process") == []
 
 
+def test_bridge_process_long_end_label_is_not_truncated_or_pushed_off_canvas():
+    """Diagram-correctness audit, real production case ("IAM access
+    lifecycle", 5 steps): the gap between adjacent step centres on this
+    arch is NOT uniform - it is narrowest at the two ENDS (~108px at this
+    node count) and widest in the middle (~181px), because the same
+    angular step moves mostly sideways near the ends and mostly vertically
+    at the top. The label box used to be one fixed 150px width regardless
+    of that real gap, so an ordinary 3-word END label ("Grant temporary
+    credentials") silently dropped its own last word off the diagram
+    entirely ("Grant"/"temporary..." via `_wrap`'s 2-line+ellipsis
+    fallback) while the much roomier middle gap sat unused.
+
+    A first fix attempt (widening the label box from the real gap, then
+    growing `radius` whenever even that real gap wasn't enough) introduced
+    a DIFFERENT, equally real regression of its own: `radius` grew
+    unbounded chasing a label that simply needed more room than any end
+    gap could ever safely give it, pushing the END steps' own circles and
+    labels straight past the canvas edge. This test guards both: the real
+    word must survive AND it must never require a position outside the
+    canvas to do so (confirmed to only pass once the fix added a THIRD
+    line as the eventual, canvas-safe way to keep the whole word, rather
+    than growing `radius` past its own safe ceiling)."""
+    theme = load_template("technical").theme
+    nodes = [
+        DiagramNode(id="n0", label="Request access", detail="Submit an access request"),
+        DiagramNode(id="n1", label="Verify identity", detail="Confirm who is asking"),
+        DiagramNode(id="n2", label="Evaluate policy", detail="Check the attached policy"),
+        DiagramNode(id="n3", label="Grant temporary credentials", detail="Issue short-lived STS credentials"),
+        DiagramNode(id="n4", label="Audit the session", detail="Log and review what happened"),
+    ]
+    spec = DiagramSpec(kind="bridge_process", title="Access lifecycle", nodes=nodes)
+    svg, canvas_w, _h = render_diagram_svg(spec, theme)
+    text = svg.decode("utf-8")
+
+    # The real word must still be on the page somewhere - not silently
+    # dropped by an ellipsis-truncated fragment.
+    fragments = re.findall(r'<tspan[^>]*>([^<]*)</tspan>', text)
+    assert any("credentials" in frag for frag in fragments), (
+        f"'credentials' must survive somewhere in the rendered label fragments {fragments!r}"
+    )
+    assert not any("..." in frag for frag in fragments), f"a label was truncated: {fragments!r}"
+
+    # Every label <text> element's own anchor x (anchor="middle", so this
+    # IS the label's visual centre) must stay a real margin inside the
+    # canvas on both sides - the exact invariant the off-canvas regression
+    # broke for the two END steps.
+    label_xs = [float(m) for m in re.findall(r'<text x="([\d.]+)"[^>]*text-anchor="middle"', text)]
+    assert label_xs, "expected at least one centred label <text> element"
+    for x in label_xs:
+        assert 0.0 <= x <= canvas_w, f"label centre x={x} falls outside the 0..{canvas_w} canvas"
+
+    assert validate_rendered_svg(svg, kind="bridge_process") == []
+
+
 def test_chain_links_overlaps_each_link_with_its_neighbour():
     theme = load_template("technical").theme
     nodes = [DiagramNode(id=f"n{i}", label=f"Stage {i}", detail=f"Detail {i}") for i in range(4)]
@@ -13139,6 +13333,64 @@ def test_architecture_diagram_fan_out_and_fan_in_never_cross_a_sibling():
     from the accepted "drawn once per member" overlap this bus technique
     uses (see `_try_bus`'s own docstring)."""
     svg, w, h = render_diagram_svg(_architecture_spec(), load_template("technical").theme)
+    issues = validate_rendered_svg(svg, kind="architecture_diagram")
+    assert not any(i.kind in _ARCH_CRITICAL_KINDS for i in issues)
+
+
+def test_architecture_diagram_colours_each_connector_by_its_own_source_node():
+    """Real, confirmed readability gap (production course, dense "IAM
+    access lifecycle" topology): once 2+ independent hub-bus trunks share
+    the same ~30px row gap (`_ARCH_GAP`), there is no room to separate
+    them spatially into distinct lanes while keeping each one clear of its
+    own row's boxes (`_ARCH_EDGE_BORDER_CLEARANCE`) - every trunk used to
+    be drawn in one flat `theme.accent_color` regardless, so a reader had
+    no way to trace which line came from which box once several trunks
+    met in that gap. Fixed by colouring each edge by its own SOURCE node's
+    already-assigned cycling-palette stroke instead (same per-edge
+    `<marker>`-per-colour technique `_layout_converging_arrows` already
+    uses elsewhere in this file). Three flat top-level nodes (no
+    `parent_id`) each become their own root and so each get a distinct
+    index-based cycling colour; two edges fan into the same shared target
+    from two different sources and must end up drawn in two different,
+    source-matching colours - not the one flat `theme.accent_color` both
+    used to share."""
+    theme = load_template("technical").theme
+    a = DiagramNode(id="a", label="Service A")
+    b = DiagramNode(id="b", label="Service B")
+    c = DiagramNode(id="c", label="Shared database")
+    spec = DiagramSpec(
+        kind="architecture_diagram",
+        title="Fan-in colouring",
+        nodes=[a, b, c],
+        edges=[
+            DiagramEdge(source="a", target="c", label="writes"),
+            DiagramEdge(source="b", target="c", label="writes"),
+        ],
+    )
+    svg, w, h = render_diagram_svg(spec, theme)
+    text = svg.decode("utf-8")
+    _, expected_stroke_a = _cycling_color(a, theme, 0)
+    _, expected_stroke_b = _cycling_color(b, theme, 1)
+    assert expected_stroke_a != expected_stroke_b, "the two roots must get genuinely different palette colours"
+    # Only the arrow-ended connector elements (`marker-end=...`), never a
+    # node's own box border, which legitimately reuses this same root
+    # colour for an unrelated, pre-existing reason (see `leaf_colors` in
+    # `_layout_architecture_diagram`) and would otherwise false-positive
+    # this assertion even against the un-fixed, flat-`accent_color` code.
+    connector_strokes = [
+        m.group(1)
+        for m in re.finditer(r'<(?:path|line)[^>]*marker-end="url\(#[^"]+\)"[^>]*>', text)
+        for m in [re.search(r'stroke="([^"]+)"', m.group(0))]
+        if m
+    ]
+    assert expected_stroke_a in connector_strokes, (
+        f"Service A's own connector must be drawn in Service A's colour {expected_stroke_a!r}, "
+        f"found {connector_strokes!r}"
+    )
+    assert expected_stroke_b in connector_strokes, (
+        f"Service B's own connector must be drawn in Service B's colour {expected_stroke_b!r}, "
+        f"found {connector_strokes!r}"
+    )
     issues = validate_rendered_svg(svg, kind="architecture_diagram")
     assert not any(i.kind in _ARCH_CRITICAL_KINDS for i in issues)
 

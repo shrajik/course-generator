@@ -10,12 +10,43 @@ way a diffusion image model garbles text.
 from __future__ import annotations
 
 import ast
+import re
 
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 _AI = ConfigDict(extra="ignore")
+
+# Diagram-correctness audit, real production case: a generated
+# architecture_diagram's node `detail` text came back from the model as
+# e.g. "label_note: Human access (people)", or - the model folding a whole
+# multi-item list into one string, one leaked token per item -
+# "bullet1: Policy Simulator or one action at a time; bullet2: Verify
+# caller identity before testing" - the model's own internal authoring
+# vocabulary for ITS structured output (this module's own field names,
+# like `sublabel`, or the "bulletN" convention several other kinds already
+# use for a list folded into one string) leaking verbatim into the
+# field's actual VALUE instead of being used as the field name alone.
+# Every one of these rendered as literal, meaningless text inside a box -
+# a real, confirmed defect readers see directly, not a cosmetic one.
+# Matched conservatively (only these specific, distinctly-technical
+# tokens, never a bare "note:" or "caption:" that could legitimately
+# start a real sentence) and at EVERY such occurrence - at the very start
+# of the string, or right after a "; "/", " item separator - not just the
+# first, since one leaked `detail` string commonly has one such token per
+# folded-in list item, confirmed by the real case above where the second
+# one ("bullet2:") sat mid-string, past the first semicolon, not at the
+# very start.
+_LEAKED_META_PREFIX = re.compile(
+    r"(^|[;,]\s*)(?:label[_ ]?note|sub[_ ]?label|bullet[_ ]?\d+)\s*:\s*", re.IGNORECASE
+)
+
+
+def _strip_leaked_authoring_prefix(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    return _LEAKED_META_PREFIX.sub(r"\1", value)
 
 
 def _coerce_null_strings_to_default(cls: type[BaseModel], data: Any) -> Any:
@@ -907,7 +938,12 @@ class DiagramNode(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _coerce_nulls(cls, data: Any) -> Any:
-        return _coerce_null_strings_to_default(cls, data)
+        data = _coerce_null_strings_to_default(cls, data)
+        if isinstance(data, dict):
+            for field in ("label", "detail"):
+                if field in data:
+                    data[field] = _strip_leaked_authoring_prefix(data[field])
+        return data
 
 
 class DiagramEdge(BaseModel):
