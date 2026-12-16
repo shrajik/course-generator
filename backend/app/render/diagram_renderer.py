@@ -14257,6 +14257,39 @@ def _layout_decision_tree(
 
     def _size_at(font_size: float) -> tuple[dict[int, list[tuple[float, float]]], dict[int, float], float]:
         row_sizes = {level: [size_of(n, font_size) for n in rows[level]] for level in levels}
+        # Real, confirmed bug (the exact same "diagram doesn't use the full
+        # page" complaint just fixed for architecture_diagram - see
+        # `_layered_dag_rows`'s own docstring - reproduced here too, and
+        # for the SAME reason: a lone decision/outcome occupying a whole
+        # row by itself - the ordinary shape for any chain of sequential
+        # yes/no gates, or simply a root decision alone above its
+        # outcomes - rendered at its own bare content-driven width even
+        # though the row's full budget sat empty around it, nothing else
+        # ever sharing that row to budge (confirmed on a realistic 2-gate
+        # auth check: width/height 880x1204, as tall/narrow a shape as
+        # architecture_diagram's own pre-fix case). Gated to `len(levels)
+        # > 1` and `node.width is None` for the exact same reasons that
+        # fix's own gates are - a standalone single-row tree has no taller
+        # sibling row to visually match, and a user's own manual width
+        # choice must never be silently overridden. Decision (diamond)
+        # nodes are deliberately EXCLUDED - confirmed by actually
+        # rendering one: a rhombus's usable text area is only
+        # (width*0.5, height*0.5) at its own midline, so a long label
+        # already needs a tall, roomy diamond on its own (a 15-word
+        # question measured (380, 561) BEFORE any stretch); widening that
+        # further to the row's full 800px budget produced a visually
+        # grotesque, page-dominating diamond that made the diagram look
+        # worse, not better - the opposite of this fix's own intent. An
+        # outcome (rounded box) has no such geometry penalty - exactly
+        # what `_layout_architecture_diagram`'s own leaves (also plain
+        # rounded boxes) already stretch safely.
+        if len(levels) > 1:
+            row_target_w = CANVAS_WIDTH - 2 * MARGIN
+            for level, level_nodes in rows.items():
+                only_node = level_nodes[0]
+                if len(level_nodes) == 1 and only_node.width is None and role_of(only_node) != "decision":
+                    only_w, only_h = row_sizes[level][0]
+                    row_sizes[level][0] = (max(only_w, row_target_w), only_h)
         row_widths = {
             level: sum(w for w, _h in sizes) + _DECISION_TREE_COL_GAP * (len(sizes) - 1)
             for level, sizes in row_sizes.items()
@@ -16218,6 +16251,107 @@ def _pack_grid(
     return positions, max_x, y + row_h
 
 
+def _layered_dag_rows(
+    items: list[DiagramNode],
+    edges: list[DiagramEdge],
+    size_fn: Callable[..., tuple[float, float]],
+    *,
+    gap: float,
+    max_width: float,
+) -> tuple[list[tuple[float, float]], list[DiagramNode], float, float]:
+    """Lays `items` out in rows by real DAG depth among edges connecting
+    two of THEM (an edge to/from something outside this exact group never
+    constrains it), with a barycenter-ordering pass within each multi-item
+    row - the standard layered-graph-drawing technique (confirmed via web
+    search as the established approach for this), shared by
+    `_layout_architecture_diagram`'s own top-level roots AND each
+    container's own children. Real, confirmed bug this second use fixes: a
+    container's children used to be packed by plain authored order
+    (`_pack_grid` alone, with zero knowledge of edges between them) even
+    after the SAME bug was already fixed one level up for top-level roots -
+    nesting the exact same sequential "AWS federation bridge" chain inside
+    one container box reproduced the identical "confusing, looping
+    connectors" complaint the root-level fix was meant to solve, just one
+    level deeper. A group with no edges connecting two of its own members
+    reduces to exactly one single row in authored order - a strict no-op
+    for every group that never had this bug (most containers: independent
+    parallel children with no edge between them at all).
+
+    A SINGLE item occupying a whole row - the common shape any purely
+    sequential chain now gets at every level, since real DAG depth puts
+    each step strictly below the one before it - is stretched to fill
+    `max_width` (`size_fn(item, min_leaf_w=max_width)`, a second, optional
+    keyword `compute_size` and every other caller passed here honour):
+    a real, confirmed production bug, where such a chain rendered at a
+    fraction of the page's own width, a large blank gutter either side of
+    it inside this kind's own visibly bordered frame, because nothing else
+    was ever going to share that row to make stretching it unsafe. A
+    multi-item row is left exactly as `_pack_grid` already packs it - it
+    already uses its own row width reasonably via several side-by-side
+    boxes, and stretching it further isn't this bug.
+
+    Returns the positions and the (possibly level/barycenter-reordered)
+    items as two PARALLEL lists - never a dict keyed by node id, since a
+    node is allowed to have no id at all (this module tolerates that
+    everywhere else) - plus the group's own total (width, height), exactly
+    `_pack_grid`'s own return shape plus the reordered item list a caller
+    needs to zip against it."""
+    item_ids = {n.id for n in items if n.id}
+    preds: dict[str, list[str]] = {}
+    for edge in edges:
+        if edge.source in item_ids and edge.target in item_ids and edge.source != edge.target:
+            preds.setdefault(edge.target, []).append(edge.source)
+    levels = _dag_longest_path_levels([n.id for n in items if n.id], preds)
+
+    by_level: dict[int, list[DiagramNode]] = {}
+    for item in items:
+        by_level.setdefault(levels.get(item.id, 0) if item.id else 0, []).append(item)
+
+    level_rows: list[tuple[list[tuple[float, float]], list[DiagramNode], float, float]] = []
+    prev_order_index: dict[str, int] = {}
+    for level in sorted(by_level):
+        level_items = by_level[level]
+        if prev_order_index and len(level_items) > 1:
+            original_index = {id(n): i for i, n in enumerate(level_items)}
+
+            def _barycenter(n: DiagramNode, _preds=preds, _prev=prev_order_index) -> float:
+                idxs = [_prev[p] for p in _preds.get(n.id, []) if p in _prev]
+                return sum(idxs) / len(idxs) if idxs else float(len(_prev))
+
+            level_items = sorted(level_items, key=lambda n: (_barycenter(n), original_index[id(n)]))
+        # Stretching only fires inside a genuine multi-row CHAIN
+        # (`len(by_level) > 1`) - a standalone single-node, single-row
+        # group (the common case for a lone leaf with no container and no
+        # edges at all) has no taller siblings for a wider box to visually
+        # match, and unconditionally stretching it to `max_width` would
+        # make one small information card balloon to fill the page for no
+        # reason, which is not this bug (confirmed: this exact over-eager
+        # version broke `test_architecture_diagram_leaf_honours_a_manual_
+        # width_override`/`..._grows_with_its_own_font_size_override`,
+        # both single-leaf, single-row diagrams with nothing else to align
+        # against).
+        if len(level_items) == 1 and len(by_level) > 1:
+            level_sizes = [size_fn(level_items[0], min_leaf_w=max_width)]
+        else:
+            level_sizes = [size_fn(n) for n in level_items]
+        level_positions, level_w, level_h = _pack_grid(level_sizes, gap=gap, max_width=max_width)
+        level_rows.append((level_positions, level_items, level_w, level_h))
+        prev_order_index = {n.id: i for i, n in enumerate(level_items) if n.id}
+
+    content_w = max((lw for _, _, lw, _ in level_rows), default=0.0)
+    ordered_items: list[DiagramNode] = []
+    all_positions: list[tuple[float, float]] = []
+    y_cursor = 0.0
+    for level_positions, level_items, level_w, level_h in level_rows:
+        x_center_offset = (content_w - level_w) / 2
+        for (rel_x, rel_y), item in zip(level_positions, level_items):
+            ordered_items.append(item)
+            all_positions.append((rel_x + x_center_offset, rel_y + y_cursor))
+        y_cursor += level_h + gap
+    content_h = max(0.0, y_cursor - gap)
+    return all_positions, ordered_items, content_w, content_h
+
+
 def _arch_rect_exit_point(
     cx: float, cy: float, w: float, h: float, toward_x: float, toward_y: float
 ) -> tuple[float, float]:
@@ -16311,20 +16445,41 @@ def _layout_architecture_diagram(
     size_cache: dict[str, tuple[float, float]] = {}
     grid_cache: dict[str, tuple[list[tuple[float, float]], list[DiagramNode]]] = {}
 
-    def compute_size(node: DiagramNode) -> tuple[float, float]:
+    def compute_size(node: DiagramNode, min_leaf_w: float = 0.0) -> tuple[float, float]:
         if node.id and node.id in size_cache:
             return size_cache[node.id]
         if is_container(node):
             kids = children_of.get(node.id, []) if node.id else []
             if kids:
-                kid_sizes = [compute_size(k) for k in kids]
-                positions, content_w, content_h = _pack_grid(
-                    kid_sizes, gap=_ARCH_GAP, max_width=_ARCH_MAX_ROW_WIDTH
+                # Real, confirmed bug (the user's own "AWS federation
+                # bridge" screenshot, nested one level deeper inside a
+                # container this time): plain authored-order `_pack_grid`
+                # alone - with zero knowledge of edges between these
+                # specific children - reproduced the exact same "confusing,
+                # looping connectors" complaint already fixed for TOP-LEVEL
+                # roots just above, just one level down. `_layered_dag_rows`
+                # is the same fix, shared.
+                #
+                # `min_leaf_w` (a lone-row stretch request from a PARENT
+                # group - see `_layered_dag_rows`'s own docstring) widens
+                # this container's own INNER row budget too, not just its
+                # outer box: a stretch target that only inflated the
+                # container's own frame without it reaching this far down
+                # would just relocate the exact same "narrow content lost
+                # inside a lot of blank space" complaint one level in,
+                # rather than fixing it - passing it straight through as a
+                # bigger `max_width` here keeps it recursing correctly to
+                # whatever depth a purely sequential chain of nested
+                # containers goes, each level's own lone-row leaves
+                # stretching in turn via this exact same mechanism.
+                inner_max_width = max(_ARCH_MAX_ROW_WIDTH, min_leaf_w - 2 * _ARCH_PAD)
+                positions, kids, content_w, content_h = _layered_dag_rows(
+                    kids, edges, compute_size, gap=_ARCH_GAP, max_width=inner_max_width
                 )
                 grid_cache[node.id] = (positions, kids)
                 size = (content_w + 2 * _ARCH_PAD, content_h + _ARCH_HEADER_H + _ARCH_PAD)
             else:
-                size = (_ARCH_EMPTY_CONTAINER_W, _ARCH_EMPTY_CONTAINER_H)
+                size = (max(_ARCH_EMPTY_CONTAINER_W, min_leaf_w), _ARCH_EMPTY_CONTAINER_H)
         else:
             # Real, confirmed bug: `_node_block` wraps its label/detail at a
             # FIXED inner width (here, `_ARCH_LEAF_WIDTH` minus the icon
@@ -16369,6 +16524,41 @@ def _layout_architecture_diagram(
                 longest_detail_word * detail_size * _SANS_RATIO,
             )
             leaf_w = max(_ARCH_LEAF_WIDTH, needed_inner_w + 2 * BOX_PADDING + reserved_w + 6.0)
+            # A manual per-node WIDTH override (the editor's drag-resize
+            # overlay, same mechanism flow_chart/process/decision_tree
+            # already offer) - a FLOOR over the content-driven width above,
+            # never a shrink below it, matching how `_node_block`'s own
+            # HEIGHT-override floor just below already treats this node's
+            # `node.height` (see its docstring: "never shrinking below the
+            # box's own natural content need" - no second shrink-to-fit
+            # pass exists here to safely go narrower than the text needs).
+            if node.width is not None:
+                leaf_w = max(leaf_w, min(_MAX_NODE_OVERRIDE_W, max(_MIN_NODE_OVERRIDE_W, node.width)))
+            else:
+                # Real, confirmed bug (a production course preview
+                # screenshot: a purely sequential chain - exactly the
+                # shape the DAG-depth fix above now puts in its own
+                # single-item row at every level - rendered at barely a
+                # third of the page's width, a large blank gutter either
+                # side of it inside this kind's own visibly bordered
+                # frame). `min_leaf_w` is `_layered_dag_rows`' own
+                # lone-row stretch request (see its docstring): a solo
+                # item has an entire row's worth of width to itself with
+                # nothing else ever sharing it to budge, so stretching to
+                # fill it costs nothing and is what actually fixes
+                # "doesn't use the full page" - unlike first shrinking
+                # this kind's own 880-unit canvas floor to match a narrow
+                # `content_w` (tried and rejected as a fix here): that
+                # would have made the overall image even TALLER/narrower
+                # once embedded on the page, the opposite of what was
+                # reported. Gated to `node.width is None` so it only ever
+                # fills in for the AI-authored default, never overriding
+                # a user's own explicit drag-resize choice - confirmed via
+                # `test_architecture_diagram_leaf_honours_a_manual_width_
+                # override`, a 2-node sequential chain where the override
+                # must stay visibly DIFFERENT from its un-overridden
+                # sibling, not get stretched to match it.
+                leaf_w = max(leaf_w, min_leaf_w)
             _, height = _node_block(node, x=0.0, y=0.0, width=leaf_w, theme=theme, icon_badge=True)
             size = (leaf_w, height)
         if node.id:
@@ -16547,84 +16737,37 @@ def _layout_architecture_diagram(
     # Real, confirmed bug (the user's own "AWS federation bridge" screenshot
     # - IdP -> SAML/OIDC -> IAM Identity Center -> STS -> Console): roots
     # used to be packed purely by AUTHORED ORDER into fixed-width rows
-    # (`_pack_grid` below, unchanged as a primitive), with zero knowledge of
-    # the actual edges between them - so a genuinely sequential chain (IdP
-    # depth 0; SAML/OIDC depth 1; IAM depth 2; STS depth 3; Console depth 4)
-    # got squashed into just 2 rows (3 nodes happened to fit a row's own
-    # width budget, not 3 nodes that share a real dependency depth), forcing
-    # STS and Console into the SAME row as IAM even though both sit
-    # strictly downstream of it. Every connector between two nodes
-    # separated by more than one row-wrap then had to detour sideways and
-    # back on itself - exactly the "confusing, looping arrows" reported -
-    # not a routing bug (`_try_bus`/`_grid_route` already draw the
-    # shortest/cleanest path AVAILABLE), but a layout bug one level up: the
-    # rows themselves didn't reflect the graph's real shape.
-    #
-    # Fixed with the same textbook layered-graph-drawing technique
-    # `_dag_longest_path_levels` already documents and
-    # `_layout_flow_chart_tree`/`_layout_decision_tree`/`_swimlane_rows`
-    # already use: each root's row is its own longest-path depth among
-    # edges that connect two ROOTS (an edge into/out of a container's CHILD
-    # never constrains the container's own row - the container is still
-    # just one box at the top level), not a greedy pack-by-width guess. A
-    # root with no root-to-root edges at all (the common case - independent,
-    # parallel "layer" boxes like Frontend/Backend/Database with no direct
-    # top-level edge between them) keeps level 0 like every other such
-    # root, which reduces to EXACTLY the old single-row `_pack_grid` call on
-    # the full list in its original order - this change is a strict no-op
-    # for every diagram that never had this bug.
-    #
-    # Within a level holding more than one node, a light barycenter pass
-    # (the other half of the same standard technique - order each level by
-    # the average row-position of its already-placed predecessors in the
-    # level above) keeps related nodes vertically aligned, cutting down
-    # further avoidable crossings instead of leaving same-level siblings in
-    # arbitrary authored order once depth has already grouped them
-    # correctly.
-    root_ids_set = {r.id for r in roots if r.id}
-    root_preds: dict[str, list[str]] = {}
-    for edge in edges:
-        if edge.source in root_ids_set and edge.target in root_ids_set and edge.source != edge.target:
-            root_preds.setdefault(edge.target, []).append(edge.source)
-    root_levels = _dag_longest_path_levels([r.id for r in roots if r.id], root_preds)
-
-    by_level: dict[int, list[DiagramNode]] = {}
-    for root in roots:
-        by_level.setdefault(root_levels.get(root.id, 0) if root.id else 0, []).append(root)
-
-    level_rows: list[tuple[list[tuple[float, float]], list[DiagramNode], float, float]] = []
-    prev_order_index: dict[str, int] = {}
-    for level in sorted(by_level):
-        level_nodes = by_level[level]
-        if prev_order_index and len(level_nodes) > 1:
-            original_index = {id(n): i for i, n in enumerate(level_nodes)}
-
-            def _barycenter(n: DiagramNode, _preds=root_preds, _prev=prev_order_index) -> float:
-                idxs = [_prev[p] for p in _preds.get(n.id, []) if p in _prev]
-                return sum(idxs) / len(idxs) if idxs else float(len(_prev))
-
-            level_nodes = sorted(level_nodes, key=lambda n: (_barycenter(n), original_index[id(n)]))
-        level_sizes = [compute_size(n) for n in level_nodes]
-        level_positions, level_w, level_h = _pack_grid(level_sizes, gap=_ARCH_GAP, max_width=_ARCH_MAX_ROW_WIDTH)
-        level_rows.append((level_positions, level_nodes, level_w, level_h))
-        prev_order_index = {n.id: i for i, n in enumerate(level_nodes) if n.id}
-
-    content_w = max((lw for _, _, lw, _ in level_rows), default=0.0)
-    rel_pos_by_obj: dict[int, tuple[float, float]] = {}
-    y_cursor = 0.0
-    for level_positions, level_nodes, level_w, level_h in level_rows:
-        x_center_offset = (content_w - level_w) / 2
-        for (rel_x, rel_y), node in zip(level_positions, level_nodes):
-            rel_pos_by_obj[id(node)] = (rel_x + x_center_offset, rel_y + y_cursor)
-        y_cursor += level_h + _ARCH_GAP
-    content_h = max(0.0, y_cursor - _ARCH_GAP)
+    # (`_pack_grid` alone, with zero knowledge of the actual edges between
+    # them) - so a genuinely sequential chain got squashed into fewer rows
+    # than its real dependency depth, forcing later steps into the same row
+    # as an earlier one even though they sit strictly downstream of it, and
+    # every connector spanning more than one row-wrap had to detour
+    # sideways and back on itself - exactly the "confusing, looping arrows"
+    # reported. `_layered_dag_rows` (shared with each container's own
+    # children, a few lines below in `compute_size` - this exact bug,
+    # reported a second time, one level deeper once nested in a container)
+    # is the fix: each root's row is its own longest-path depth among edges
+    # that connect two ROOTS (an edge into/out of a container's CHILD never
+    # constrains the container's own row), with a barycenter pass to keep
+    # related same-row siblings aligned. A root with no root-to-root edges
+    # at all (the common case) keeps level 0 like every other such root,
+    # reducing to EXACTLY the old single-row `_pack_grid` call - a strict
+    # no-op for every diagram that never had this bug. Colour assignment
+    # stays keyed to each root's ORIGINAL authored order (not its new
+    # row/position), same as before this fix - purely a "give each root
+    # family a distinct connector colour" mechanism, unrelated to layout.
+    root_stroke_by_obj = {id(root): _cycling_color(root, theme, index)[1] for index, root in enumerate(roots)}
+    positions, ordered_roots, content_w, content_h = _layered_dag_rows(
+        roots, edges, compute_size, gap=_ARCH_GAP, max_width=_ARCH_MAX_ROW_WIDTH
+    )
 
     canvas_w = max(content_w + 2 * MARGIN, CANVAS_WIDTH)
     x_offset = MARGIN + max(0.0, (canvas_w - 2 * MARGIN - content_w) / 2)
-    for index, root in enumerate(roots):
-        _, root_stroke = _cycling_color(root, theme, index)
-        rel_x, rel_y = rel_pos_by_obj[id(root)]
-        place(root, origin_x=x_offset + rel_x, origin_y=top + rel_y, depth=0, root_stroke=root_stroke)
+    for root, (rel_x, rel_y) in zip(ordered_roots, positions):
+        place(
+            root, origin_x=x_offset + rel_x, origin_y=top + rel_y, depth=0,
+            root_stroke=root_stroke_by_obj[id(root)],
+        )
 
     # A direct centre-to-boundary line (below) is only safe when NOTHING
     # else sits between source and target - true for most cross-container

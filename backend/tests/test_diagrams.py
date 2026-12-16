@@ -11846,6 +11846,69 @@ def test_decision_tree_root_needing_many_wrapped_lines_is_not_truncated():
         assert word in text
 
 
+def test_decision_tree_lone_outcome_row_stretches_to_fill_the_row():
+    """Real, confirmed bug (the exact same "diagram doesn't use the full
+    page" complaint just fixed for architecture_diagram - see
+    `_layout_architecture_diagram`'s own `_layered_dag_rows` docstring):
+    a lone OUTCOME occupying a whole row by itself - a common shape once a
+    branch narrows back down to a single surviving path, e.g. a payment
+    fallback that only ever reaches one final outcome - rendered at its
+    own bare content-driven width even though the row's full budget sat
+    empty around it."""
+    nodes = [
+        DiagramNode(id="q1", label="Is the primary payment method valid?", role="decision"),
+        DiagramNode(id="q2", label="Is a backup payment method on file?", role="decision"),
+        DiagramNode(id="charge", label="Charge the primary method", role="outcome"),
+        DiagramNode(
+            id="retry",
+            label="Attempt the backup method, then notify the customer if that also fails",
+            role="outcome",
+        ),
+    ]
+    edges = [
+        DiagramEdge(source="q1", target="charge", label="Yes"),
+        DiagramEdge(source="q1", target="q2", label="No"),
+        DiagramEdge(source="q2", target="retry", label="-"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", title="Payment fallback", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg.decode("utf-8")
+    m = re.search(r'data-node-id="retry"[^>]*>.*?<rect class="diagram-box"[^>]*? width="([\d.]+)"', text)
+    assert m is not None
+    assert float(m.group(1)) > 600.0, "a lone surviving outcome should stretch to fill its own row"
+    assert validate_rendered_svg(svg, kind="decision_tree") == []
+
+
+def test_decision_tree_lone_decision_row_is_never_stretched():
+    """The same lone-row stretch above must NEVER apply to a DECISION
+    (diamond) node - confirmed by actually rendering one: a rhombus's own
+    usable text area is only (width*0.5, height*0.5) at its midline, so a
+    long question already needs a tall, roomy diamond on its own; widening
+    that further to the row's full ~800px budget produced a visually
+    grotesque, page-dominating diamond in manual testing, the opposite of
+    what this fix is meant to achieve. Only an OUTCOME (plain rounded box,
+    no such geometry penalty) is ever stretched."""
+    long_label = "Does the incoming request carry a valid, non-expired bearer token issued by a trusted identity provider"
+    nodes = [
+        DiagramNode(id="q1", label=long_label, role="decision"),
+        DiagramNode(id="a", label="Reject with 401 Unauthorized", role="outcome"),
+        DiagramNode(id="b", label="Allow the request through", role="outcome"),
+    ]
+    edges = [
+        DiagramEdge(source="q1", target="a", label="No"),
+        DiagramEdge(source="q1", target="b", label="Yes"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", title="Auth gate", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg.decode("utf-8")
+    m = re.search(r'<polygon class="diagram-box" points="([^"]+)"', text)
+    assert m is not None
+    xs = [float(p.split(",")[0]) for p in m.group(1).split()]
+    diamond_width = max(xs) - min(xs)
+    assert diamond_width < 500.0, "a lone decision diamond must size from its own content, never stretch to fill the row"
+    assert validate_rendered_svg(svg, kind="decision_tree") == []
+
+
 def test_decision_tree_with_several_wide_siblings_shrinks_to_stay_readable():
     """Real, confirmed bug (same audit): a row of 3 sibling outcomes, each
     independently capped at _MAX_PROCESS_BOX_W, still summed to a canvas
@@ -13517,33 +13580,24 @@ def test_architecture_diagram_fan_out_and_fan_in_never_cross_a_sibling():
     assert not any(i.kind in _ARCH_CRITICAL_KINDS for i in issues)
 
 
-def test_architecture_diagram_adjacent_same_row_siblings_get_a_short_direct_line():
-    """Real, confirmed bug (production course, "AWS federation bridge" -
-    a flat IdP -> SAML/OIDC -> IAM Identity Center -> STS chain): when the
-    HUB itself shares a row with its own fan-out members - not a parent
-    sitting above/below a row of siblings, the genuine case `_try_bus`'s
-    above/below branches already serve - the old same-row branch routed
-    EVERY member's entry through the gap below the whole row, so even an
-    immediately adjacent neighbour (IdP -> SAML, nothing between them at
-    all) swung on a pointless loop under the entire row instead of a
-    short, direct side-to-side line, and the two near-identical loops read
-    as confusing "spaghetti" rather than a clean architecture diagram.
-    Confirmed via git-stash against the pre-fix code: both connectors
-    below looped through the row's own gap and tripped a genuine
-    `shared_edge_segment` finding; post-fix, the adjacent pair is a plain
-    2-point line and no issue is raised.
-
-    Wrapped in one CONTAINER: a separate, later fix made every TOP-LEVEL
-    root's own row reflect its real DAG depth (see
+def test_architecture_diagram_container_children_also_follow_their_real_dag_depth():
+    """Real, confirmed bug (the user's own direct feedback on a rendered
+    sample: the TOP-LEVEL layering fix - see
     `test_architecture_diagram_follows_its_real_dag_depth_not_authored_
-    order_or_width`), so three flat, directly-connected ROOT siblings like
-    this no longer land in the same row at all any more - hub and members
-    are correctly placed in two separate rows instead, which is strictly
-    better, not a regression. A CONTAINER's own children are still packed
-    by plain authored order (`_pack_grid`, unchanged - a grouping box's
-    children aren't a DAG to be layered, just a grid to fill), so nesting
-    these same three nodes inside one preserves the exact same-row
-    geometry this test exists to guard, independent of that later fix."""
+    order_or_width` - looked good, but the SAME "confusing" squashed
+    layout still showed up one level deeper, once these exact nodes were
+    nested inside one container box). `_layered_dag_rows` is now shared by
+    both the top-level root placement AND a container's own children (see
+    `compute_size`'s container branch) - a hub and its own direct fan-out
+    members can therefore never land in the same row any more, at ANY
+    nesting depth: a direct edge always forces the target at least one row
+    deeper than its source, by construction. This test previously
+    constructed a HUB sharing a row with its own members, specifically by
+    nesting them in a container to dodge the (then root-only) fix - that
+    exact construction is now provably impossible to reproduce at all, a
+    strictly better outcome, so this test instead asserts the row
+    SEPARATION directly: the hub sits in its own row, strictly above both
+    of its fan-out members, which share one row together."""
     nodes = [
         DiagramNode(id="sys", label="System", shape_role="container"),
         DiagramNode(id="a", label="Hub Service", parent_id="sys"),
@@ -13554,38 +13608,38 @@ def test_architecture_diagram_adjacent_same_row_siblings_get_a_short_direct_line
     spec = DiagramSpec(kind="architecture_diagram", title="Same row fan", nodes=nodes, edges=edges)
     svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
     text = svg.decode("utf-8")
-    adjacent_lines = re.findall(r'<line x1="([\d.]+)" y1="([\d.]+)" x2="([\d.]+)" y2="([\d.]+)"', text)
-    assert adjacent_lines, "the immediately-adjacent hub -> member pair must get a plain direct <line>, not a routed <path>"
+
+    def _center_y(node_id: str) -> float:
+        m = re.search(
+            rf'data-node-id="{node_id}"[^>]*>.*?<rect class="diagram-box"[^>]*? y="([\d.]+)"'
+            rf'[^>]*? height="([\d.]+)"',
+            text,
+        )
+        assert m is not None, f"no box found for {node_id}"
+        y, height = float(m.group(1)), float(m.group(2))
+        return y + height / 2
+
+    hub_y, b_y, c_y = _center_y("a"), _center_y("b"), _center_y("c")
+    assert hub_y < b_y and hub_y < c_y, "the hub must sit strictly above its own fan-out members"
+    assert abs(b_y - c_y) < 1.0, "same-depth members (both depend only on the hub) must share one row"
     assert validate_rendered_svg(svg, kind="architecture_diagram") == []
 
 
-def test_architecture_diagram_non_adjacent_same_row_fan_prefers_the_shortest_detour():
-    """Companion to the adjacent-pair test above: when a straight line to a
-    non-adjacent same-row sibling IS blocked by whoever sits between (here,
-    the IdP -> OIDC edge, with SAML between them), the grid router must
-    pick the genuinely SHORTEST clear detour, not just the first one its
-    unweighted search happens to expose. Real, confirmed bug this guards
-    against: `_grid_route` used to be plain BFS (fewest grid hops, not
-    shortest real distance) - on a real "AWS federation bridge" sample
-    (IdP -> SAML/OIDC -> IAM Identity Center -> STS, each box a different
-    height) this returned a detour diving all the way down through the
-    NEXT row's own inter-row gap and back up - several hundred px - rather
-    than the far shorter dip of a few dozen px just above the row itself.
-    Dijkstra (weighted by each hop's own real length, see _grid_route's own
-    comment) fixes this directly: the detour this test asserts on is now
-    provably no longer than going around every other leaf box's own full
-    row-to-row span.
-
-    Wrapped in one CONTAINER for the same reason as the adjacent-pair test
-    above: at the TOP level this exact chain is now laid out by real DAG
-    depth (IdP, then SAML/OIDC, then IAM, ...), which already draws IdP ->
-    OIDC as its own clean bus-drop with no detour needed at all - a strictly
-    better outcome, but one that stops exercising `_grid_route`'s own
-    Dijkstra fix. Nesting the same nodes as one container's children keeps
-    them on the old, unchanged `_pack_grid` authored-order row packing, so
-    the IdP -> OIDC pair is still forced into one literal same row with
-    SAML genuinely blocking the direct line between them, exactly like
-    before."""
+def test_architecture_diagram_container_nested_chain_also_gets_five_separate_rows():
+    """Real, confirmed bug (the user's own direct feedback: the exact same
+    "AWS federation bridge" sequential chain - IdP -> SAML/OIDC -> IAM
+    Identity Center -> STS -> Console, already fixed at the TOP level, see
+    `test_architecture_diagram_follows_its_real_dag_depth_not_authored_
+    order_or_width` - still rendered as a squashed, crossing-arrow mess
+    once nested inside one container box, because a container's own
+    children were still packed by plain authored order with zero knowledge
+    of the edges between them). `_layered_dag_rows` is now shared by both
+    the top-level root placement and a container's own children (see
+    `compute_size`'s container branch), so this exact chain renders as 5
+    strictly separate rows regardless of how deep it's nested - previously
+    this nesting trick was deliberately used (see this test's own prior
+    docstring, before this fix) to dodge the root-level fix and keep
+    reproducing the bug one level down; now it can't."""
     nodes = [
         DiagramNode(id="sys", label="System", shape_role="container"),
         DiagramNode(id="idp", label="Identity Provider (IdP)", detail="Contains: User, corporate directory; enforced at IdP; Caption: Authentication; releases claims", parent_id="sys"),
@@ -13603,18 +13657,24 @@ def test_architecture_diagram_non_adjacent_same_row_fan_prefers_the_shortest_det
     spec = DiagramSpec(kind="architecture_diagram", title="AWS federation bridge", nodes=nodes, edges=edges)
     svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
     text = svg.decode("utf-8")
-    idp_to_oidc = re.search(r'<path d="([^"]+)"[^>]*marker-end="url\(#arch-arrow-1\)"', text)
-    assert idp_to_oidc is not None
-    points = [tuple(map(float, p.split(","))) for p in re.findall(r"[ML]([\d.]+,[\d.]+)", idp_to_oidc.group(1))]
-    path_length = sum(abs(x2 - x1) + abs(y2 - y1) for (x1, y1), (x2, y2) in zip(points, points[1:]))
-    # Nested in a container, going ABOVE this row is blocked by the
-    # container's own header strip, so the genuinely shortest available
-    # detour here dips BELOW the row instead, through the gap before the
-    # next one (measured 584px for this exact sample/leaf width). A
-    # regression back to "first valid path found" rather than "shortest"
-    # (the pre-fix plain-BFS bug) reliably produces a visibly longer path
-    # than this - comfortably caught well under 700px.
-    assert path_length < 700.0, f"IdP -> OIDC should take the shortest clear detour, got a {path_length:.0f}px path"
+
+    def _center_y(node_id: str) -> float:
+        m = re.search(
+            rf'data-node-id="{node_id}"[^>]*>.*?<rect class="diagram-box"[^>]*? y="([\d.]+)"'
+            rf'[^>]*? height="([\d.]+)"',
+            text,
+        )
+        assert m is not None, f"no box found for {node_id}"
+        y, height = float(m.group(1)), float(m.group(2))
+        return y + height / 2
+
+    idp_y, saml_y, oidc_y = _center_y("idp"), _center_y("saml"), _center_y("oidc")
+    iam_y, sts_y, console_y = _center_y("iam"), _center_y("sts"), _center_y("console")
+    assert idp_y < saml_y and idp_y < oidc_y
+    assert saml_y < iam_y and oidc_y < iam_y
+    assert iam_y < sts_y
+    assert sts_y < console_y
+    assert abs(saml_y - oidc_y) < 1.0
     issues = validate_rendered_svg(svg, kind="architecture_diagram")
     assert not any(i.kind in _ARCH_CRITICAL_KINDS for i in issues)
 
@@ -13676,6 +13736,116 @@ def test_architecture_diagram_follows_its_real_dag_depth_not_authored_order_or_w
     # SAML and OIDC share one real depth (both depend only on IdP) - they
     # must land in the SAME row, not be arbitrarily spread across two.
     assert abs(saml_y - oidc_y) < 1.0
+    assert validate_rendered_svg(svg, kind="architecture_diagram") == []
+
+
+def test_architecture_diagram_lone_row_in_a_sequential_chain_stretches_to_fill_the_row():
+    """Real, confirmed bug (a production course preview screenshot, the
+    user's own direct feedback): this exact "AWS federation bridge" chain,
+    once the fix above gave it 5 strictly separate rows (idp/iam/sts/
+    console each alone in their own row), rendered each of those lone
+    boxes at its own bare content-driven width (`_ARCH_LEAF_WIDTH`'s own
+    ~230px floor) even though an entire `_ARCH_MAX_ROW_WIDTH`-wide row sat
+    empty around it, nothing else ever sharing that row to budge - the
+    diagram "not using the full page", a large blank gutter either side of
+    it inside this kind's own visibly bordered frame. `_layered_dag_rows`
+    now stretches any lone single-item row, inside a genuine multi-row
+    chain, to the row's own full width."""
+    nodes = [
+        DiagramNode(id="idp", label="Identity Provider (IdP)"),
+        DiagramNode(id="saml", label="SAML"),
+        DiagramNode(id="oidc", label="OIDC"),
+        DiagramNode(id="iam", label="AWS IAM Identity Center"),
+        DiagramNode(id="sts", label="AWS STS"),
+        DiagramNode(id="console", label="AWS Console / API"),
+    ]
+    edges = [
+        DiagramEdge(source="idp", target="saml"), DiagramEdge(source="idp", target="oidc"),
+        DiagramEdge(source="saml", target="iam"), DiagramEdge(source="oidc", target="iam"),
+        DiagramEdge(source="iam", target="sts"), DiagramEdge(source="sts", target="console"),
+    ]
+    spec = DiagramSpec(kind="architecture_diagram", title="AWS federation bridge", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg.decode("utf-8")
+
+    def _leaf_width(node_id: str) -> float:
+        m = re.search(rf'data-node-id="{node_id}"[^>]*>.*?<rect class="diagram-box"[^>]*? width="([\d.]+)"', text)
+        assert m is not None, f"no box found for {node_id}"
+        return float(m.group(1))
+
+    # saml/oidc share one row together (excluded here, since a 2-item row
+    # is deliberately left unstretched - see `_layered_dag_rows`'s own
+    # docstring) - idp/iam/sts/console are each alone in their own row and
+    # must stretch close to that row's own 750.0 budget, not sit at their
+    # own bare ~230px content-driven minimum.
+    for node_id in ("idp", "iam", "sts", "console"):
+        assert _leaf_width(node_id) > 600.0, f"{node_id} should stretch to fill its lone row"
+    assert validate_rendered_svg(svg, kind="architecture_diagram") == []
+
+
+def test_architecture_diagram_leaf_honours_a_manual_width_override():
+    """The editor's drag-resize overlay (FlowchartEditor.tsx's
+    NODE_RESIZE_SUPPORTED_KINDS, extended to this kind) sets `node.width`
+    directly - `compute_size`'s leaf branch must actually widen that one
+    leaf's own box past its content-driven width, the same "a width handle
+    that silently does nothing once saved" pitfall already guarded against
+    for flow_chart/process/decision_tree. A floor, not a full replace
+    (matches `_node_block`'s own pre-existing height-override floor for
+    this kind - see `compute_size`'s own comment): it can only grow a leaf
+    past what its text needs, never shrink it below that.
+
+    No edge between "a" and "b" deliberately - two SIBLINGS sharing one row
+    (not a 2-row sequential chain) isolates this from `_layered_dag_rows`'
+    own separate lone-row auto-stretch (see its docstring): that stretch
+    deliberately skips any node carrying an explicit `node.width` (a user's
+    own choice must win over the heuristic), but it just as deliberately
+    DOES widen an un-overridden sibling in a single-item row to the row's
+    full width - which a 2-node CHAIN shape here would do to node "a" too,
+    making it unpredictably wider than this test's fixed 500.0 override and
+    defeating the comparison below for a reason unrelated to what this
+    test actually checks."""
+    nodes = [
+        DiagramNode(id="a", label="Auth Service"),
+        DiagramNode(id="b", label="Wide Leaf", width=500.0),
+    ]
+    edges: list[DiagramEdge] = []
+    spec = DiagramSpec(kind="architecture_diagram", title="Width override", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg.decode("utf-8")
+
+    def _leaf_width(node_id: str) -> float:
+        m = re.search(rf'data-node-id="{node_id}"[^>]*>.*?<rect class="diagram-box"[^>]*? width="([\d.]+)"', text)
+        assert m is not None, f"no box found for {node_id}"
+        return float(m.group(1))
+
+    default_w = _leaf_width("a")
+    overridden_w = _leaf_width("b")
+    assert overridden_w == pytest.approx(500.0, abs=0.5)
+    assert overridden_w > default_w
+    assert validate_rendered_svg(svg, kind="architecture_diagram") == []
+
+
+def test_architecture_diagram_leaf_width_override_never_shrinks_below_content_need():
+    """The floor behaviour from the test above, from the other direction:
+    a `node.width` SMALLER than the box's own natural content-driven width
+    must not actually shrink the box and truncate/overflow its label - the
+    same "never shrinks below what the text needs" rule the height
+    override already follows for this kind."""
+    nodes = [
+        DiagramNode(id="a", label="A very long label that needs real width to avoid breaking", width=50.0),
+        DiagramNode(id="b", label="B"),
+    ]
+    edges = [DiagramEdge(source="a", target="b")]
+    spec = DiagramSpec(kind="architecture_diagram", title="Width floor", nodes=nodes, edges=edges)
+    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg.decode("utf-8")
+
+    m = re.search(r'data-node-id="a"[^>]*>.*?<rect class="diagram-box"[^>]*? width="([\d.]+)"', text)
+    assert m is not None
+    # _MIN_NODE_OVERRIDE_W (120.0) alone would still be far too narrow for
+    # this label - the real floor here is the content-driven width, well
+    # above either the requested 50.0 or the override clamp's own 120.0.
+    assert float(m.group(1)) > 200.0
     assert validate_rendered_svg(svg, kind="architecture_diagram") == []
 
 

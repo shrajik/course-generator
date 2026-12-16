@@ -40,8 +40,13 @@ import type { DiagramEdge, DiagramNode, FlowchartSpec } from "@/lib/types/docume
  * does nothing once saved. flow_chart/process share the SAME underlying
  * kind - whichever of its several visual styles the content's own
  * title+labels hash happens to pick (standard column vs. tree), both now
- * respect this. */
-const NODE_RESIZE_SUPPORTED_KINDS = new Set(["flow_chart", "process", "decision_tree"]);
+ * respect this. architecture_diagram's own leaf boxes (NOT its container
+ * header strips, which still have no override) now respect `node.width`
+ * too, as a floor over the content-driven width - the same "grows but
+ * never shrinks below what the text needs" convention `_node_block`'s own
+ * height-override floor already uses for this kind (see
+ * `_layout_architecture_diagram`'s `compute_size`). */
+const NODE_RESIZE_SUPPORTED_KINDS = new Set(["flow_chart", "process", "decision_tree", "architecture_diagram"]);
 
 /** Kinds whose shared box-drawing primitive (`_node_block` in
  * diagram_renderer.py) respects DiagramNode.font_size (and, as a floor,
@@ -60,7 +65,10 @@ const NODE_RESIZE_SUPPORTED_KINDS = new Set(["flow_chart", "process", "decision_
  * never exposed a control for any of them. */
 const NODE_FONT_RESIZE_SUPPORTED_KINDS = new Set([
   "hierarchy", "er_diagram", "canary_deploy", "blue_green_deploy", "swimlane",
-  "vertical", "cycle", "flow_network", "architecture_diagram",
+  "vertical", "cycle", "flow_network",
+  // architecture_diagram moved to NODE_RESIZE_SUPPORTED_KINDS above - its
+  // leaves now take a full width+height drag overlay, which already
+  // implies font-size-stepper support too (see supportsNodeFontResize).
   "feedback_loop_process", "input_process_output", "stage_gate_process",
   "converging_arrows",
   // Standalone-card kinds (not drawn through _node_block itself, but given
@@ -784,7 +792,7 @@ export function FlowchartEditor({
             {supportsNodeResize ? (
               <p className="mb-1.5 text-[11px] text-ink-400">
                 Click a shape to select it, then drag a handle to resize that one shape directly.
-                {fixedSizeRect ? " Start/End shapes have a fixed size and can't be resized." : ""}
+                {fixedSizeRect ? " This shape has a fixed size and can't be resized." : ""}
               </p>
             ) : null}
             <div
