@@ -1133,8 +1133,103 @@ def test_flow_chart_tree_style_renders_a_genuine_branch_cleanly_and_never_trunca
     assert "…" not in text
     for node in nodes:
         assert node.label in text
-    assert "Is payment verified successfully? → Approve the order for fulfilment" in text
-    assert "Is payment verified successfully? → Reject order and notify the customer" in text
+    # "check" has two real children - a genuine branch - so each edge's
+    # own condition now draws as its own badge SHAPE beside its drop line
+    # (see _decision_branch_badge / the branch-badge tests below), not a
+    # Key table row: a reader must never look away from the diagram to
+    # learn which branch is which.
+    assert ">Yes<" in text
+    assert ">No<" in text
+    assert "Is payment verified successfully? → Approve the order for fulfilment" not in text
+    assert "Is payment verified successfully? → Reject order and notify the customer" not in text
+
+
+def test_flow_chart_tree_style_branch_badge_is_a_real_shape_not_text_on_the_arrow():
+    """Same fix as _layout_decision_tree's own branch badge (see
+    test_decision_tree_branch_badge_is_a_real_shape_not_text_on_the_arrow):
+    flow_chart's OWN "tree" style reuses the identical `_decision_branch_
+    badge` helper for a genuine 2+-way branch, so its condition is a real
+    pill SHAPE beside the connector, never bare text drawn on top of it.
+    A recognised yes/no word gets the same semantic green/red colours
+    _status_badge_pill already uses; an unrecognised condition (a named
+    gate) gets a neutral slate chip. Zero QA issues confirms the badge
+    never collides with the diamond, the outcome boxes or any arrowhead."""
+    from app.render.diagram_renderer import _flow_chart_style, flow_chart_allow_standard_only
+
+    nodes = [
+        DiagramNode(id="start", label="Start", role="start"),
+        DiagramNode(id="check", label="Monthly spend threshold?"),
+        DiagramNode(id="over", label="Flag for review"),
+        DiagramNode(id="under", label="Auto-approve"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="check"),
+        DiagramEdge(source="check", target="over", label="Over $500"),
+        DiagramEdge(source="check", target="under", label="Yes"),
+    ]
+    allow_standard = flow_chart_allow_standard_only(nodes, edges)
+    title = None
+    for i in range(300):
+        probe = f"Tree branch badge probe {i}"
+        key = probe + "|" + "|".join(n.label for n in nodes)
+        if _flow_chart_style(key, allow_standard_only=allow_standard) == "tree":
+            title = probe
+            break
+    assert title is not None
+
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    assert ">Over $500<" in text  # the neutral condition, drawn as its own badge
+    assert ">Yes<" in text
+    assert "#64748B" in text  # neutral slate stroke, for the non-yes/no condition
+    assert "#16a34a" in text  # the recognised "Yes" badge's own green stroke
+    assert "Monthly spend threshold? → Flag for review" not in text  # never duplicated into the Key table too
+
+
+def test_flow_chart_tree_style_single_child_still_uses_the_key_table():
+    """A step with only ONE normal child isn't really a "branch" -
+    _decision_branch_badge is deliberately never used for it (mirrors
+    _layout_decision_tree's identical single-edge rule); its label keeps
+    the existing, unaffected plain Key table row. "tree" style is only
+    ever picked for a diagram with a REAL branch somewhere (see
+    flow_chart_allow_standard_only), so this spec also includes one -
+    at "check" - purely to make "tree" style reachable; the single-child
+    edge under test is "under" -> "next"."""
+    from app.render.diagram_renderer import _flow_chart_style, flow_chart_allow_standard_only
+
+    nodes = [
+        DiagramNode(id="start", label="Start", role="start"),
+        DiagramNode(id="check", label="Monthly spend threshold?"),
+        DiagramNode(id="over", label="Flag for review"),
+        DiagramNode(id="under", label="Manager review"),
+        DiagramNode(id="next", label="Archive the record"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="check"),
+        DiagramEdge(source="check", target="over", label="Over $500"),
+        DiagramEdge(source="check", target="under", label="Yes"),
+        DiagramEdge(source="under", target="next", label="Approved"),
+    ]
+    allow_standard = flow_chart_allow_standard_only(nodes, edges)
+    assert allow_standard
+    title = None
+    for i in range(300):
+        probe = f"Tree single child probe {i}"
+        key = probe + "|" + "|".join(n.label for n in nodes)
+        if _flow_chart_style(key, allow_standard_only=allow_standard) == "tree":
+            title = probe
+            break
+    assert title is not None
+
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    assert "Manager review → Archive the record" in text  # unchanged single-edge behaviour
+    assert ">Over $500<" in text  # "check" still has its own real branch badges
+    assert ">Yes<" in text
 
 
 def test_dag_longest_path_levels_is_never_poisoned_by_a_cycle():

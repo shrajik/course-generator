@@ -7287,7 +7287,14 @@ def _layout_flow_chart_tree(
     OWN role/shape conventions (`_flowchart_role`: pill for start/end,
     diamond for a decision, rectangle for an ordinary step - never
     decision_tree's own decision/outcome-only vocabulary, which has no
-    notion of start/end at all)."""
+    notion of start/end at all). A genuine branch's own edge label
+    ("Yes"/"No", or whatever the two outcomes are really called - the
+    model is told to use the content's own real outcome names, never a
+    generic placeholder) draws as its own small badge SHAPE beside the
+    branch's drop line too, reusing `_decision_branch_badge` exactly as
+    `_layout_decision_tree` does - see that kind's own docstring for the
+    full "never bare text on the arrow, but also never ONLY in the Key
+    table" reasoning."""
     if not nodes:
         return [], CANVAS_WIDTH, 0.0
     _, out_edges = _flow_degrees(nodes, edges)
@@ -7520,6 +7527,16 @@ def _layout_flow_chart_tree(
             f'<line x1="{min(xs):.1f}" y1="{mid_y:.1f}" x2="{max(xs):.1f}" y2="{mid_y:.1f}" '
             f'stroke="{theme.accent_color}" stroke-width="2.5"/>'
         )
+        # A genuine branch (2+ normal children off this one node) gets each
+        # labelled child's own condition drawn as a real badge SHAPE beside
+        # its own drop line - see _decision_branch_badge's own docstring
+        # and _layout_decision_tree's identical fix for the full reasoning
+        # (a real, confirmed complaint: moving a branch's meaning ALL the
+        # way into the Key table meant a reader had to look away from the
+        # diagram entirely to learn which branch was which). A node with
+        # only one normal child isn't really a "branch" - keeps the
+        # existing plain Key table row, unchanged.
+        has_branch = len(children) > 1
         for edge, child in children:
             total = landing_total.get(edge.target, 1)
             land_x = child[0]
@@ -7533,7 +7550,14 @@ def _layout_flow_chart_tree(
                 f'L{land_x:.1f},{child[1] - 2:.1f}" '
                 f'fill="none" stroke="{theme.accent_color}" stroke-width="2.5" marker-end="url(#diagram-arrow)"/>'
             )
-            if edge.label.strip() and edge.target in by_id:
+            if edge.label.strip() and has_branch:
+                badge_cy = parent[2] + (mid_y - parent[2]) * 0.5
+                badge_max_w = max(60.0, min(220.0, child[3] + _FLOW_TREE_COL_GAP * 0.8))
+                badge_svg, _bw, _bh = _decision_branch_badge(
+                    land_x, badge_cy, edge.label.strip(), theme=theme, max_width=badge_max_w
+                )
+                elements.append(badge_svg)
+            elif edge.label.strip() and edge.target in by_id:
                 key_entries.append((
                     "", f"{by_id[source_id].label} → {by_id[edge.target].label}", edge.label.strip(),
                 ))
