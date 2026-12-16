@@ -1191,7 +1191,15 @@ def flow_blocks(
                 y = paragraph.layout.y + combined_h
                 queue.pop(0)  # consume the paragraph - it's part of this pair
                 continue
-            if current:
+            # Real, confirmed bug (same class as the generic "doesn't fit"
+            # retry further below - see its own comment): bouncing this pair
+            # to yet another fresh page unconditionally leaves a `current`
+            # that is ONLY the heading(s) this section just started on this
+            # page stranded there, blank but for that heading. Falling
+            # through to the "give up on pairing" default handling just
+            # below instead (exactly as already happens when `current` is
+            # empty) keeps the heading paired with real content.
+            if current and not all(b.type is BlockType.HEADING for b in current):
                 start_new_page()
                 queue.insert(0, block)  # retry the whole pair together, at the top of a fresh page
                 continue
@@ -1386,7 +1394,21 @@ def flow_blocks(
             queue.insert(0, tail)
             continue
 
-        if current:
+        # Real, confirmed bug (production course audit): bouncing this
+        # still-oversized/unsplittable block to yet another fresh page
+        # unconditionally, with no regard for what `current` already holds,
+        # leaves `current` behind exactly as it was - and when `current` is
+        # ONLY the heading(s) this chapter/section just started on this very
+        # page (the orphan-heading guard above moved them here precisely so
+        # real content would follow), that page gets committed holding
+        # nothing but a bare heading: a genuinely blank-looking page to a
+        # reader, the exact defect a real generated course's review flagged.
+        # Moving the block on anyway, growing THIS page instead (the same
+        # "place it and let the page grow, never clip" fallback just below
+        # already uses for the single-block, still-too-tall case - see
+        # `_page_size_for`, which sizes each page from its own blocks) keeps
+        # the heading paired with its own content rather than stranding it.
+        if current and not all(b.type is BlockType.HEADING for b in current):
             # Retry the whole block at the top of a fresh page.
             start_new_page()
             queue.insert(0, block)
@@ -1394,7 +1416,7 @@ def flow_blocks(
 
         # Fresh page, unsplittable and taller than a page: place it and let the
         # CSS grow the box rather than clipping the content.
-        block.layout.y = y
+        block.layout.y = y + gap
         block.layout.height = round(height, 2)
         current.append(block)
         y = block.layout.y + height

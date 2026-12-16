@@ -328,6 +328,45 @@ def test_an_oversized_visual_gets_a_page_grown_to_actually_contain_it():
 
 
 # ---------------------------------------------------------------------------
+# Real, confirmed production bug: a heading moved onto its own fresh page by
+# the orphan-heading guard above, immediately followed by a block that
+# genuinely does not fit alongside that heading on the SAME fresh page (but
+# would fit on an empty page by itself), used to get bounced to a THIRD page
+# unconditionally - committing the heading's own page with nothing on it but
+# that bare heading. To a reader that page is simply blank. Reproduced here
+# with a paragraph long enough to push a heading to the very edge of a page
+# (triggering MIN_ORPHAN_SPACE) followed by an image tall enough to not fit
+# next to the heading on that fresh page, but short enough to fit a fresh
+# page on its own - exactly the band that used to produce
+# [paragraph] / [HEADING alone] / [image alone] (confirmed via git-stash
+# against the pre-fix code: 3 pages, the middle one heading-only). The fix
+# keeps the block on the SAME page as the heading instead, growing that
+# page, the same "let the page grow" precedent already covering a single
+# block taller than a whole page (see the test just above).
+# ---------------------------------------------------------------------------
+
+
+def test_a_heading_moved_to_a_fresh_page_is_never_left_alone_on_it():
+    blocks = [
+        _paragraph(500),
+        _heading("Authentication and Federation Patterns"),
+        _image("concept_experience", width=666, height=950),
+    ]
+
+    pages = flow_blocks(blocks)
+    types_per_page = [[b.type for b in page] for page in pages]
+
+    assert [BlockType.HEADING] not in types_per_page, (
+        "a page must never end up holding nothing but a bare heading - "
+        f"got pages: {types_per_page}"
+    )
+    heading_page = next(page for page in pages if any(b.type is BlockType.HEADING for b in page))
+    assert any(b.type is BlockType.IMAGE for b in heading_page), (
+        "the image bounced off to a page of its own instead of staying with its heading"
+    )
+
+
+# ---------------------------------------------------------------------------
 # PDF/export fidelity: a page flow_blocks already considers a safe near-fit
 # (see layout.NEAR_FIT_TOLERANCE) must never have its OWN declared size grown
 # past the real print sheet height. A real, confirmed bug: `_page_size_for`
