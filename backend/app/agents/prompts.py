@@ -726,6 +726,36 @@ How to produce blocks:
   structural diagram, say) should use more than one - do not stop at a
   single image because it "feels like enough" when the content actually
   supports more.
+- Every diagram, flow_chart, concept_experience visual, smart_art-style
+  `image_kind: diagram`, infographic, or `image_kind: illustration` picture
+  must be immediately preceded by its own short introductory sentence - the
+  same textbook convention a printed book follows before any figure ("the
+  diagram below shows...", in spirit, never that literal phrase): a reader
+  should never land on a visual with no idea what it is about to show them.
+  Write this as the LAST paragraph/text immediately before that image
+  block, not inside the image block's own `caption`/`purpose` fields (those
+  serve a different purpose - a caption labels the figure after the fact,
+  this introduces it beforehand) - and never add a second, separate
+  "visual coming up" paragraph elsewhere; one visual gets exactly one
+  intro, directly adjacent to it, so if the visual's position in the
+  chapter ever moves, its own intro moves with it as one unit.
+  * 1-3 sentences, in simple, natural, learner-friendly textbook language -
+    not a caption, not a generic transition.
+  * It must be strictly specific to the EXACT topic, the explanation that
+    came just before it, and this particular visual's own content and
+    purpose - never generic or interchangeable with the intro before a
+    different visual. It should tell the learner WHAT they are about to
+    understand through this specific visual, not merely announce that a
+    visual exists.
+  * Never a content-free placeholder like "Let's understand this diagram",
+    "The following diagram illustrates this concept", or "Here's a visual
+    representation" - these teach nothing and would fit in front of any
+    diagram on any topic. For an operating-system architecture diagram,
+    write something like "The operating system sits between every
+    application and the physical hardware, translating each program's
+    requests into instructions the hardware can actually execute" - a
+    sentence that only makes sense in front of THIS diagram - not "Let's
+    look at the OS architecture diagram below."
 - A diagram must always illustrate the SUBJECT MATTER being taught (the
   phenomenon, mechanism, organism, system, process or comparison the chapter
   is actually about) - never the course itself. Do not diagram the syllabus,
@@ -1737,6 +1767,15 @@ Understand -> Continue rather than Read -> Read -> Read? Report a real
 problem here as an issue (e.g. a visual whose caption doesn't match what it's
 next to, or two diagrams that repeat the same point) the same way you would
 any other issue.
+
+Also check that every diagram/flow_chart/concept_experience visual/
+infographic/illustration is immediately preceded by its own short (1-3
+sentence), topic-specific introductory text telling the learner what they
+are about to understand through it - not a generic placeholder like "Let's
+understand this diagram" or "The following diagram illustrates this
+concept" (these fit in front of any diagram on any topic and teach nothing)
+and not merely the image's own caption. Flag a visual with no real intro at
+all, or one whose intro is this kind of content-free filler, as an issue.
 
 Set `technical_correctness` for technical courses (also judging code quality) and
 `practical_relevance` for non-technical courses. Leave the other one null.

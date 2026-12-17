@@ -202,14 +202,19 @@ def _readable_text_colors(fill: str, theme: TemplateTheme) -> tuple[str, str]:
 
 
 def _flow_role_colors(role: str) -> tuple[str, str]:
-    """(fill, border) for one of _FLOW_ROLE_HUES' fixed roles - the same
-    rich/dark "badge" derivation _cycling_color_bold already applies for
-    every other kind (the hue itself as the fill, a further-darkened shade
-    of that same hue as the border), applied here too so flow_chart's own
-    fixed start/end/decision/process colouring isn't the one place in this
-    module still stuck on the old pale-fill convention."""
+    """(fill, border) for one of _FLOW_ROLE_HUES' fixed roles.
+
+    Superseded direction (this module's own colour convention moved TWICE,
+    each time by an explicit, confirmed client request - see `_cycling_
+    color`'s own docstring for the first pivot, which this one later
+    followed): a light pastel fill (`_tint(hue)`) paired with the role's
+    own hue as a clearly bolder border, not the hue itself as a solid
+    fill - every fill in this module reads light/subtle now, with only
+    TEXT staying dark/bold (`_readable_text_colors` already keeps text
+    dark automatically once a fill is this light - no separate change
+    needed there)."""
     hue = _FLOW_ROLE_HUES.get(role, _FLOW_ROLE_HUES["process"])
-    return hue, _shade(hue, toward_black=0.3)
+    return _tint(hue), hue
 
 
 def _node_colors(node: DiagramNode, role: str) -> tuple[str, str]:
@@ -217,25 +222,15 @@ def _node_colors(node: DiagramNode, role: str) -> tuple[str, str]:
     the node's own `color` override when it's a valid hex, else the role's
     existing fixed _FLOW_ROLE_COLORS pair.
 
-    Real, client-reported bug: an override used to render as a PALE tint of
-    itself for the box's own fill (`_tint(stroke)`, 82% blended toward
-    white) with the raw colour only on the border - a real generated course
-    had the diagram-authoring model set legitimately dark, DIAGRAM_SYSTEM-
-    compliant hex overrides (e.g. "#374151", "#1f8a70" - both well under
-    the < 0.45 luminance bar DiagramService._normalise already enforces for
-    "too pale"), yet the resulting boxes still looked dull/washed-out next
-    to this module's own un-overridden roles, which already draw as a
-    SOLID, saturated fill (see _flow_role_colors - no pale tint at all).
-    `_cycling_color_bold` already gives every ring/wheel-style kind's own
-    override this exact bold treatment ("the box's own fill instead of a
-    pale tint, with a further-darkened shade of the same hue as its
-    border") - this brings flow_chart/decision_tree/swimlane's own
-    role-shaped boxes into line with that same, already-proven convention,
-    so an override reads exactly as rich/solid as the default it's
-    replacing, never duller."""
+    A manual override now gets the SAME pale-fill/bold-border treatment as
+    the un-overridden role colours above (see that function's own
+    docstring on this module's later, explicit "light fill, dark bold
+    text only" pivot) - the override's own raw hex is kept fully intact as
+    the border/stroke, so it is still exactly recognisable as the colour
+    the user picked, just not used as a solid fill anymore."""
     if _HEX_RE.match(node.color.strip()):
         stroke = node.color.strip()
-        return (stroke, _shade(stroke, toward_black=0.3))
+        return (_tint(stroke), stroke)
     return _flow_role_colors(role)
 
 # hierarchy: root = purple, its direct children = teal, everything deeper =
@@ -872,23 +867,14 @@ def _node_block(
         # "SmartArt list" look, instead of one colour accent floating on an
         # otherwise undifferentiated stack of cards.
         #
-        # Universal "dark, rich colours, not washed-out pastels" fix, found
-        # by an exhaustive audit that force-rendered and colour-checked
-        # EVERY flow_chart/smart_art style's own real pixels (every other
-        # style already uses this exact "hue as fill, darker shade as
-        # border" convention - see `_cycling_color_bold`/
-        # `_flow_role_colors` - this was the one spot still pale-tinting a
-        # bold colour as the fill instead): the card's own fill used to be
-        # `_tint(icon_color)`, the OLD pale convention this whole codebase
-        # moved away from everywhere else, with the real hue relegated to
-        # a thin border - this was the one `smart_art` style (its own
-        # DEFAULT/fallback one) still shipping washed-out cards. `icon_color`
-        # itself (already a validated, sufficiently dark hue - see
-        # `_cycling_color`'s own palette entries) is now the fill directly;
-        # `_readable_text_colors` below already auto-switches the label/
-        # detail text to white once it sees how dark this fill actually is.
-        fill = icon_color
-        stroke = _shade(icon_color, toward_black=0.3)
+        # Superseded direction (see `_flow_role_colors`' own docstring for
+        # the full history of this module's colour convention, which
+        # pivoted TWICE): the card's own fill is light/subtle again
+        # (`_tint(icon_color)`), with `icon_color` itself kept intact as
+        # the border - `_readable_text_colors` below already picks dark
+        # text automatically once it sees how light this fill actually is.
+        fill = _tint(icon_color)
+        stroke = icon_color
         stroke_width = 1.5
     else:
         fill = theme.accent_soft if emphasis else theme.surface_color
@@ -1392,7 +1378,7 @@ def _layout_icon_grid(
             node = nodes[index]
             label_lines, detail_lines = tile_lines[index]
             tx = row_start_x + col * (tile_w + _ICON_GRID_GAP)
-            fill, stroke = _cycling_color_bold(node, theme, index)
+            fill, stroke = _cycling_color(node, theme, index)
             label_color, detail_color = _readable_text_colors(fill, theme)
             tooltip = node.label.strip()
             if node.detail.strip():
@@ -1763,15 +1749,25 @@ def _layout_smart_art_cluster(
     elements: list[str] = []
     for index, node in enumerate(nodes):
         cx, cy = shift_x + raw_points[index][0], shift_y + raw_points[index][1]
-        _pastel_fill, fill = _cycling_color(node, theme, index)
-        elements.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="{fill}" filter="url(#{_SHADOW_FILTER_ID})"/>')
-        icon_svg = _draw_icon(node.icon, cx=cx, cy=cy, r=r * 0.48, color="#ffffff")
+        # Pastel-pivot fix: this used to discard _cycling_color's own pale
+        # half and fill the satellite circle with the bold hue directly,
+        # with no border to tell a now-pale fill apart from its background
+        # - a real stroke carries the bold identity instead, and the icon/
+        # number colour adapts to the fill's own actual darkness rather
+        # than assuming it is always dark enough for white.
+        fill, stroke = _cycling_color(node, theme, index)
+        icon_color = "#ffffff" if _relative_luminance(fill) < 0.45 else theme.text_color
+        elements.append(
+            f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="{fill}" stroke="{stroke}" '
+            f'stroke-width="2" filter="url(#{_SHADOW_FILTER_ID})"/>'
+        )
+        icon_svg = _draw_icon(node.icon, cx=cx, cy=cy, r=r * 0.48, color=icon_color)
         if icon_svg:
             elements.append(icon_svg)
         else:
             elements.append(
                 f'<text x="{cx:.1f}" y="{cy + 9.0:.1f}" font-size="26" font-weight="800" '
-                f'fill="#ffffff" text-anchor="middle" font-family="{escape(theme.font_family)}">{index + 1}</text>'
+                f'fill="{icon_color}" text-anchor="middle" font-family="{escape(theme.font_family)}">{index + 1}</text>'
             )
 
     for index, node in enumerate(nodes):
@@ -2013,18 +2009,22 @@ def _layout_smart_art_wheel(
     elements: list[str] = []
     for index, node in enumerate(nodes):
         start, end = index * sweep, (index + 1) * sweep
-        _pastel_fill, fill = _cycling_color(node, theme, index)
+        # Pastel-pivot fix: see _layout_smart_art_cluster's identical
+        # comment - the icon/number colour now adapts to the wedge's own
+        # actual darkness instead of assuming white always reads.
+        fill, wedge_stroke = _cycling_color(node, theme, index)
+        icon_color = "#ffffff" if _relative_luminance(fill) < 0.45 else theme.text_color
         path = _donut_wedge_path(cx, circle_cy, _WHEEL_INNER_R, _WHEEL_OUTER_R, start, end)
-        elements.append(f'<path d="{path}" fill="{fill}" stroke="{theme.surface_color}" stroke-width="2"/>')
+        elements.append(f'<path d="{path}" fill="{fill}" stroke="{wedge_stroke}" stroke-width="2"/>')
         mid_angle = start + sweep / 2
         icon_cx, icon_cy = _polar(cx, circle_cy, (_WHEEL_INNER_R + _WHEEL_OUTER_R) / 2, mid_angle)
-        icon_svg = _draw_icon(node.icon, cx=icon_cx, cy=icon_cy, r=_WHEEL_ICON_R * 0.72, color="#ffffff")
+        icon_svg = _draw_icon(node.icon, cx=icon_cx, cy=icon_cy, r=_WHEEL_ICON_R * 0.72, color=icon_color)
         if icon_svg:
             elements.append(icon_svg)
         else:
             elements.append(
                 f'<text x="{icon_cx:.1f}" y="{icon_cy + 7.0:.1f}" font-size="20" font-weight="800" '
-                f'fill="#ffffff" text-anchor="middle" font-family="{escape(theme.font_family)}">{index + 1}</text>'
+                f'fill="{icon_color}" text-anchor="middle" font-family="{escape(theme.font_family)}">{index + 1}</text>'
             )
 
         side = sides[index]
@@ -2204,7 +2204,7 @@ def _layout_smart_art_pinwheel(
     elements: list[str] = []
     for index, node in enumerate(nodes):
         start, end = index * sweep, (index + 1) * sweep
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         path = _pinwheel_wedge_path(cx, circle_cy, _PINWHEEL_HUB_R, _PINWHEEL_OUTER_R, _PINWHEEL_TIP_R, start, end)
         elements.append(f'<path d="{path}" fill="{fill}" stroke="{theme.surface_color}" stroke-width="2"/>')
 
@@ -2432,7 +2432,7 @@ def _layout_smart_art_arrow_ring(
     for index, node in enumerate(nodes):
         start, end = index * sweep, (index + 1) * sweep
         mid_deg = (start + end) / 2.0
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         path = _arrow_ring_blade_path(cx, circle_cy, _ARROW_RING_HUB_R, _ARROW_RING_OUTER_R, start, end, skew_deg)
         elements.append(f'<path d="{path}" fill="{fill}" stroke="{theme.surface_color}" stroke-width="2"/>')
 
@@ -2638,7 +2638,7 @@ def _layout_smart_art_arrow_wheel(
     for index, node in enumerate(nodes):
         start, end = index * sweep, (index + 1) * sweep
         mid_deg = start + sweep / 2
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, detail_color = _readable_text_colors(fill, theme)
         path = _donut_wedge_path(cx, cy, _ARROW_WHEEL_HUB_R, _ARROW_WHEEL_OUTER_R, start, end)
         tooltip = node.label.strip()
@@ -2828,7 +2828,7 @@ def _layout_smart_art_fan_wheel(
         start, end = index * sweep, (index + 1) * sweep
         mid_deg = start + sweep / 2
         tip_deg = start + sweep * _FAN_WHEEL_TIP_FRACTION
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, detail_color = _readable_text_colors(fill, theme)
         path = _pinwheel_wedge_path(cx, cy, _FAN_WHEEL_HUB_R, _FAN_WHEEL_OUTER_R, _FAN_WHEEL_TIP_R, start, end)
         tooltip = node.label.strip()
@@ -2955,7 +2955,7 @@ def _layout_smart_art_segment_wheel(
     for index, node in enumerate(nodes):
         start, end = index * sweep, (index + 1) * sweep
         mid_deg = start + sweep / 2
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, detail_color = _readable_text_colors(fill, theme)
         path = _donut_wedge_path(cx, cy, _SEGMENT_WHEEL_HUB_R, _SEGMENT_WHEEL_OUTER_R, start, end)
         tooltip = node.label.strip()
@@ -3088,7 +3088,14 @@ def _layout_smart_art_target(
         own_text_h = item_text_h[index]
         pill_h = pill_heights[index]
         row_cy = y + pill_h / 2
-        _pastel_fill, stroke = palette[index % len(palette)]
+        # Pastel-pivot fix: the pill's own fill used to be the bold hue
+        # directly, with its label text hardcoded white to match - now the
+        # pill is pastel, with its own label text colour reacting to that
+        # (see _readable_text_colors below), same as every other box this
+        # module draws. The leader line/badge icon keep the bold hue as
+        # their own colour (small accents, not the item's main fill).
+        fill, stroke = palette[index % len(palette)]
+        label_color, detail_color = _readable_text_colors(fill, theme)
 
         tooltip = node.label.strip()
         if node.detail.strip():
@@ -3123,7 +3130,7 @@ def _layout_smart_art_target(
         )
         parts.append(
             f'<rect class="diagram-box" x="{pill_x:.1f}" y="{y:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" '
-            f'rx="{pill_h / 2:.1f}" fill="{stroke}" filter="url(#{_SHADOW_FILTER_ID})"/>'
+            f'rx="{pill_h / 2:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="2" filter="url(#{_SHADOW_FILTER_ID})"/>'
         )
         badge_cx = pill_x + _TARGET_PILL_PAD_X + _TARGET_BADGE_R
         parts.append(f'<circle cx="{badge_cx:.1f}" cy="{row_cy:.1f}" r="{_TARGET_BADGE_R:.1f}" fill="{theme.surface_color}"/>')
@@ -3140,13 +3147,13 @@ def _layout_smart_art_target(
         text_top = row_cy - own_text_h / 2
         label_svg, label_h = _text(
             text_x, text_top + label_size * 0.85, label_lines, font_size=label_size, weight=700,
-            color="#ffffff", font_family=theme.font_family, anchor="start",
+            color=label_color, font_family=theme.font_family, anchor="start",
         )
         parts.append(label_svg)
         if detail_lines:
             detail_svg, _ = _text(
                 text_x, text_top + label_h + 6.0 + detail_size * 0.85, detail_lines, font_size=detail_size,
-                weight=400, color="#ffffff", font_family=theme.font_family, anchor="start",
+                weight=400, color=detail_color, font_family=theme.font_family, anchor="start",
             )
             parts.append(detail_svg)
         elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
@@ -3253,7 +3260,7 @@ def _layout_smart_art_converging_radial(
     marker_ids: list[str] = []
     for index, node in enumerate(nodes):
         card_cx, card_cy = shift_x + raw_points[index][0], shift_y + raw_points[index][1]
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, detail_color = _readable_text_colors(fill, theme)
 
         # Real-vector exit/entry points (same technique `_layout_smart_
@@ -4246,12 +4253,14 @@ def _layout_flow_chart(
 
 
 def _dfd_badge(hue: str) -> tuple[str, str]:
-    """(fill, stroke) for one _DFD_COLORS role - the role's own reference-
-    notation hue as the fill, a further-darkened shade as the border, the
-    same dark/saturated "badge" convention _cycling_color_bold/_flow_role_
-    colors already apply everywhere else (see _DFD_COLORS' own comment for
-    the pale convention this replaces)."""
-    return hue, _shade(hue, toward_black=0.3)
+    """(fill, stroke) for one _DFD_COLORS role.
+
+    Superseded direction (see `_flow_role_colors`' own docstring for the
+    full history of this module's colour convention): a light pastel fill
+    (`_tint(hue)`) with the role's own reference-notation hue kept intact
+    as a clearly bolder border - every fill in this module reads light/
+    subtle now, with only TEXT staying dark/bold."""
+    return _tint(hue), hue
 
 
 _DFD_COLORS = {
@@ -4437,13 +4446,26 @@ def _layout_dfd(
                 if override is not None
             ]
             min_radius = max(override_candidates) if override_candidates else _DFD_PROCESS_R
-            sizing = _circle_node_size(node.label, min_radius=min_radius, font_size=_DFD_LABEL_SIZE)
+            # A circle can never shrink below what its OWN label needs at
+            # its current font size (see _circle_node_size's own "grows
+            # past its minimum, never truncates" guarantee) - FlowchartEditor.
+            # tsx's "Shape text size" -/+ stepper is exactly the escape
+            # hatch for that: a smaller font genuinely needs less room,
+            # letting the circle shrink further than a width/height drag
+            # alone ever could. This used to hard-code `_DFD_LABEL_SIZE`
+            # regardless of node.font_size, so that stepper - now shown for
+            # this kind since the node_id fix above makes it selectable at
+            # all - would have silently done nothing once saved, the exact
+            # "never show a control that does nothing" trap this module
+            # otherwise avoids everywhere else (see _clamp_node_font_override).
+            font_size = _clamp_node_font_override(node, _DFD_LABEL_SIZE)
+            sizing = _circle_node_size(node.label, min_radius=min_radius, font_size=font_size)
             radius = sizing[1]
             cy = y + radius
             fill, stroke = colors
             svg, radius = _circle_node(
                 node.label, cx=center_x, cy=cy, theme=theme, number="", fill=fill, stroke=stroke,
-                min_radius=min_radius, font_size=_DFD_LABEL_SIZE, detail=node.detail, sizing=sizing,
+                min_radius=min_radius, font_size=font_size, detail=node.detail, sizing=sizing,
                 node_id=node.id,
             )
             elements.append(svg)
@@ -6078,7 +6100,7 @@ def _layout_ring_process(
             # cycling palette the petals already use is both the more
             # correct read (no step is falsely implied special) and the
             # more visually rich one.
-            fill, stroke = _cycling_color_bold(node, theme, index)
+            fill, stroke = _cycling_color(node, theme, index)
         else:
             fill, stroke = _node_colors(node, role)
         svg, used_radius = _circle_node(
@@ -6927,7 +6949,7 @@ def _layout_concept_wheel(
 
     for index, sat in enumerate(satellites):
         sx, sy, _ = positions[sat_ids[index]]
-        fill, stroke = _cycling_color_bold(sat, theme, index)
+        fill, stroke = _cycling_color(sat, theme, index)
         this_sat_font = final_sat_font if final_sat_sizings[index] is not sat_sizings[index] else RING_LABEL_SIZE
         svg, _ = _circle_node(
             sat.label, cx=sx, cy=sy, theme=theme, number=str(index + 1),
@@ -8523,7 +8545,7 @@ def _layout_process_ribbon(
         if role in ("start", "end"):
             bar_fill, stroke = _node_colors(node, role)
         else:
-            bar_fill, stroke = _cycling_color_bold(node, theme, index)
+            bar_fill, stroke = _cycling_color(node, theme, index)
         label_color, detail_color = _readable_text_colors(bar_fill, theme)
         # Per-node width/height/font_size override (editor-only, never set
         # by the writer) - see _MIN_RIBBON_BAR_W's own comment for why
@@ -8776,9 +8798,9 @@ def _layout_process_step_cards(
             card_left = cx - card_w / 2
             role = _process_role(node)
             if role in ("start", "end"):
-                header_fill, stroke = _node_colors(node, role)
+                header_fill, header_stroke = _node_colors(node, role)
             else:
-                header_fill, stroke = _cycling_color_bold(node, theme, index)
+                header_fill, header_stroke = _cycling_color(node, theme, index)
             label_color, detail_color = _readable_text_colors(header_fill, theme)
             tooltip = node.label.strip()
             if node.detail.strip():
@@ -8794,7 +8816,14 @@ def _layout_process_step_cards(
             # own header band already documents - a plain `<path>` with no
             # icon-exempt class is misread by diagram_render_qa's edge
             # scanner as an edge tracing along the card's own top border.
-            parts.append(f'<path class="diagram-icon" d="{header_path}" fill="{header_fill}"/>')
+            # Pastel-pivot fix: this header band is the ONLY coloured
+            # element on the whole card, so a bold BORDER (not fill) is
+            # what now carries a manual colour override's own identity -
+            # see _flow_role_colors' own docstring for the full history.
+            parts.append(
+                f'<path class="diagram-icon" d="{header_path}" fill="{header_fill}" '
+                f'stroke="{header_stroke}" stroke-width="2"/>'
+            )
             header_cy = card_top + header_h / 2
             icon_cx = card_left + card_w * 0.38
             # Real, confirmed quality bug: this drew an empty white circle
@@ -8806,7 +8835,7 @@ def _layout_process_step_cards(
             # comment), so only draw the circle+icon together when one is
             # actually present - an untitled blank circle looks unfinished,
             # while simply not drawing it is a normal, clean header.
-            icon_svg = _draw_icon(node.icon, cx=icon_cx, cy=header_cy, r=_STEP_CARD_ICON_R * 0.62, color=stroke)
+            icon_svg = _draw_icon(node.icon, cx=icon_cx, cy=header_cy, r=_STEP_CARD_ICON_R * 0.62, color=header_stroke)
             if icon_svg:
                 parts.append(f'<circle cx="{icon_cx:.1f}" cy="{header_cy:.1f}" r="{_STEP_CARD_ICON_R:.1f}" fill="{theme.surface_color}"/>')
                 parts.append(icon_svg)
@@ -8821,7 +8850,7 @@ def _layout_process_step_cards(
             parts.append(f'<circle cx="{num_cx:.1f}" cy="{num_cy:.1f}" r="{_STEP_CARD_NUM_R:.1f}" fill="{theme.surface_color}"/>')
             parts.append(
                 f'<text x="{num_cx:.1f}" y="{num_cy + 4.5:.1f}" font-size="13" font-weight="800" '
-                f'fill="{stroke}" text-anchor="middle" font-family="{escape(theme.font_family)}">{index + 1}</text>'
+                f'fill="{header_stroke}" text-anchor="middle" font-family="{escape(theme.font_family)}">{index + 1}</text>'
             )
             label_size, detail_size = card_fonts[index]
             text_top = card_top + header_h + 16.0
@@ -8935,7 +8964,7 @@ def _layout_process_zigzag(
         if role in ("start", "end"):
             card_fill, stroke = _node_colors(node, role)
         else:
-            card_fill, stroke = _cycling_color_bold(node, theme, index)
+            card_fill, stroke = _cycling_color(node, theme, index)
         label_color, detail_color = _readable_text_colors(card_fill, theme)
         node_font = _clamp_node_font_override(node, _ZIGZAG_LABEL_SIZE)
         card_w = (
@@ -9140,7 +9169,7 @@ def _layout_process_banner(
         if role in ("start", "end"):
             band_fill, stroke = _node_colors(node, role)
         else:
-            band_fill, stroke = _cycling_color_bold(node, theme, index)
+            band_fill, stroke = _cycling_color(node, theme, index)
         label_color, detail_color = _readable_text_colors(band_fill, theme)
         band_cy = y + band_h / 2
         tooltip = node.label.strip()
@@ -9281,11 +9310,16 @@ def _layout_process_scurve(
     for index, node in enumerate(nodes):
         label_lines, detail_lines, card_h, label_size, detail_size = cards[index]
         role = _process_role(node)
+        # Pastel-pivot fix: see _flow_role_colors' own docstring for the
+        # full history - this style's own start/end badge used to swap in
+        # the role's darker shade as a solid flat fill; _node_colors' own
+        # (fill, stroke) pair is now already light/subtle, so that swap is
+        # no longer needed (and would otherwise re-bold this one badge
+        # while every other style's start/end stays light).
         if role in ("start", "end"):
             fill, stroke = _node_colors(node, role)
-            fill = stroke
         else:
-            fill, stroke = _cycling_color_bold(node, theme, index)
+            fill, stroke = _cycling_color(node, theme, index)
         label_color, detail_color = _readable_text_colors(fill, theme)
 
         tooltip = node.label.strip()
@@ -9544,9 +9578,9 @@ def _layout_process_chain(
             cx = x + block_w / 2
             role = _process_role(node)
             if role in ("start", "end"):
-                header_fill, stroke = _node_colors(node, role)
+                header_fill, header_stroke = _node_colors(node, role)
             else:
-                header_fill, stroke = _cycling_color_bold(node, theme, index)
+                header_fill, header_stroke = _cycling_color(node, theme, index)
             header_text_color, _ = _readable_text_colors(header_fill, theme)
             tooltip = node.label.strip()
             if node.detail.strip():
@@ -9565,7 +9599,13 @@ def _layout_process_chain(
             # own boundary was repeatedly misread as an edge crossing the
             # very node it is drawn on top of (confirmed: this was the
             # real cause of a wall of false `edge_crosses_node` issues).
-            parts.append(f'<path class="diagram-icon" d="{header_path}" fill="{header_fill}"/>')
+            # Pastel-pivot fix: see _layout_process_step_cards' identical
+            # comment - a bold BORDER (not fill) now carries this header's
+            # own colour identity.
+            parts.append(
+                f'<path class="diagram-icon" d="{header_path}" fill="{header_fill}" '
+                f'stroke="{header_stroke}" stroke-width="2"/>'
+            )
             parts.append(
                 f'<text x="{cx:.1f}" y="{block_top + _CHAIN_HEADER_H / 2 + label_size * 0.35:.1f}" '
                 f'font-size="{label_size * 1.1:.1f}" font-weight="800" fill="{header_text_color}" '
@@ -9824,7 +9864,7 @@ def _layout_process_spiral(
         if role in ("start", "end"):
             fill, stroke = _node_colors(node, role)
         else:
-            fill, stroke = _cycling_color_bold(node, theme, index)
+            fill, stroke = _cycling_color(node, theme, index)
         svg, _used_radius = _circle_node(
             node.label, cx=nx, cy=ny, theme=theme, number=str(index + 1), fill=fill, stroke=stroke,
             min_radius=node_min_radius(node), font_size=_clamp_node_font_override(node, RING_LABEL_SIZE),
@@ -10068,7 +10108,7 @@ def _layout_cycle_infinity(
         # branch already documents, applied here unconditionally since
         # THIS style is always a closed loop (see this function's own
         # docstring).
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         svg, _used_radius = _circle_node(
             node.label, cx=nx, cy=ny, theme=theme, number=str(index + 1), fill=fill, stroke=stroke,
             min_radius=node_radius, font_size=RING_LABEL_SIZE, detail=node.detail, icon=node.icon,
@@ -12919,7 +12959,7 @@ def _layout_pyramid(
     depth = 7.0
     for index, node in enumerate(nodes):
         w_top, w_bottom = edge_widths[index], edge_widths[index + 1]
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, _detail_color = _readable_text_colors(fill, theme)
         points = (
             f"{cx - w_top / 2:.1f},{y:.1f} {cx + w_top / 2:.1f},{y:.1f} "
@@ -13191,8 +13231,10 @@ def _layout_pyramid_annotated(
     depth = 7.0
     for index, node in enumerate(nodes):
         w_top, w_bottom = edge_widths[index], edge_widths[index + 1]
-        _pastel_fill, stroke = _cycling_color(node, theme, index)
-        fill = stroke
+        # Pastel-pivot fix (see _layout_pyramid's identical comment): this
+        # used to discard _cycling_color's own pale half and draw the bold
+        # hue as the fill directly - now uses the pale/bold pair as-is.
+        fill, stroke = _cycling_color(node, theme, index)
         points = (
             f"{cx - w_top / 2:.1f},{y:.1f} {cx + w_top / 2:.1f},{y:.1f} "
             f"{cx + w_bottom / 2:.1f},{y + layer_h:.1f} {cx - w_bottom / 2:.1f},{y + layer_h:.1f}"
@@ -13600,7 +13642,7 @@ def _layout_gears_process(
     key_entries: list[tuple[str, str, str]] = []
     for index, node in enumerate(nodes):
         cx = start_x + index * slot_w
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         tooltip = node.label.strip()
         if node.detail.strip():
             tooltip = f"{tooltip} — {node.detail.strip()}" if tooltip else node.detail.strip()
@@ -13682,7 +13724,7 @@ def _layout_matrix(spec: DiagramSpec, *, theme: TemplateTheme, top: float) -> tu
         r, c = divmod(index, cols)
         x = grid_left + c * cell_w
         y = grid_top + r * _MATRIX_CELL_H
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, _detail_color = _readable_text_colors(fill, theme)
         tooltip = node.label.strip()
         if node.detail.strip():
@@ -14006,7 +14048,7 @@ def _layout_radial_mindmap(
         angle = (2 * math.pi * index / max(branch_count, 1)) - math.pi / 2
         ux, uy = math.cos(angle), math.sin(angle)
         bx, by = cx + r1 * ux, cy + r1 * uy
-        fill, stroke = _cycling_color_bold(branch, theme, index)
+        fill, stroke = _cycling_color(branch, theme, index)
         branch_svg, branch_r = _circle_node(
             branch.label, cx=bx, cy=by, theme=theme, number="", fill=fill, stroke=stroke,
             min_radius=75.0, font_size=13.5, detail=branch.detail, sizing=branch_sizings[index],
@@ -14050,7 +14092,7 @@ def _layout_radial_mindmap(
             sux, suy = math.cos(sub_angle), math.sin(sub_angle)
             sub_r = sub_sizings[sub_index][1]
             sx, sy = bx + local_r2 * sux, by + local_r2 * suy
-            sub_fill, sub_stroke = _cycling_color_bold(sub, theme, index)
+            sub_fill, sub_stroke = _cycling_color(sub, theme, index)
             sub_svg, drawn_sub_r = _circle_node(
                 sub.label, cx=sx, cy=sy, theme=theme, number="", fill=sub_fill, stroke=sub_stroke,
                 min_radius=48.0, font_size=12.0, detail=sub.detail, sizing=sub_sizings[sub_index],
@@ -14736,7 +14778,7 @@ def _layout_chevron_process(nodes: list[DiagramNode], *, theme: TemplateTheme, t
     key_entries: list[tuple[str, str, str]] = []
     for index, node in enumerate(nodes):
         x = start_x + index * (chevron_w + _CHEVRON_GAP)
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, _detail_color = _readable_text_colors(fill, theme)
         nd = _CHEVRON_NOTCH if index > 0 else 0.0  # the first chevron's left edge stays flat
         points = (
@@ -14857,18 +14899,22 @@ def _layout_chevron_diagonal(
     elements: list[str] = []
     for index, node in enumerate(nodes):
         x = start_x + index * (w + _CHEVRON_DIAG_GAP)
-        _pastel_fill, stroke = _cycling_color(node, theme, index)
+        # Pastel-pivot fix: see _layout_smart_art_target's identical
+        # comment - the chevron's own label text now reacts to its pastel
+        # fill instead of assuming white always reads on the old bold one.
+        fill, stroke = _cycling_color(node, theme, index)
+        label_color, _detail_color = _readable_text_colors(fill, theme)
         points = f"{x:.1f},{y:.1f} {x + w:.1f},{y:.1f} {x + w + slant:.1f},{y + h:.1f} {x + slant:.1f},{y + h:.1f}"
         label_lines = _wrap(node.label, font_size=label_size, width=w - 24.0, max_lines=999, bold=True) or ["—"]
         tooltip = node.label.strip()
         if node.detail.strip():
             tooltip = f"{tooltip} — {node.detail.strip()}" if tooltip else node.detail.strip()
         parts = [f"<title>{escape(tooltip)}</title>"] if tooltip else []
-        parts.append(f'<polygon class="diagram-box" points="{points}" fill="{stroke}" stroke="{stroke}" stroke-width="1.5"/>')
+        parts.append(f'<polygon class="diagram-box" points="{points}" fill="{fill}" stroke="{stroke}" stroke-width="1.5"/>')
         mid_x = x + w / 2 + slant / 2
         label_svg, _ = _text(
             mid_x, y + h / 2, label_lines, font_size=label_size, weight=700,
-            color="#ffffff", font_family=theme.font_family,
+            color=label_color, font_family=theme.font_family,
         )
         parts.append(label_svg)
         badge_cx, badge_cy = x + w / 2 + slant, y + h
@@ -14973,7 +15019,7 @@ def _layout_timeline(nodes: list[DiagramNode], *, theme: TemplateTheme, top: flo
         cx = running_x + card_w / 2
         running_x += card_w + gap
         above = index % 2 == 0
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, _detail_color = _readable_text_colors(fill, theme)
         if above:
             card_bottom = axis_y - _TIMELINE_STEM
@@ -15050,7 +15096,7 @@ def _layout_staircase_process(
     max_right = x0
 
     for index, node in enumerate(nodes):
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, _detail_color = _readable_text_colors(fill, theme)
         # Per-node font_size/height override (editor-only "Shape text
         # size"/drag controls) - unlike _node_block's own raw `_wrap`,
@@ -15201,9 +15247,14 @@ def _layout_staircase_cubes(
     for index, node in enumerate(nodes):
         fx = MARGIN + min(index, _CUBE_CASCADE_MAX) * _CUBE_DX
         fy = y + d
-        _pastel_fill, stroke = _cycling_color(node, theme, index)
-        fill = stroke
+        # Pastel-pivot fix: see _flow_role_colors' own docstring for the
+        # full history - every fill in this module reads light/subtle now,
+        # this cube's own 3D front/top/side shading included (each face
+        # still a progressively darker shade of the SAME light hue, so the
+        # lit-from-the-front depth cue survives, just in a lighter family).
+        fill, _cube_stroke = _cycling_color(node, theme, index)
         top_fill, side_fill = _shade(fill, toward_black=0.1), _shade(fill, toward_black=0.3)
+        letter_color = "#ffffff" if _relative_luminance(fill) < 0.45 else theme.text_color
 
         # Per-node font_size/height override (editor-only controls) - same
         # _card_font_override/_card_height_override convention
@@ -15248,12 +15299,12 @@ def _layout_staircase_cubes(
         parts.append(f'<polygon points="{side_pts}" fill="{side_fill}"/>')
         parts.append(
             f'<rect x="{fx:.1f}" y="{fy:.1f}" width="{s:.1f}" height="{s:.1f}" fill="{fill}" '
-            f'filter="url(#{_SHADOW_FILTER_ID})"/>'
+            f'stroke="{_cube_stroke}" stroke-width="2" filter="url(#{_SHADOW_FILTER_ID})"/>'
         )
         letter = chr(ord("A") + index) if index < 26 else str(index + 1)
         parts.append(
             f'<text x="{fx + s / 2:.1f}" y="{fy + s / 2 + _CUBE_LETTER_SIZE * 0.35:.1f}" '
-            f'font-size="{_CUBE_LETTER_SIZE:.1f}" font-weight="800" fill="#ffffff" text-anchor="middle" '
+            f'font-size="{_CUBE_LETTER_SIZE:.1f}" font-weight="800" fill="{letter_color}" text-anchor="middle" '
             f'font-family="{escape(theme.font_family)}">{escape(letter)}</text>'
         )
         text_top = y + (row_h - text_h) / 2
@@ -15429,7 +15480,7 @@ def _layout_nested_circles(nodes: list[DiagramNode], *, theme: TemplateTheme, to
     key_entries: list[tuple[str, str, str]] = []
     for index, node in enumerate(nodes):
         r = outer_r - index * _NESTED_RADIUS_STEP
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, _detail_color = _readable_text_colors(fill, theme)
         tooltip = node.label.strip()
         if node.detail.strip():
@@ -15623,7 +15674,7 @@ def _layout_network_mesh(
     key_entries: list[tuple[str, str, str]] = []
     for index, node in enumerate(nodes):
         nx, ny = positions[index]
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         svg, _r = _circle_node(
             node.label, cx=nx, cy=ny, theme=theme, number=str(index + 1), fill=fill, stroke=stroke,
             min_radius=55.0, font_size=font_size, detail=node.detail, sizing=sizings[index],
@@ -15732,6 +15783,10 @@ _FLOW_NETWORK_BOX_W = 190.0
 _FLOW_NETWORK_ROW_GAP = 70.0
 _FLOW_NETWORK_COL_GAP = 28.0
 _FLOW_NETWORK_RAIL_GAP = 60.0
+# See `_landing_x`'s own comment (below, inside _layout_flow_network) for
+# why this kind needs more than the shared `_DUPLICATE_LANDING_SPACING`
+# every other kind's convergence maths already relies on.
+_FLOW_NETWORK_LANDING_SPACING = 40.0
 # A genuine branch's chain-link pills all fan out from ONE shared point
 # right below their source - this extra room (on top of the normal row
 # gap) is what keeps that fan-out from reading as "one merged line" near
@@ -15959,19 +16014,65 @@ def _layout_flow_network(
         row_ids = rows[lv]
         row_width = row_widths[lv]
         x = (canvas_w - rail_margin - row_width) / 2
-        row_top, row_height = y, 0.0
+        row_top = y
+        # Real, confirmed complaint: two genuine siblings off the same
+        # branch (e.g. "Mapping assertions" with a two-line detail vs.
+        # "Audit & Logging" with a one-line one) drew at their OWN natural
+        # height, so one card visibly towered over the other in the same
+        # row - looked like a layout defect, not a content difference, on
+        # a real generated course diagram. Every OTHER row-based kind in
+        # this module has this same "each box keeps its own natural
+        # height" convention too, but this kind's own branching rows are
+        # the one place it is least forgivable: two sibling branches are
+        # meant to read as parallel, equal-weight paths, not one bigger
+        # than the other. Measured once here (a throwaway render at
+        # x=0,y=0 - colour doesn't affect height, so the real colour below
+        # is resolved separately, not reused from this pass) so every
+        # sibling in the row can be stretched to the row's own tallest
+        # natural need, via the EXACT same per-node height floor Edit
+        # Visuals' own drag-resize already uses (`node.height`) - a row of
+        # one (no real siblings) is untouched, and a node the user already
+        # resized by hand keeps that explicit choice instead of being
+        # silently overridden.
+        natural_heights: dict[str, float] = {}
+        for node_id in row_ids:
+            node = by_id[node_id]
+            _discard_svg, natural_h = _node_block(node, x=0.0, y=0.0, width=box_widths[node_id], theme=theme)
+            natural_heights[node_id] = natural_h
+        row_height = max(natural_heights.values(), default=0.0)
         for node_id in row_ids:
             node = by_id[node_id]
             node_w = box_widths[node_id]
             role = _process_role(node)
+            # A real, confirmed client complaint: this kind's regular (non
+            # start/end) nodes used `_cycling_color_bold` - solid/saturated
+            # hue as fill, same convention flow_chart/decision_tree boxes
+            # use - which the client now wants softened to this module's
+            # OTHER, already-existing "pastel fill + saturated stroke"
+            # convention (`_cycling_color`, the exact sibling function
+            # `_layout_decision_tree`'s own outcome boxes and every ring/
+            # wheel/pyramid-style kind already use). `_node_block` already
+            # calls `_readable_text_colors(fill, theme)` for the label
+            # colour, so a light pastel fill automatically keeps dark,
+            # bold-looking text for free - no separate text-colour change
+            # needed. start/end nodes keep their own fixed-meaning palette
+            # (`_node_colors`) untouched, since that colour carries real
+            # notation (not "a different colour per item"), same reasoning
+            # _DFD_COLORS was deliberately left alone for this same request.
             colors = (
                 _node_colors(node, role) if role in ("start", "end")
-                else _cycling_color_bold(node, theme, node_ids.index(node_id))
+                else _cycling_color(node, theme, node_ids.index(node_id))
             )
-            svg, height = _node_block(node, x=x, y=y, width=node_w, theme=theme, colors=colors)
+            draw_node = node
+            if (
+                node.height is None
+                and len(row_ids) > 1
+                and natural_heights[node_id] < row_height
+            ):
+                draw_node = node.model_copy(update={"height": row_height})
+            svg, height = _node_block(draw_node, x=x, y=y, width=node_w, theme=theme, colors=colors)
             elements.append(svg)
             positions[node_id] = (x + node_w / 2, y, y + height)
-            row_height = max(row_height, height)
             x += node_w + gap_x
         row_bounds[lv] = (row_top, row_top + row_height)
         extra_branch_gap = _FLOW_NETWORK_BRANCH_FANOUT_EXTRA if any(nid in branching_sources for nid in row_ids) else 0.0
@@ -16004,7 +16105,20 @@ def _layout_flow_network(
             return base_cx
         n = landing_seen.get(target_id, 0)
         landing_seen[target_id] = n + 1
-        return base_cx + (n - (total - 1) / 2.0) * _DUPLICATE_LANDING_SPACING
+        # A real, confirmed complaint: the shared `_DUPLICATE_LANDING_
+        # SPACING` (24px, only just clear of diagram_render_qa's own 20px
+        # `_DUPLICATE_LANDING_TOLERANCE`) left two genuinely distinct
+        # converging arrows reading as one crowded, near-touching
+        # arrowhead once this kind's own arrows went straight (no curve
+        # left to visually separate them on approach). This kind's own
+        # arrowheads converge from directly ABOVE (both travelling
+        # straight down into the same row), the tightest possible case -
+        # unlike decision_tree's outcome boxes, which approach from an
+        # angle - so it needs more real daylight between them than the
+        # shared minimum every other kind already relies on; raised only
+        # HERE, not the shared constant every other kind's own spacing
+        # maths is already tuned against.
+        return base_cx + (n - (total - 1) / 2.0) * _FLOW_NETWORK_LANDING_SPACING
 
     # A genuine branch - see this function's own docstring - is 2+ of
     # THESE normal forward edges sharing one source; a loop-back or
@@ -16014,6 +16128,23 @@ def _layout_flow_network(
     # needs every sibling's position to know which SIDE to clear toward,
     # not just the count.
     branch_sibling_xs: dict[str, list[float]] = {}
+    # This same (source, target) -> "which sibling number am I, among
+    # siblings on the SAME SIDE of the shared source" lookup is what lets
+    # the plain-edge branch below stagger its own short exit stub per
+    # sibling (see that branch's own comment on the real, confirmed
+    # overlap this fixes) - built here, alongside the x list above, since
+    # both come from the exact same "genuine branch" scan. Side-grouped,
+    # not a flat index: a real, confirmed regression an earlier, simpler
+    # flat-index version introduced - an ordinary 2-way LEFT/RIGHT split
+    # (one sibling each side, the single most common branch shape) got
+    # staggered too, even though opposite-side siblings only ever touch
+    # the shared source at one point and can never actually overlap -
+    # the chain-link badge fix just below documents the identical
+    # reasoning in more depth.
+    branch_sibling_rank: dict[tuple[str, str], int] = {}
+    branch_sibling_side_count: dict[tuple[str, str], int] = {}
+    _branch_side_seen: dict[tuple[str, int], int] = {}
+    _branch_side_total: dict[tuple[str, int], int] = {}
     for edge in edges:
         if (
             edge.source in positions
@@ -16023,6 +16154,25 @@ def _layout_flow_network(
             and (edge.source, edge.target) not in skip_forward_pairs
         ):
             branch_sibling_xs.setdefault(edge.source, []).append(positions[edge.target][0])
+            source_cx = positions[edge.source][0]
+            target_cx = positions[edge.target][0]
+            side = 1 if target_cx > source_cx else (-1 if target_cx < source_cx else 0)
+            _branch_side_total[(edge.source, side)] = _branch_side_total.get((edge.source, side), 0) + 1
+    for edge in edges:
+        if (
+            edge.source in positions
+            and edge.target in positions
+            and edge.source != edge.target
+            and (edge.source, edge.target) not in back_edges
+            and (edge.source, edge.target) not in skip_forward_pairs
+        ):
+            source_cx = positions[edge.source][0]
+            target_cx = positions[edge.target][0]
+            side = 1 if target_cx > source_cx else (-1 if target_cx < source_cx else 0)
+            rank_in_side = _branch_side_seen.get((edge.source, side), 0)
+            _branch_side_seen[(edge.source, side)] = rank_in_side + 1
+            branch_sibling_rank[(edge.source, edge.target)] = rank_in_side
+            branch_sibling_side_count[(edge.source, edge.target)] = _branch_side_total[(edge.source, side)]
 
     # A branch's own condition is drawn as a genuine CHAIN - source ->
     # [condition] -> target - not a badge merely floating beside an
@@ -16072,10 +16222,63 @@ def _layout_flow_network(
                 (landing_x, mid_y, edge.label.strip(), real_w, parent, child, landing_x, edge)
             )
         else:
+            # Real, confirmed complaint: this kind's own smooth S-curve
+            # (inherited from `_layout_hierarchy`'s convention) reads as
+            # "hand-drawn" next to decision_tree/standard_flowchart's clean
+            # right-angle routing - a client explicitly asked for straight,
+            # orthogonal lines "like a professional flow chart" instead.
+            # Only the PATH COMMAND changes here (C -> two L segments, same
+            # three waypoints the curve already used) - every surrounding
+            # position/collision/landing-x computation above is untouched,
+            # so this never risks reopening the overlap/crossing bugs this
+            # function's own extensive routing logic already guards against.
+            #
+            # A genuine UNLABELLED branch (2+ siblings off one source, e.g.
+            # one decision feeding two downstream jobs with no condition
+            # text) is a second real, confirmed regression this same
+            # straightening exposed: every sibling used to leave the source
+            # at the row's own vertical midpoint, which a bezier curve
+            # immediately bowed away from toward its own landing_x, but a
+            # straight line does not - two siblings drawn dead straight
+            # down to the SAME mid-row height are, for that whole shared
+            # stretch, the exact same line (`shared_edge_segment`'s own
+            # job to catch). Giving every genuine sibling its own turn
+            # SOON after leaving the source - not at the row's midpoint -
+            # bounds the shared stub both siblings are still forced to
+            # share (they do leave from the one real shared point) to a
+            # short, fixed distance comfortably under that check's own
+            # 28px tolerance, regardless of how far apart the two rows
+            # sit; a small per-sibling stagger on top of that (3px per
+            # sibling, the badge chain-link fix below uses the identical
+            # idea for its own "two pills in the same row" case) means
+            # even same-SIDE siblings - whose horizontal runs would
+            # otherwise still line up - never travel at the exact same Y
+            # either. A single, non-branching edge (the overwhelming
+            # majority of this kind's own edges) is entirely unaffected -
+            # it keeps the original, already-confirmed centred turn.
+            side_count = branch_sibling_side_count.get((edge.source, edge.target), 1)
+            if len(siblings) > 1 and side_count > 1:
+                rank = branch_sibling_rank.get((edge.source, edge.target), 0)
+                gap = child[1] - parent[2]
+                near = min(18.0, gap * 0.35)
+                turn_y = parent[2] + near + rank * 3.0
+                turn_y = min(turn_y, child[1] - 18.0)
+            elif len(siblings) > 1:
+                # Exactly one sibling on this side (the common symmetric
+                # left/right split) - no stagger needed, since an opposite
+                # -side sibling can never share this one's own horizontal
+                # run; still use the same short near-source turn (not the
+                # row's full midpoint) so the SHARED vertical exit stub
+                # every sibling leaves the source through together stays
+                # safely under `shared_segment_issues`' own 28px tolerance.
+                gap = child[1] - parent[2]
+                turn_y = parent[2] + min(18.0, gap * 0.35)
+            else:
+                turn_y = mid_y
             elements.append(
                 f'<path d="M{parent[0]:.1f},{parent[2]:.1f} '
-                f'C{parent[0]:.1f},{mid_y:.1f} '
-                f'{landing_x:.1f},{mid_y:.1f} {landing_x:.1f},{child[1] - 2:.1f}" '
+                f'L{parent[0]:.1f},{turn_y:.1f} '
+                f'L{landing_x:.1f},{turn_y:.1f} L{landing_x:.1f},{child[1] - 2:.1f}" '
                 f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
             )
             if edge.label.strip():
@@ -16111,7 +16314,34 @@ def _layout_flow_network(
                 bcx = min(max(bcx, safe_left + bw / 2), safe_right - bw / 2)
             badges[i] = (bcx, bcy, label, bw, parent, child, landing_x, edge)
             prev_right = bcx + half
-        for bcx, bcy, label, bw, parent, child, landing_x, edge in badges:
+        # Real, confirmed regression the earlier, simpler "stagger every
+        # sibling by its position in the WHOLE x-sorted list" version
+        # introduced: a plain, symmetric 2-way split (one sibling left of
+        # the shared source, one right - by far the most common branch
+        # shape) got staggered too, even though opposite-side siblings
+        # only ever touch the shared source at one point and can never
+        # actually overlap each other - the result was two feed-in lines
+        # that visibly turned at two DIFFERENT heights for no real reason,
+        # reading as broken/asymmetric on exactly the "textbook Y-split"
+        # case that most needs to look like a clean mirror image. Only
+        # siblings that land on the SAME SIDE of the shared source can
+        # ever genuinely share a horizontal stretch (the real wide-fan-out
+        # case `shared_segment_issues` exists to catch) - staggering
+        # within each side's own small group, not the whole list, fixes
+        # that real case while leaving an ordinary left/right split
+        # perfectly symmetric (both sides have exactly one sibling, so
+        # neither gets any stagger at all).
+        sides = [(1 if bcx > parent[0] else (-1 if bcx < parent[0] else 0)) for bcx, _, _, _, parent, _, _, _ in badges]
+        side_total: dict[int, int] = {}
+        for side in sides:
+            side_total[side] = side_total.get(side, 0) + 1
+        side_seen: dict[int, int] = {}
+        for badge_rank, (bcx, bcy, label, bw, parent, child, landing_x, edge) in enumerate(badges):
+            side = sides[badge_rank]
+            rank_in_side = side_seen.get(side, 0)
+            side_seen[side] = rank_in_side + 1
+            count_in_side = side_total[side]
+            stagger = (rank_in_side - (count_in_side - 1) / 2.0) * 3.0 if count_in_side > 1 else 0.0
             badge_svg, _bw, badge_h = _decision_branch_badge(
                 bcx, bcy, label, theme=theme, max_width=bw,
                 width_override=edge.width, height_override=edge.height,
@@ -16119,16 +16349,23 @@ def _layout_flow_network(
             )
             chip_top = bcy - badge_h / 2
             chip_bottom = bcy + badge_h / 2
-            seg_a_mid_y = (parent[2] + chip_top) / 2
+            # Same straight-line convention as the plain forward edge above,
+            # applied to both short chain-link segments (source -> pill,
+            # pill -> target) - still two genuinely separate segments that
+            # terminate at the pill's own edges, just orthogonal instead of
+            # curved now.
+            seg_a_mid_y = (parent[2] + chip_top) / 2 + stagger
+            seg_a_mid_y = min(max(seg_a_mid_y, parent[2] + 6.0), chip_top - 6.0)
             elements.append(
                 f'<path d="M{parent[0]:.1f},{parent[2]:.1f} '
-                f'C{parent[0]:.1f},{seg_a_mid_y:.1f} {bcx:.1f},{seg_a_mid_y:.1f} {bcx:.1f},{chip_top:.1f}" '
+                f'L{parent[0]:.1f},{seg_a_mid_y:.1f} L{bcx:.1f},{seg_a_mid_y:.1f} L{bcx:.1f},{chip_top:.1f}" '
                 f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
             )
-            seg_b_mid_y = (chip_bottom + child[1]) / 2
+            seg_b_mid_y = (chip_bottom + child[1]) / 2 + stagger
+            seg_b_mid_y = min(max(seg_b_mid_y, chip_bottom + 6.0), child[1] - 6.0)
             elements.append(
                 f'<path d="M{bcx:.1f},{chip_bottom:.1f} '
-                f'C{bcx:.1f},{seg_b_mid_y:.1f} {landing_x:.1f},{seg_b_mid_y:.1f} {landing_x:.1f},{child[1] - 2:.1f}" '
+                f'L{bcx:.1f},{seg_b_mid_y:.1f} L{landing_x:.1f},{seg_b_mid_y:.1f} L{landing_x:.1f},{child[1] - 2:.1f}" '
                 f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
             )
             elements.append(badge_svg)
@@ -16414,7 +16651,7 @@ def _layout_radial_flow(
     # reasoning as that fix - every distinctly-coloured edge needs its own
     # marker id, not one shared `"diagram-arrow"` id for all of them.
     edge_strokes: dict[str, str] = {
-        node.id: _cycling_color_bold(node, theme, index)[0]
+        node.id: _cycling_color(node, theme, index)[1]
         for index, node in enumerate(labelled)
         if node.id
     }
@@ -16575,7 +16812,7 @@ def _layout_radial_flow(
         nx, ny = positions[index]
         role = _process_role(node)
         colors = (
-            _node_colors(node, role) if role in ("start", "end") else _cycling_color_bold(node, theme, index)
+            _node_colors(node, role) if role in ("start", "end") else _cycling_color(node, theme, index)
         )
         fill, stroke = colors
         svg, _used_radius = _circle_node(
@@ -17338,8 +17575,11 @@ def _layout_layered_disks(
     for index, node in enumerate(nodes):
         label_lines, detail_lines = item_lines[index]
         own_text_h = item_text_h[index]
-        _pastel_fill, stroke = palette[index % len(palette)]
-        fill = stroke
+        # Pastel-pivot fix: see _flow_role_colors' own docstring for the
+        # full history - the disc's own body/cap now reads light/subtle
+        # (caption text already uses theme.text_color, not this fill, so
+        # no separate text-colour change is needed here).
+        fill, stroke = palette[index % len(palette)]
         cy = y + disc_h / 2
         tooltip = node.label.strip()
         if node.detail.strip():
@@ -17481,8 +17721,14 @@ def _layout_layered_rings(
     elements: list[str] = []
     for index, node in enumerate(nodes):
         r = outer_r - index * _RING_RADIUS_STEP
-        _pastel_fill, stroke = palette[index % len(palette)]
-        elements.append(f'<circle cx="{circle_cx:.1f}" cy="{circle_cy:.1f}" r="{r:.1f}" fill="{stroke}" stroke="{theme.surface_color}" stroke-width="2"/>')
+        # Pastel-pivot fix: proven-safe here by `_layout_nested_circles`'s
+        # own identical concentric-ring shape, already converted and
+        # confirmed to look right pastel. The row caption below keeps its
+        # OWN separate bold colour (it's text drawn on the white PAGE
+        # background, not on this ring - a pastel colour there would be
+        # unreadable), so only this ring's own fill/border change here.
+        ring_fill, ring_stroke = palette[index % len(palette)]
+        elements.append(f'<circle cx="{circle_cx:.1f}" cy="{circle_cy:.1f}" r="{r:.1f}" fill="{ring_fill}" stroke="{ring_stroke}" stroke-width="2"/>')
 
     for index, node in enumerate(nodes):
         label_lines, detail_lines = item_lines[index]
@@ -18350,7 +18596,7 @@ def _layout_flower_petal(
         # their own solid shapes. `_cycling_color_bold` gives the SAME
         # already-validated solid hue those kinds draw, with a darker
         # shade of it for the border - never a new, unvetted colour.
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         tip_x, tip_y = cx + petal_len * ux, cy + petal_len * uy
         bulge = petal_w / 2
         c1 = (cx + 0.35 * petal_len * ux + bulge * px, cy + 0.35 * petal_len * uy + bulge * py)
@@ -21048,7 +21294,7 @@ def _layout_acronym_breakdown(
         # `_readable_text_colors`, not hardcoded - this kind's own solid,
         # dark hexagon fill needs white text, the opposite of the pale-fill
         # case this comment used to describe.
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, _detail_color = _readable_text_colors(fill, theme)
         letter = (node.label.strip()[:1] or "?").upper()
         points = " ".join(
@@ -22077,7 +22323,7 @@ _VALUE_CHAIN_NOTCH = 22.0
 _VALUE_CHAIN_GAP = 12.0
 _VALUE_CHAIN_MIN_W = 150.0
 _VALUE_CHAIN_LABEL_SIZE = 19.0
-_VALUE_CHAIN_MARGIN_COLORS = ("#334155", "#0f172a")
+_VALUE_CHAIN_MARGIN_COLORS = (_tint("#334155"), "#334155")
 
 
 def _layout_value_chain(
@@ -22116,16 +22362,20 @@ def _layout_value_chain(
     y = top
     support_size = _scaled_font_size(_VALUE_CHAIN_SUPPORT_LABEL_SIZE)
     for index, node in enumerate(support):
-        _pastel_fill, stroke = _cycling_color(node, theme, index)
+        # Pastel-pivot fix: see _layout_smart_art_target's identical
+        # comment - the band's own text now reacts to its pastel fill
+        # instead of assuming white always reads on the old bold one.
+        fill, stroke = _cycling_color(node, theme, index)
+        support_label_color, _ = _readable_text_colors(fill, theme)
         parts = [
             f'<rect class="diagram-box" x="{start_x:.1f}" y="{y:.1f}" width="{total_w:.1f}" '
-            f'height="{_VALUE_CHAIN_SUPPORT_H:.1f}" rx="8" fill="{stroke}" stroke="{_shade(stroke, toward_black=0.2)}" stroke-width="2"/>'
+            f'height="{_VALUE_CHAIN_SUPPORT_H:.1f}" rx="8" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
         ]
         parts.append(
             _fit_boxed_text(
                 start_x + total_w / 2, y + _VALUE_CHAIN_SUPPORT_H / 2, node.label,
                 width=total_w - 40.0, height=_VALUE_CHAIN_SUPPORT_H - 16.0,
-                color="#ffffff", theme=theme, base_size=support_size, min_size=support_size * 0.75, weight=700,
+                color=support_label_color, theme=theme, base_size=support_size, min_size=support_size * 0.75, weight=700,
             )
         )
         elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
@@ -22139,8 +22389,10 @@ def _layout_value_chain(
         if is_margin:
             fill, stroke = _VALUE_CHAIN_MARGIN_COLORS
         else:
-            _pastel_fill, stroke = _cycling_color(node, theme, index)
-            fill = stroke
+            # Pastel-pivot fix: same reasoning as the support band above -
+            # "Margin" keeps its own fixed, meaningful colour untouched.
+            fill, stroke = _cycling_color(node, theme, index)
+        primary_label_color, _ = _readable_text_colors(fill, theme)
         nd = _VALUE_CHAIN_NOTCH if index > 0 else 0.0
         points = (
             f"{x:.1f},{y:.1f} {x + step_w - _VALUE_CHAIN_NOTCH:.1f},{y:.1f} "
@@ -22157,7 +22409,7 @@ def _layout_value_chain(
             _fit_boxed_text(
                 x + step_w / 2, y + _VALUE_CHAIN_PRIMARY_H / 2, node.label,
                 width=step_w - _VALUE_CHAIN_NOTCH - 20.0, height=_VALUE_CHAIN_PRIMARY_H * 0.7,
-                color="#ffffff", theme=theme, base_size=label_size, min_size=10.0,
+                color=primary_label_color, theme=theme, base_size=label_size, min_size=10.0,
             )
         )
         elements.append(f'<g class="diagram-node" tabindex="0" role="group">{"".join(parts)}</g>')
@@ -22354,16 +22606,15 @@ def _draw_treemap_tile(
     rx, ry = x + inset, y + inset
     rw, rh = max(w - 2 * inset, 1.0), max(h - 2 * inset, 1.0)
     if depth == 0:
-        # A top-level tile's fill IS the whole visible surface of a large
-        # area of the canvas (unlike a thin wedge/ring elsewhere in this
-        # module), so the shared cycling palette's usual pastel `fill`
-        # reads as washed-out at this scale - the palette's own darker
-        # `stroke` colour is used as the solid tile fill instead, with a
-        # slightly-darker shade of it (`_shade`, the existing `_tint`
-        # mirror) as the border, and white label text to match.
-        _pastel_fill, stroke = colors[color_index[0] % len(colors)]
-        fill = stroke
-        stroke = _shade(stroke, toward_black=0.2)
+        # Pastel-pivot fix: see _flow_role_colors' own docstring for the
+        # full history - this top-level tile's own "large area needs a
+        # bold fill" exception is superseded by a later, explicit, broader
+        # client direction ("every fill, however large, stays light -
+        # only text stays dark/bold"): the palette's own pale half is now
+        # used directly, with its bold half as the border and the label
+        # colour reacting to it (see label_color below), the same as every
+        # other box in this module.
+        fill, stroke = colors[color_index[0] % len(colors)]
         color_index[0] += 1
     else:
         base_fill, base_stroke = colors[(color_index[0] - 1) % len(colors)]
@@ -22377,7 +22628,7 @@ def _draw_treemap_tile(
         f'rx="6" fill="{fill}" stroke="{stroke}" stroke-width="1.5"/>'
     )
     label_size = _scaled_font_size(_TREEMAP_LABEL_SIZE)
-    label_color = "#ffffff" if depth == 0 else theme.text_color
+    label_color, _detail_color = _readable_text_colors(fill, theme)
     children = children_by_parent.get(node.id.strip(), []) if node.id.strip() and depth < _TREEMAP_MAX_DEPTH else []
     has_room_for_header = children and rw >= 200.0 and rh >= _TREEMAP_HEADER_H + 24.0
     if has_room_for_header:
@@ -22660,12 +22911,12 @@ def _layout_sankey_flow(
         r0, r1 = ry + right_cursor[tgt], ry + right_cursor[tgt] + rh * r_frac
         left_cursor[src] += lh * l_frac
         right_cursor[tgt] += rh * r_frac
-        # The flow band's colour IS the diagram's main visual weight (a
-        # large filled area, not a thin wedge/ring), so the palette's usual
-        # pastel `fill` at this size reads as washed-out - its own darker
-        # `stroke` colour is used for the band instead, same reasoning
-        # _draw_treemap_tile's own depth-0 fix above already applies.
-        _pastel_fill, stroke = palette[left_ids.index(src) % len(palette)]
+        # Pastel-pivot fix: see _flow_role_colors' own docstring for the
+        # full history - this band carries no text of its own (only a
+        # tooltip), so there is no readability constraint pulling it
+        # toward a bold fill; it reads light/subtle like every other fill
+        # in this module now.
+        pale_fill, _stroke = palette[left_ids.index(src) % len(palette)]
         points = (
             f"{left_x + _SANKEY_NODE_W:.1f},{l0:.1f} {right_x:.1f},{r0:.1f} "
             f"{right_x:.1f},{r1:.1f} {left_x + _SANKEY_NODE_W:.1f},{l1:.1f}"
@@ -22674,7 +22925,7 @@ def _layout_sankey_flow(
         if e.label.strip():
             tooltip = f"{tooltip} ({e.label.strip()})"
         band_elements.append(
-            f'<polygon points="{points}" fill="{stroke}" opacity="0.65"><title>{escape(tooltip)}</title></polygon>'
+            f'<polygon points="{points}" fill="{pale_fill}" opacity="0.85"><title>{escape(tooltip)}</title></polygon>'
         )
 
     node_elements: list[str] = []
@@ -22844,18 +23095,22 @@ def _layout_strategy_diamond(
             f'<line class="diagram-icon" x1="{hub_edge_x:.1f}" y1="{hub_edge_y:.1f}" x2="{mx:.1f}" y2="{my:.1f}" '
             f'stroke="{theme.border_color}" stroke-width="1.5"/>'
         )
-        _pastel_fill, fill = _cycling_color(node, theme, index)
+        # Pastel-pivot fix: see _layout_smart_art_cluster's identical
+        # comment - the satellite's own border and icon/number colour now
+        # react to its pastel fill instead of assuming a bold one.
+        fill, stroke = _cycling_color(node, theme, index)
+        icon_color = "#ffffff" if _relative_luminance(fill) < 0.45 else theme.text_color
         elements.append(
             f'<polygon class="diagram-icon" points="{_diamond_points(mx, my, _DIAMOND_SAT_R)}" '
-            f'fill="{fill}" stroke="{theme.surface_color}" stroke-width="2"/>'
+            f'fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
         )
-        icon_svg = _draw_icon(node.icon, cx=mx, cy=my, r=_DIAMOND_SAT_R * 0.6, color="#ffffff")
+        icon_svg = _draw_icon(node.icon, cx=mx, cy=my, r=_DIAMOND_SAT_R * 0.6, color=icon_color)
         if icon_svg:
             elements.append(icon_svg)
         else:
             elements.append(
                 f'<text x="{mx:.1f}" y="{my + 5.0:.1f}" font-size="15" font-weight="800" '
-                f'fill="#ffffff" text-anchor="middle" font-family="{escape(theme.font_family)}">{index + 1}</text>'
+                f'fill="{icon_color}" text-anchor="middle" font-family="{escape(theme.font_family)}">{index + 1}</text>'
             )
 
         side = sides[index]
@@ -23011,7 +23266,7 @@ def _layout_stage_gate_process(
         if is_gate(node):
             shapes.append({"node": node, "gate": True, "w": _GATE_SIZE, "h": _GATE_SIZE})
         else:
-            fill, stroke = _cycling_color_bold(node, theme, stage_index)
+            fill, stroke = _cycling_color(node, theme, stage_index)
             stage_index += 1
             _, natural_h = _node_block(node, x=0.0, y=0.0, width=_STAGE_W, theme=theme, colors=(fill, stroke))
             shapes.append({"node": node, "gate": False, "w": _STAGE_W, "h": natural_h, "colors": (fill, stroke)})
@@ -23255,7 +23510,7 @@ def _layout_converging_arrows(
     elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
     key_entries: list[tuple[str, str, str]] = []
     for index, (node, sy, height) in enumerate(zip(sources, source_ys, source_heights)):
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         elements.append(
             f'<line x1="{source_x + _CONVERGE_SOURCE_W:.1f}" y1="{sy:.1f}" x2="{apex_x:.1f}" y2="{mid_y:.1f}" '
             f'stroke="{stroke}" stroke-width="2"/>'
@@ -23359,7 +23614,7 @@ def _layout_sequence_diagram(
 
     elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
     for index, node in enumerate(actors):
-        fill, stroke = _cycling_color_bold(node, theme, index)
+        fill, stroke = _cycling_color(node, theme, index)
         label_color, _detail_color = _readable_text_colors(fill, theme)
         cx = actor_cx[index]
         elements.append(
@@ -23458,7 +23713,7 @@ def _layout_sequence_diagram_narrative(
     if not messages:
         return [], CANVAS_WIDTH, 0.0
 
-    actor_colors = [_cycling_color_bold(n, theme, i) for i, n in enumerate(actors)]
+    actor_colors = [_cycling_color(n, theme, i) for i, n in enumerate(actors)]
     pill_label_size = _scaled_font_size(_SEQ_NARR_PILL_LABEL_SIZE)
     msg_size = _scaled_font_size(_SEQ_NARR_MSG_SIZE)
 

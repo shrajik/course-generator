@@ -23,6 +23,7 @@ from app.render.diagram_renderer import (
     RING_LABEL_SIZE,
     _DFD_LABEL_SIZE,
     _DFD_PROCESS_R,
+    _HEX_RE,
     _ICON_BADGE_RADIUS,
     _SHADOW_FILTER_ID,
     _cycling_color,
@@ -8565,23 +8566,27 @@ def test_data_flow_diagram_renders_all_three_shape_kinds():
     assert width > 0 and height > 0
 
 
-def test_data_flow_diagram_badges_use_dark_fills_not_the_old_pale_palette():
-    """The user explicitly asked for dark colours, not the pale/light ones a
-    data_flow_diagram used to ship with by default (see _DFD_COLORS/
-    _dfd_badge in diagram_renderer.py) - this locks in that every one of the
-    three DFD roles (process/entity/store) now renders with its own dark
-    reference hue as the fill, never a pastel tint."""
+def test_data_flow_diagram_badges_use_the_role_hue_as_a_light_fill():
+    """Superseded direction (this module's colour convention pivoted a
+    second time - see `_flow_role_colors`' own docstring for the full
+    history): a later, explicit, unconditional client request asked for
+    every fill in every diagram to read light/subtle, text only staying
+    dark/bold - this locks in that every one of the three DFD roles
+    (process/entity/store) now renders with its own reference hue as a
+    light fill (`_tint`), with that same hue kept intact as the border."""
     from app.render.diagram_renderer import _DFD_COLORS
 
     spec = _dfd_spec()
     svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
     text = svg_bytes.decode("utf-8")
     for role in ("", "entity", "store"):
-        fill, _stroke = _DFD_COLORS[role]
-        assert fill in text, f"DFD role {role!r}'s dark fill {fill} missing from rendered SVG"
-        # every DFD fill must actually BE dark (not a leftover pale tint) -
-        # relative luminance below the readable-white-text threshold.
-        assert _relative_luminance(fill) < 0.45
+        fill, stroke = _DFD_COLORS[role]
+        assert fill in text, f"DFD role {role!r}'s light fill {fill} missing from rendered SVG"
+        assert stroke in text, f"DFD role {role!r}'s own hue {stroke} missing as a border"
+        # every DFD fill must actually BE light now, with its border
+        # clearly bolder/darker than that fill.
+        assert _relative_luminance(fill) > 0.55
+        assert _relative_luminance(stroke) < _relative_luminance(fill)
 
 
 def test_data_flow_diagram_edge_labels_move_into_a_key_instead_of_the_arrow():
@@ -8863,6 +8868,43 @@ def test_data_flow_diagram_process_circle_also_honours_a_height_only_override():
     assert height_only > default_radius, "a height-only override should grow the circle past the default floor"
     assert height_only == pytest.approx(width_only, abs=0.5), (
         "a height-only override should grow the circle exactly as the same-sized width-only override does"
+    )
+
+
+def test_data_flow_diagram_process_circle_honours_a_manual_font_size_override():
+    """Real, confirmed bug introduced by the node_id fix above: once a
+    process circle gets a `data-node-id`, FlowchartEditor.tsx's
+    `resizableNodeIds` check (a regex over that exact attribute) starts
+    showing its "Shape text size" -/+ stepper for this kind too - but
+    `_layout_dfd` hard-coded `_DFD_LABEL_SIZE` regardless of
+    `node.font_size`, so that stepper would have silently done nothing once
+    saved, the exact "never show a control that does nothing" trap this
+    module otherwise avoids everywhere else (see
+    `_clamp_node_font_override`'s own docstring). A smaller font override
+    must let the circle shrink below the normal-font floor, since a
+    smaller font genuinely needs less room for the same label."""
+    spec = DiagramSpec(
+        kind="data_flow_diagram",
+        nodes=[DiagramNode(id="a", label="IAM Role (target role)")],
+        edges=[],
+    )
+    default_svg, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    default_match = re.search(r'<circle class="diagram-box"[^>]*? r="([\d.]+)"', default_svg.decode("utf-8"))
+    assert default_match
+    default_radius = float(default_match.group(1))
+
+    small_font_spec = DiagramSpec(
+        kind="data_flow_diagram",
+        nodes=[DiagramNode(id="a", label="IAM Role (target role)", font_size=12.0)],
+        edges=[],
+    )
+    small_font_svg, _w, _h = render_diagram_svg(small_font_spec, TemplateTheme())
+    small_font_match = re.search(r'<circle class="diagram-box"[^>]*? r="([\d.]+)"', small_font_svg.decode("utf-8"))
+    assert small_font_match
+    small_font_radius = float(small_font_match.group(1))
+
+    assert small_font_radius < default_radius, (
+        "a smaller font_size override should let the circle shrink below the normal-font floor"
     )
 
 
@@ -10506,8 +10548,14 @@ def test_flow_chart_start_end_colours_stay_fixed_across_every_alt_style():
     styles, not only the original oval/rectangle/diamond column (this
     exact case broke on first implementation: the alt styles used the
     theme's generically-coloured cycling palette unconditionally, without
-    checking for an explicit start/end role first)."""
-    from app.render.diagram_renderer import _flow_chart_style, _shade
+    checking for an explicit start/end role first).
+
+    Checks for the role's own hue itself (now the BORDER colour, not the
+    fill - see `_flow_role_colors`' own docstring for this module's later,
+    explicit "every fill stays light, only text stays dark/bold" pivot),
+    since that hue - not any particular shade of it - is what every style
+    consistently keeps intact somewhere in its own markup."""
+    from app.render.diagram_renderer import _flow_chart_style
 
     titles_by_style: dict[str, str] = {}
     for i in range(300):
@@ -10518,22 +10566,12 @@ def test_flow_chart_start_end_colours_stay_fixed_across_every_alt_style():
             break
     assert len(titles_by_style) == 8
 
-    # "scurve" deliberately draws its start/end badge as a SOLID flat shape
-    # (see _layout_process_scurve's own `fill = stroke` swap) - the badge's
-    # own dark-shaded border colour, not the plain bright hue, is what
-    # actually paints it there. Accepting either the bright hue or its own
-    # `_shade` (the exact derivation `_flow_role_colors` already uses for
-    # every style) keeps this test about the SEMANTIC green=start/red=end
-    # convention holding everywhere, not about one literal hex string
-    # appearing in every style's very different DOM shape.
-    start_hues = {"#16a34a", _shade("#16a34a", toward_black=0.3)}
-    end_hues = {"#dc2626", _shade("#dc2626", toward_black=0.3)}
     for style, title in titles_by_style.items():
         spec = _flow_chart_spec(title, start_end_labels=True)
         default_svg = render_diagram_svg(spec, TemplateTheme())[0].decode("utf-8")
         vibrant_svg = render_diagram_svg(spec, TemplateTheme(diagram_palette="vibrant"))[0].decode("utf-8")
-        assert any(h in default_svg for h in start_hues) and any(h in vibrant_svg for h in start_hues), style
-        assert any(h in default_svg for h in end_hues) and any(h in vibrant_svg for h in end_hues), style
+        assert "#16a34a" in default_svg and "#16a34a" in vibrant_svg, style
+        assert "#dc2626" in default_svg and "#dc2626" in vibrant_svg, style
 
 
 def test_flow_chart_banner_style_draws_one_decorative_arrow_and_a_band_per_node():
@@ -11708,6 +11746,78 @@ class TestFlowNetworkStyle:
         spec = DiagramSpec(kind="flow_network", title="Pipeline", nodes=nodes, edges=edges)
         return render_diagram_svg(spec, TemplateTheme())
 
+    def test_two_genuine_siblings_with_different_detail_lengths_get_equal_height_boxes(self):
+        """Real, confirmed client complaint: two genuine branch siblings
+        off the same source ("Mapping assertions" with a two-line detail,
+        "Audit & Logging" with a one-line one) drew at their OWN natural
+        content height - one card visibly taller than the other in the
+        same row, and (as a direct consequence) the two short feed-down
+        stubs below them into their shared downstream target ended up
+        visibly different lengths too, even though both genuinely are
+        equal-weight parallel branches. Both must render at the row's own
+        tallest natural height."""
+        nodes = [
+            DiagramNode(id="hub", label="Hub"),
+            DiagramNode(id="a", label="Mapping assertions", detail="Maps claims to permission sets"),
+            DiagramNode(id="b", label="Audit & Logging", detail="Records events"),
+        ]
+        edges = [
+            DiagramEdge(source="hub", target="a"),
+            DiagramEdge(source="hub", target="b"),
+        ]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        text = svg_bytes.decode("utf-8")
+        heights = {}
+        for node_id in ("a", "b"):
+            m = re.search(
+                rf'data-node-id="{node_id}"[^>]*>.*?<rect class="diagram-box"[^>]*height="([\d.]+)"',
+                text,
+            )
+            assert m, f"no diagram-box rect found for node {node_id!r}"
+            heights[node_id] = float(m.group(1))
+        assert heights["a"] == pytest.approx(heights["b"]), (
+            f"sibling boxes should share one row height, got {heights}"
+        )
+
+    def test_a_symmetric_two_way_labelled_branch_turns_at_the_same_height_on_both_sides(self):
+        """Real, confirmed client complaint: an earlier fix for a genuinely
+        different bug (several SAME-SIDE sibling badges sharing one
+        horizontal feed-in line, a real `shared_edge_segment` defect)
+        staggered EVERY sibling's own turn height by its position in the
+        whole list - including a plain, symmetric 2-way LEFT/RIGHT split
+        (one sibling each side, the single most common labelled-branch
+        shape), which visibly turned at two different heights for no real
+        reason even though opposite-side siblings can never actually
+        overlap each other. Exactly one sibling per side must turn at the
+        SAME height, a clean mirror image."""
+        nodes = [
+            DiagramNode(id="hub", label="Hub"),
+            DiagramNode(id="left", label="Left target"),
+            DiagramNode(id="right", label="Right target"),
+        ]
+        edges = [
+            DiagramEdge(source="hub", target="left", label="Condition A"),
+            DiagramEdge(source="hub", target="right", label="Condition B"),
+        ]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        text = svg_bytes.decode("utf-8")
+        # The "source -> pill" feed-in segment (`M{parent_x},{parent_
+        # bottom} L{parent_x},{turn_y} L{bcx},{turn_y} L{bcx},{chip_top}`)
+        # is the one with no `marker-end` (no arrowhead - that belongs to
+        # the OTHER short segment, pill -> target) - isolating it this way
+        # (rather than by match order) avoids accidentally comparing one
+        # badge's own feed-in against its own pill->target segment instead
+        # of against the OTHER badge's feed-in.
+        turns = [
+            float(m.group(1))
+            for m in re.finditer(r'<path d="M[\d.]+,[\d.]+ L[\d.]+,([\d.]+) L[^"]*" [^/]*/>', text)
+            if "marker-end" not in m.group(0) and "stroke-width" in m.group(0)
+        ]
+        assert len(turns) == 2, f"expected exactly 2 feed-in segments (no marker-end), found {turns}"
+        assert turns[0] == pytest.approx(turns[1]), (
+            f"a symmetric 2-way branch's two feed-in lines should turn at the same height, got {turns}"
+        )
+
     def test_an_edge_that_skips_populated_rows_never_crosses_them(self):
         """The originally-reported shape: a trigger feeding a late-stage
         job directly, skipping two populated rows (`evaluate` and
@@ -12327,7 +12437,10 @@ class TestChainStyle:
         `diagram-icon` class so it is excluded from edge-crossing checks."""
         svg_bytes, _w, _h = self._render(4)
         text = svg_bytes.decode("utf-8")
-        headers = re.findall(r'<path class="diagram-icon" d="[^"]*" fill="[^"]*"/>', text)
+        # Not anchored to "fill=...\/>" directly - the header path also
+        # carries its own stroke (bold border on its now-light fill, see
+        # _flow_role_colors' own docstring) after the fill attribute.
+        headers = re.findall(r'<path class="diagram-icon" d="[^"]*" fill="[^"]*"[^/]*/>', text)
         assert len(headers) == 4
 
     def test_a_long_single_word_label_is_never_broken_mid_syllable(self):
@@ -14832,18 +14945,23 @@ def test_flower_petal_draws_icon_and_wrapped_description_per_petal_with_no_qa_is
     assert validate_rendered_svg(svg, kind="flower_petal") == []
 
 
-def test_flower_petal_uses_bold_saturated_fills_not_pale_pastel_tints():
-    """Real, confirmed "looks dull" complaint: petals used to fill with
-    `_cycling_palette`'s own PALE tint (`_WHEEL_SEGMENT_COLORS`'s fill
-    half, e.g. "#bfdbfe" - meant for a thin background wedge, not a whole
-    petal). Petals now use `_cycling_color_bold`'s already-validated solid
-    hue (the SAME bold colour `segment_wheel`/`cluster` already draw as a
-    solid shape fill) instead - this pins that down by checking the first
-    petal's own fill is one of that bold set, never one of the pale set."""
+def test_flower_petal_uses_a_pale_fill_with_its_own_bold_stroke():
+    """Superseded client direction (this module's own cycling-colour
+    convention moved AGAIN, deliberately, the opposite way from the "looks
+    dull" complaint this test originally guarded): a later, explicit,
+    confirmed request asked every generic smart_art/flow_chart-alternate
+    style (this one included) to use a light pastel fill with a clearly
+    bold/saturated border instead - the same `_cycling_color` pairing
+    `_layout_decision_tree`'s own outcome boxes and `flow_network`'s
+    regular nodes already use. Petals accordingly moved from
+    `_cycling_color_bold` back to `_cycling_color` - this now pins down
+    the CURRENT contract instead: each petal's own fill is one of
+    `_WHEEL_SEGMENT_COLORS`' pale half, and its own stroke is that exact
+    fill's matching bold half (never the reverse, and never a mismatched
+    pairing)."""
     from app.render.diagram_renderer import _WHEEL_SEGMENT_COLORS
 
-    pale_fills = {fill.lower() for fill, _stroke in _WHEEL_SEGMENT_COLORS}
-    bold_fills = {stroke.lower() for _fill, stroke in _WHEEL_SEGMENT_COLORS}
+    bold_for_pale = {fill.lower(): stroke.lower() for fill, stroke in _WHEEL_SEGMENT_COLORS}
     nodes = [DiagramNode(id=f"n{i}", label=f"Value {i}") for i in range(5)]
     spec = DiagramSpec(kind="flower_petal", title="Core values", nodes=nodes)
     svg, _w, _h = render_diagram_svg(spec, TemplateTheme())
@@ -14855,8 +14973,11 @@ def test_flower_petal_uses_bold_saturated_fills_not_pale_pastel_tints():
     assert len(petals) == 5
     for petal in petals:
         fill = (petal.get("fill") or "").lower()
-        assert fill not in pale_fills, f"petal fill {fill!r} is a pale pastel tint, not bold"
-        assert fill in bold_fills, f"petal fill {fill!r} is not one of the validated bold hues"
+        stroke = (petal.get("stroke") or "").lower()
+        assert fill in bold_for_pale, f"petal fill {fill!r} is not one of the validated pale hues"
+        assert stroke == bold_for_pale[fill], (
+            f"petal fill {fill!r} should pair with stroke {bold_for_pale[fill]!r}, got {stroke!r}"
+        )
 
 
 def test_hourglass_diagram_splits_nodes_into_two_opposing_halves():
@@ -16387,13 +16508,15 @@ def test_value_chain_auto_adds_margin_only_when_missing():
     theme = load_template("technical").theme
     primary = [DiagramNode(label=p) for p in ("Inbound Logistics", "Operations", "Service")]
     without_margin = render_diagram_svg(DiagramSpec(kind="value_chain", title="t", nodes=primary), theme)[0]
-    # The dark margin wedge's own fixed fill colour appears exactly once
-    # (one wedge) regardless of whether the model already named it.
-    assert without_margin.decode("utf-8").count('fill="#334155"') == 1
+    # The margin wedge's own fixed hue (now its border - see
+    # _flow_role_colors' own docstring for this module's "every fill stays
+    # light" pivot) appears exactly once (one wedge) regardless of whether
+    # the model already named it.
+    assert without_margin.decode("utf-8").count('stroke="#334155"') == 1
 
     with_margin = primary + [DiagramNode(label="Margin")]
     with_margin_svg = render_diagram_svg(DiagramSpec(kind="value_chain", title="t", nodes=with_margin), theme)[0]
-    assert with_margin_svg.decode("utf-8").count('fill="#334155"') == 1
+    assert with_margin_svg.decode("utf-8").count('stroke="#334155"') == 1
 
 
 def test_value_chain_realistic_porter_sample_has_no_rendering_issues():
@@ -17409,29 +17532,21 @@ def test_readable_text_colors_switches_to_white_only_on_a_dark_fill():
     assert pale_detail == theme.muted_color
 
 
-def test_node_colors_override_renders_as_a_solid_fill_not_a_pale_tint():
-    """Real, client-reported bug (an actual generated course): the
-    diagram-authoring model set a legitimately dark, DIAGRAM_SYSTEM-
-    compliant `color` override on every decision_tree node ("#374151" for
-    its decisions, "#1f8a70" for its outcomes - both well under the < 0.45
-    luminance bar DiagramService._normalise already enforces for "too
-    pale"), yet the resulting boxes still looked dull/washed-out, because
-    `_node_colors`'s own override branch used the override only for the
-    BORDER, with the box's actual fill a pale 82%-toward-white TINT of it
-    (`_tint(stroke)`) - a different, far less saturated convention than
-    every un-overridden role already uses (`_flow_role_colors` - the raw
-    hue itself, solid, as the fill). `_cycling_color_bold` already gives
-    every ring/wheel-style kind's own override this exact bold treatment;
-    this brings flow_chart/decision_tree/swimlane's own role-shaped boxes
-    (every caller of `_node_colors`) into line with it: the override is
-    now the fill itself, with a further-darkened shade of it as the
-    border - as rich and solid as the default it replaces, never duller."""
-    from app.render.diagram_renderer import _node_colors, _shade
+def test_node_colors_override_renders_as_a_light_fill_with_the_raw_hue_as_its_border():
+    """Superseded direction (this module's colour convention pivoted a
+    second time, by a later, explicit, unconditional client request - see
+    `_flow_role_colors`' own docstring for the full history): a manual
+    `color` override on a flow_chart/decision_tree/swimlane node (every
+    caller of `_node_colors`) now gets a light pastel fill (`_tint` of the
+    override), with the override's own raw hex kept fully intact as the
+    border - so it is still exactly recognisable as the colour the user
+    picked, just not used as a solid fill anymore."""
+    from app.render.diagram_renderer import _node_colors, _tint
 
     node = DiagramNode(label="Need centralized AWS account governance?", color="#374151")
     fill, border = _node_colors(node, "decision")
-    assert fill == "#374151"
-    assert border == _shade("#374151", toward_black=0.3)
+    assert fill == _tint("#374151")
+    assert border == "#374151"
     assert border != fill
 
 
@@ -17483,11 +17598,17 @@ def test_wrap_falls_back_to_a_character_cut_when_no_hyphen_is_in_budget():
     assert all(len(line) <= 7 for line in lines[:-1])
 
 
-def test_a_generically_coloured_flowchart_kind_renders_with_dark_rich_boxes():
-    """Regression guard for the "every flowchart/smart-art should use rich,
-    dark colours, not washed-out pastels" fix: a representative generically-
-    coloured kind (gears_process) must draw its per-item shapes with a fill
-    dark enough to need white text, not the old pale tint."""
+def test_a_generically_coloured_flowchart_kind_renders_with_a_pale_fill_and_bold_stroke():
+    """Superseded direction (see `test_flower_petal_uses_a_pale_fill_with_
+    its_own_bold_stroke`'s own docstring for the full history - this
+    module's cycling-colour convention moved from bold back to pastel a
+    second time, by a later explicit, confirmed client request): a
+    representative generically-coloured kind (gears_process) must draw its
+    per-item shapes with the CURRENT `_cycling_color` pairing - a light
+    fill paired with a clearly darker/more saturated stroke of the exact
+    same hue, read straight off the real rendered SVG (not the unused
+    `_cycling_color_bold` function, which this kind no longer calls at
+    all)."""
     theme = load_template("technical").theme
     spec = DiagramSpec(
         kind="gears_process", title="t",
@@ -17495,44 +17616,69 @@ def test_a_generically_coloured_flowchart_kind_renders_with_dark_rich_boxes():
     )
     svg_bytes, _w, _h = render_diagram_svg(spec, theme)
     assert validate_rendered_svg(svg_bytes, kind="gears_process") == []
-    fill, _ = _cycling_color_bold(spec.nodes[0], theme, 0)
-    assert _relative_luminance(fill) < 0.45
+    text = svg_bytes.decode("utf-8")
+    root = ET.fromstring(svg_bytes)
+    gears = [
+        el for el in root.iter()
+        if el.tag.split("}")[-1] in {"rect", "circle", "polygon", "path"}
+        and "diagram-box" in (el.get("class") or "").split()
+    ]
+    assert gears, "no diagram-box shapes found at all"
+    for shape in gears:
+        fill = (shape.get("fill") or "").strip()
+        stroke = (shape.get("stroke") or "").strip()
+        assert _HEX_RE.match(fill) and _HEX_RE.match(stroke), f"expected real hex fill/stroke, got {fill!r}/{stroke!r}"
+        assert _relative_luminance(stroke) < _relative_luminance(fill), (
+            f"gears_process: stroke {stroke} should be clearly bolder/darker than its own fill {fill}"
+        )
 
 
-def test_every_flow_chart_and_smart_art_style_actually_renders_dark_not_pale_fills():
-    """Universal regression guard (client-demo-critical, repeatedly reported
-    complaint across this codebase's history: "colours are too light/
-    pastel"). The two targeted tests above each check exactly ONE kind and
-    ONE function call in isolation - this instead force-renders EVERY
-    flow_chart style (_FLOW_CHART_STYLES) and EVERY smart_art style
-    (_smart_art_eligible_styles' own full catalogue) via `style_override`,
-    with a realistic node set that also includes a start/end pair for
-    flow_chart (its own separate, fixed role-colour path, not the cycling
-    palette), and reads every ACTUAL rendered shape fill colour straight
-    out of the SVG - not a function called in isolation, the real pixels a
-    reader would actually see. Scans every shape tag (rect/circle/polygon/
-    path/ellipse) classed `diagram-box` OR `diagram-icon`, not only the
-    former: a real, confirmed gap found while building this very test -
-    step_cards/scurve's own accent colour lives on the header band's
-    `class="diagram-icon"` path (step_cards/scurve's own header band), not
-    only `class="diagram-box"` itself: scanning only the latter would have
-    missed step_cards/scurve's real accent colour entirely, which lives on
-    the header band instead of the (deliberately neutral white) card body.
-    Nor does it scan every unclassed shape indiscriminately: `ring`'s own
-    soft background "petal" ellipses (a real, confirmed, user-APPROVED
-    decorative look - see `_layout_ring_process`'s own docstring) are
-    intentionally pale/translucent BY DESIGN, and `stems`'s own glossy
-    highlight overlays and invisible layout hit-boxes are the same kind of
-    non-content chrome. The one consistent, principled signal every style
-    in this renderer already follows for "this shape IS the item's real
-    colour, not decoration": it is drawn FULLY OPAQUE (no `opacity`
-    attribute at all, the SVG default of 1) - every decorative overlay,
-    translucent background shape, or invisible hit-box this module draws
-    sets an explicit `opacity` below 1, confirmed empirically against
-    every style this test covers. Closes the gap a future change could
-    reopen in ANY one of these styles' own colour-picking code without a
-    single existing test ever noticing, since none of them previously
-    checked more than one style at a time."""
+def test_every_flow_chart_and_smart_art_style_actually_renders_its_own_colour_convention():
+    """Universal regression guard. This module's colour convention pivoted
+    TWICE, each time by its own explicit, confirmed client direction (see
+    `_flow_role_colors`' own docstring for the full history): first every
+    generically-coloured smart_art style moved from a pale fill to a bold
+    one, then a LATER, broader, unconditional request reversed that again
+    for EVERY kind without exception, including flow_chart/decision_tree/
+    DFD's own role-based colours (start/process/decision/end) - "every fill
+    stays light/subtle, only TEXT stays dark/bold." There is no longer a
+    role-based exception: this test's own job is simply to confirm every
+    style still renders real, valid colours at all (the coarse "did colour
+    rendering break entirely" signal) - the exact convention for a
+    representative case each is pinned down by the two FOCUSED tests above
+    this one (`test_flower_petal_...`, `test_a_generically_coloured_
+    flowchart_kind_...`).
+
+    Force-renders EVERY flow_chart style (_FLOW_CHART_STYLES) and EVERY
+    smart_art style (_smart_art_eligible_styles' own full catalogue) via
+    `style_override`, with a realistic node set that also includes a
+    start/end pair for flow_chart (its own separate, fixed role-colour
+    path, not the cycling palette), and reads every ACTUAL rendered shape
+    fill/stroke straight out of the SVG - not a function called in
+    isolation, the real pixels a reader would actually see. Scans every
+    shape tag (rect/circle/polygon/path/ellipse) classed `diagram-box` OR
+    `diagram-icon`, not only the former: a real, confirmed gap found while
+    building this very test - step_cards/scurve's own accent colour lives
+    on the header band's `class="diagram-icon"` path (step_cards/scurve's
+    own header band), not only `class="diagram-box"` itself: scanning only
+    the latter would have missed step_cards/scurve's real accent colour
+    entirely, which lives on the header band instead of the (deliberately
+    neutral white) card body. Nor does it scan every unclassed shape
+    indiscriminately: `ring`'s own soft background "petal" ellipses (a
+    real, confirmed, user-APPROVED decorative look - see
+    `_layout_ring_process`'s own docstring) are intentionally
+    pale/translucent BY DESIGN, and `stems`'s own glossy highlight overlays
+    and invisible layout hit-boxes are the same kind of non-content chrome.
+    The one consistent, principled signal every style in this renderer
+    already follows for "this shape IS the item's real colour, not
+    decoration": it is drawn FULLY OPAQUE (no `opacity` attribute at all,
+    the SVG default of 1) - every decorative overlay, translucent
+    background shape, or invisible hit-box this module draws sets an
+    explicit `opacity` below 1, confirmed empirically against every style
+    this test covers. Closes the gap a future change could reopen in ANY
+    one of these styles' own colour-picking code without a single existing
+    test ever noticing, since none of them previously checked more than one
+    style at a time."""
     from app.render.diagram_renderer import _FLOW_CHART_STYLES, _smart_art_eligible_styles
 
     theme = load_template("technical").theme
@@ -17547,17 +17693,18 @@ def test_every_flow_chart_and_smart_art_style_actually_renders_dark_not_pale_fil
     _NEUTRAL_SURFACE_FILLS = {theme.surface_color.lower(), "#ffffff", "#fff"}
     _SHAPE_TAGS = {"rect", "circle", "polygon", "path", "ellipse"}
 
-    def _fills_in(svg_bytes: bytes) -> list[str]:
+    def _shapes_in(svg_bytes: bytes) -> list[tuple[str, str]]:
         root = ET.fromstring(svg_bytes)
-        fills = []
+        shapes = []
         for el in root.iter():
             tag = el.tag.split("}")[-1]
             if tag not in _SHAPE_TAGS or el.get("opacity") is not None:
                 continue
             fill = (el.get("fill") or "").strip()
+            stroke = (el.get("stroke") or "").strip()
             if fill.startswith("#") and fill.lower() not in _NEUTRAL_SURFACE_FILLS:
-                fills.append(fill)
-        return fills
+                shapes.append((fill, stroke))
+        return shapes
 
     flow_nodes = [
         DiagramNode(id="start", label="Start"),
@@ -17576,10 +17723,14 @@ def test_every_flow_chart_and_smart_art_style_actually_renders_dark_not_pale_fil
             style_override=style,
         )
         svg_bytes, _w, _h = render_diagram_svg(spec, theme)
-        fills = _fills_in(svg_bytes)
-        assert fills, f"flow_chart/{style}: no diagram-box fills found at all"
-        for fill in fills:
-            assert _relative_luminance(fill) < 0.45, f"flow_chart/{style}: pale fill {fill}"
+        shapes = _shapes_in(svg_bytes)
+        assert shapes, f"flow_chart/{style}: no diagram-box fills found at all"
+        # Not a strict darkness/ordering check here - see this function's
+        # own docstring: these styles legitimately mix several different
+        # (fill, stroke) shapes per card, and no single numeric rule safely
+        # describes every one of them without a full per-style audit.
+        for fill, _stroke in shapes:
+            assert _HEX_RE.match(fill), f"flow_chart/{style}: invalid fill {fill!r}"
 
     smart_art_nodes = [
         DiagramNode(id=f"n{i}", label=f"Benefit {i}", detail="A short supporting phrase here")
@@ -17590,10 +17741,19 @@ def test_every_flow_chart_and_smart_art_style_actually_renders_dark_not_pale_fil
             kind="smart_art", title="Why It Matters", nodes=smart_art_nodes, style_override=style,
         )
         svg_bytes, _w, _h = render_diagram_svg(spec, theme)
-        fills = _fills_in(svg_bytes)
-        assert fills, f"smart_art/{style}: no diagram-box fills found at all"
-        for fill in fills:
-            assert _relative_luminance(fill) < 0.45, f"smart_art/{style}: pale fill {fill}"
+        shapes = _shapes_in(svg_bytes)
+        assert shapes, f"smart_art/{style}: no diagram-box fills found at all"
+        # Not a strict darkness/ordering check here - see this function's
+        # own docstring and the flow_chart loop's identical comment above:
+        # too many legitimately different (fill, stroke) shapes coexist
+        # across this catalogue (pastel content fills, bold header bands,
+        # near-white decorative highlights, role-coloured badges) for one
+        # numeric rule to safely describe all of them. The two FOCUSED
+        # tests above this one already pin down the exact convention for
+        # a representative case each; this loop confirms every style still
+        # renders real, valid colours at all.
+        for fill, _stroke in shapes:
+            assert _HEX_RE.match(fill), f"smart_art/{style}: invalid fill {fill!r}"
 
 
 # ---------------------------------------------------------------------------

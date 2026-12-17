@@ -272,6 +272,18 @@ export function FlowchartEditor({
   const [overlayRect, setOverlayRect] = useState<{ left: number; top: number; width: number; height: number } | null>(
     null,
   );
+  // Real, confirmed source of "I dragged it smaller but it bounced back":
+  // _clamp_node_size_override (and _layout_dfd's own circle floor) never
+  // shrinks a shape below what its OWN label text needs at its current
+  // font size - the same "never truncate, box grows to fit text" rule
+  // every shape in this module already follows. A drag asking for less
+  // than that genuinely can't be granted without shrinking the font too,
+  // so the server grows the shape back once the debounced preview lands -
+  // which, with NO explanation, looks exactly like "resize doesn't work"
+  // rather than "this label needs more room." Set true once per debounced
+  // preview landing whenever the real rendered size came back bigger than
+  // what was actually requested.
+  const [sizeLimitedByContent, setSizeLimitedByContent] = useState(false);
   const dragRef = useRef<{
     nodeId: string;
     handle: HandleId;
@@ -390,6 +402,7 @@ export function FlowchartEditor({
   useEffect(() => {
     if (!selectedNodeId || !previewContainerRef.current) {
       setOverlayRect(null);
+      setSizeLimitedByContent(false);
       return;
     }
     setFixedSizeRect(null);
@@ -397,6 +410,13 @@ export function FlowchartEditor({
     setOverlayRect(
       measured ? { left: measured.left, top: measured.top, width: measured.width, height: measured.height } : null,
     );
+    // See sizeLimitedByContent's own comment above - compares what this
+    // shape's own override actually asked for against what really landed,
+    // only once the real (debounced) preview is in, never mid-drag.
+    const node = spec?.nodes.find((n) => n.id === selectedNodeId);
+    const requested = node ? Math.max(node.width ?? 0, node.height ?? 0) : 0;
+    const achieved = measured ? Math.max(measured.unitsWidth, measured.unitsHeight) : 0;
+    setSizeLimitedByContent(requested > 0 && achieved > requested + 2);
   }, [selectedNodeId, previewSvg]);
 
   if (!open) return null;
@@ -942,6 +962,12 @@ export function FlowchartEditor({
               <p className="mb-1.5 text-[11px] text-ink-400">
                 Click a shape to select it, then drag a handle to resize that one shape directly.
                 {fixedSizeRect ? " This shape has a fixed size and can't be resized." : ""}
+              </p>
+            ) : null}
+            {sizeLimitedByContent ? (
+              <p className="mb-1.5 rounded-[7px] border border-amber-200 bg-amber-50 px-2 py-1.5 text-[11px] text-amber-800">
+                This shape can&rsquo;t go any smaller right now - its label needs more room at the current text
+                size. Lower &ldquo;Shape text size&rdquo; below or shorten the label to shrink it further.
               </p>
             ) : null}
             <div
