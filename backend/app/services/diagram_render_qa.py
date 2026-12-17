@@ -48,6 +48,7 @@ from app.render.diagram_renderer import (
     _HOURGLASS_LABEL_SIZE,
     _JOURNEY_LABEL_SIZE,
     _ORBIT_LABEL_SIZE,
+    _ORGANIC_FONT_FLOOR,
     _ORG_CHART_LABEL_SIZE,
     _PETAL_LABEL_SIZE,
     _PIE_LABEL_SIZE,
@@ -1135,6 +1136,15 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         # reasoning er_diagram's own entry above already documents),
         # without needing a third, rarely-hit stereotype-specific bucket.
         label_base_size = _CLASS_MEMBER_SIZE
+    elif kind == "organic_mindmap":
+        # Font size steps DOWN by depth (_ORGANIC_FONT_BY_DEPTH - see
+        # _layout_organic_mindmap's own docstring on this kind's "thickness
+        # signals hierarchy" convention) - _ORGANIC_FONT_FLOOR is the
+        # smallest size a deep (4th-level+) sub-branch's own keyword label
+        # actually draws at, the same "register the smallest size this
+        # kind actually draws" rule every other dual/multi-size kind above
+        # already follows.
+        label_base_size = _ORGANIC_FONT_FLOOR
     elif kind == "periodic_table":
         label_base_size = _PT_SYMBOL_SIZE
     elif kind == "bowtie_diagram":

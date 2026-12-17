@@ -518,6 +518,20 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   line, never required. At least one edge is mandatory - a class diagram
   with no relationships at all is just a list of boxes, better served by
   `comparison` or a plain bullet list.
+- The brief is a genuine brainstorm/overview topic with one clear central
+  idea branching into real sub-ideas (which may themselves branch further,
+  to any depth) -> `organic_mindmap`. Set `level` the same way
+  radial_mindmap's own schema paragraph documents (0 = the one central
+  topic, >=1 = a branch at that depth) and connect every node to its real,
+  DIRECT parent via one edge each (edge.source = parent, edge.target =
+  child) - unlike radial_mindmap this kind draws genuine arbitrary depth,
+  never flattening a 3rd/4th-level sub-branch onto a shallower ancestor,
+  so give every node its own real parent rather than wiring everything
+  straight to the centre. Keep every label a short (1-3 word) keyword, not
+  a full sentence - it renders riding directly on its own curved branch
+  line, with no box around it to wrap long text inside. At least one edge
+  is mandatory (see radial_mindmap's own RESTRICTED bullet above for when
+  to reach for this kind over hierarchy/smart_art instead).
 - `swimlane` is RESTRICTED - do NOT choose it for a fresh diagram, regardless
   of how well the brief fits the "crosses roles/actors/systems" description
   it used to cover. Real, confirmed production cases (several, across
@@ -606,10 +620,20 @@ First decide what the brief actually needs, then pick exactly one `kind`:
     the central theme belongs in the diagram's own title, not a drawn
     centre node.
   * If a branch genuinely has its OWN child idea(s) (a real sub-branch, not
-    just more detail text) -> use hierarchy instead (see its own bullet
-    above - set every node's `level` to its real depth from the root, 0 =
-    the central topic), which supports any depth cleanly.
-  Never reach for radial_mindmap as a third option - one of the two
+    just more detail text) AND the brief is a genuine brainstorm/overview
+    topic (not a strict top-down classification or org structure) ->
+    use `organic_mindmap` instead (see its own bullet below) - it keeps
+    the real "one topic, branches radiating organically outward" visual
+    this kind of brief actually wants, with real support for any depth,
+    without radial_mindmap's weaker circles-around-a-hub look.
+  * If the SAME "a branch has its own children" shape instead describes a
+    strict top-down classification or reporting structure (an org chart, a
+    taxonomy, a strict category breakdown with no "brainstorm" feel at
+    all) -> use hierarchy instead (see its own bullet above - set every
+    node's `level` to its real depth from the root, 0 = the central
+    topic), which reads as a plain top-down tree rather than a radiating
+    mind map.
+  Never reach for radial_mindmap as a fourth option - one of the three
   replacements above always applies.
 - The brief is specifically about what two or three things SHARE versus
   what's unique to each of them (overlapping categories, a Venn-style

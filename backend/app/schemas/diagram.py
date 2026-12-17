@@ -476,6 +476,12 @@ RELATIONSHIP_KINDS = (
     # classes relate to which (inheritance/composition/aggregation/
     # association), not a time sequence of steps.
     "class_diagram",
+    # organic_mindmap: see its own comment in DIAGRAM_KINDS above - one
+    # central topic branching into related sub-ideas, same "a central
+    # theme and its surrounding related sub-topics" reasoning
+    # orbit_diagram/flower_petal/radial_mindmap already document, not a
+    # time sequence of steps.
+    "organic_mindmap",
 )
 # "pyramid" deliberately joins neither tuple, the same reasoning "graph"
 # already documents above: its layers have a top-to-bottom ORDER (narrowest
@@ -668,6 +674,15 @@ def max_nodes_for(kind: str) -> int:
         # meaningful to go in this shape (no third "colour" in the
         # convention, no second router arrow drawn for it).
         return 2
+    if kind == "organic_mindmap":
+        # Unlike `radial_mindmap` (which flattens anything past its own
+        # 2-level ring onto the nearest ring-1 ancestor), this kind lays
+        # out genuine arbitrary-depth branching - more sub-ideas still
+        # read cleanly since each is just a short keyword riding its own
+        # thin curved branch, not a boxed node competing for layout space.
+        # 14 matches `bowtie_diagram`'s own "more nodes, still readable"
+        # precedent above, well past the generic default of 9.
+        return 14
     if kind in ("flow_chart", "process", "data_flow_diagram"):
         # A real, confirmed complaint ("itne bde flow chart ache ni lgte" -
         # a flowchart this big doesn't look good): the generic SEQUENTIAL_
@@ -762,7 +777,13 @@ class DiagramNode(BaseModel):
     # radial_mindmap: same convention as concept_map - 0 = the one central
     # topic (the hub), >=1 = a branch at that depth from the centre (a
     # branch's own children, if any, connect to it via `edges`, same as
-    # hierarchy). pyramid: this node's own layer order top-to-bottom as
+    # hierarchy). organic_mindmap: same convention and same `edges`
+    # authoring direction (edge.source = parent, edge.target = child) as
+    # radial_mindmap - 0 = the one central topic, >=1 = a branch at that
+    # depth. Unlike radial_mindmap this kind does NOT flatten anything past
+    # 2 levels - genuine arbitrary depth (3, 4+ levels of sub-branches) is
+    # the whole point, see _layout_organic_mindmap. pyramid: this node's
+    # own layer order top-to-bottom as
     # given in `nodes` is what's actually drawn (`level` itself is ignored)
     # - listed here only so a model that sets it anyway does no harm.
     # nested_circles: same as pyramid - `nodes` order IS the nesting order
@@ -1853,6 +1874,12 @@ class DiagramSpec(BaseModel):
             # use above. A bare list of unconnected classes isn't a class
             # diagram, it's just `hierarchy`/`smart_art` with unused
             # attribute/method fields.
+            return bool(self.edges)
+        if kind == "organic_mindmap":
+            # The whole point is a central topic branching OUT into real
+            # sub-ideas - a bare center with nothing attached isn't a mind
+            # map at all, same "a relationship IS its connections"
+            # reasoning concept_map/class_diagram already use above.
             return bool(self.edges)
         if kind == "raci_matrix":
             # The whole point is role x task responsibility - at least one

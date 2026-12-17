@@ -13923,6 +13923,480 @@ def _layout_radial_mindmap(
     return elements, canvas_w, (bottom + key_gap + key_h - top)
 
 
+_ORGANIC_CENTER_FONT = 20.0
+# depth 1 (centre's own direct branches) -> depth 3; depth 4+ reuses the
+# matching _FLOOR below. Font/stroke/dot all step DOWN by depth (thickest/
+# boldest/biggest closest to the centre) - the classic Buzan "thickness
+# signals hierarchy" convention, see _layout_organic_mindmap's own
+# docstring.
+#
+# Raised from an initial (19.0, 18.0, 17.0)/floor 17.0 after a real
+# production render was reviewed and judged too small to comfortably read
+# at a normal page-display size (a genuine visual-quality defect, not a
+# QA-geometry one - the smaller values already cleared every automated
+# readability check). 20.0 is this module's own RING_LABEL_SIZE value
+# (its biggest proven-safe label size), used here as depth 3's own floor
+# rather than its ceiling, since a Buzan mind map's whole point is bold,
+# easy-to-scan keywords, not dense fine print.
+_ORGANIC_FONT_BY_DEPTH = (22.0, 21.0, 20.0)
+# A real, confirmed defect caught by this kind's own test suite, not by
+# eyeballing a render: MIN_READABLE_PX (11.0) is the floor text must clear
+# AFTER `diagram_render_qa.effective_font_size`'s own page-display-width
+# scaling (CONTENT_WIDTH / canvas_width - see that function's own
+# docstring), not before it - and this module's canvas is NEVER narrower
+# than CANVAS_WIDTH=880, so even the most common, narrowest organic_
+# mindmap already scales every font down by >=666/880=~0.757 before a
+# reader ever sees it. A depth font at or barely above 11.0 (this
+# constant's own first, wrong value) scales down to ~8px, well under the
+# floor, for every single render, not just a wide/deep one. 20.0 is well
+# past RING_LABEL_SIZE (19.0, this module's own proven-safe value for a
+# ring/wheel/circle kind's text) - see _ORGANIC_MAX_CANVAS_WIDTH just below
+# for how this kind keeps its OWN canvas from ever outgrowing what even
+# this floor can tolerate, the same two-part guarantee (a safe font floor,
+# plus an active cap on how wide the canvas is allowed to grow) RING_
+# LABEL_SIZE/_RING_LABEL_MAX_CANVAS_WIDTH already pairs for _layout_cycle_
+# infinity/_layout_process_spiral above.
+_ORGANIC_FONT_FLOOR = 20.0
+# The widest this kind's own canvas may grow before even _ORGANIC_FONT_
+# FLOOR's text fails app.services.diagram_render_qa.readability_issues'
+# 11px floor once scaled to CONTENT_WIDTH - the exact same formula
+# _RING_LABEL_MAX_CANVAS_WIDTH already uses above (not imported from
+# there - a different kind's own, deliberately independent safe ceiling,
+# since this kind's own smallest font differs from RING_LABEL_SIZE).
+# _layout_organic_mindmap actively shrinks its own branch radii (never its
+# font, dot or stroke sizes) to stay within this cap - see its own
+# "shrink to fit the safe canvas width" pass, a real, confirmed fix: a
+# genuine 14-node/3-level mind map with ordinary real-world labels grew
+# its OWN natural (pre-shrink) canvas to 1146px, comfortably past this
+# cap, and would have failed this exact readability check on every single
+# render of a mind map anywhere near this size - not a rare edge case.
+_ORGANIC_MAX_CANVAS_WIDTH = CONTENT_WIDTH * _ORGANIC_FONT_FLOOR / 11.0
+_ORGANIC_STROKE_BY_DEPTH = (5.0, 3.2, 2.2)
+_ORGANIC_STROKE_FLOOR = 1.6
+_ORGANIC_DOT_R_BY_DEPTH = (7.0, 5.5, 4.5)
+_ORGANIC_DOT_R_FLOOR = 4.0
+# Distance ADDED to the running radius at this depth, over the previous
+# depth's own radius - deliberately generous and fixed (never a tightly
+# computed minimum) so every level clears the one before it RADIALLY by
+# construction; see _layout_organic_mindmap's own docstring on why this
+# kind trades a little extra whitespace for guaranteed clearance, since a
+# <textPath> label has no box of its own for any QA geometry check in this
+# module to measure against another one. A dense/deep mind map that would
+# still grow past _ORGANIC_MAX_CANVAS_WIDTH at these values gets every one
+# of them shrunk together (see the shrink-to-fit pass above) - these are
+# this kind's own comfortable, UNSHRUNK defaults, not a hard ceiling.
+_ORGANIC_RADIUS_STEP_BY_DEPTH = (150.0, 115.0, 95.0)
+_ORGANIC_RADIUS_STEP_FLOOR = 80.0
+
+
+def _organic_mindmap_depth_value(depth: int, by_depth: tuple[float, ...], floor: float) -> float:
+    """depth=1 -> by_depth[0], depth=2 -> by_depth[1], ... depth beyond
+    len(by_depth) -> floor - organic_mindmap supports genuine arbitrary
+    depth (unlike radial_mindmap's fixed 2 levels, see DiagramNode.level's
+    own organic_mindmap paragraph), so every depth-indexed lookup in this
+    kind's layout goes through this one shared helper rather than each
+    risking an IndexError past the tuple's own length."""
+    if depth <= 1:
+        return by_depth[0]
+    index = depth - 1
+    return by_depth[index] if index < len(by_depth) else floor
+
+
+def _layout_organic_mindmap(
+    nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
+) -> tuple[list[str], float, float]:
+    """A Buzan-style organic mind map: one central topic with branches
+    curving outward, each carrying a short keyword label riding directly
+    ON its own curve - never boxed, never floated beside it in a shape,
+    the genuinely different visual language DiagramNode.level's own
+    organic_mindmap paragraph and DIAGRAM_KINDS' own comment describe.
+    This fills the real gap `radial_mindmap`'s own restriction away from
+    fresh generation left behind: that kind's circle-and-spoke look (every
+    idea boxed, every branch capped at exactly 2 levels before flattening)
+    is a structurally different metaphor, not a substitute, for a genuine
+    brainstorm/overview topic's organic, arbitrary-depth branching.
+
+    Unlike radial_mindmap, a node's own DIRECT parent (one hop via `edges`,
+    `edge.target: edge.source` - the SAME authoring convention radial_
+    mindmap's own schema paragraph documents) places it, so a 4th/5th-level
+    sub-branch keeps its real position in the tree instead of flattening
+    onto its nearest ring-1 ancestor. A branch whose own parent can't be
+    resolved (missing id, points at an unknown node, or would only resolve
+    via a cycle) is defensively reparented straight onto the centre instead
+    of being dropped - the same "never silently drop a node" rule every
+    other radial layout in this module already follows.
+
+    Each top-level branch gets its own colour (`_cycling_color`, honouring
+    a manual per-node override first, same priority every other
+    generically-coloured kind in this module gives it); every one of its
+    own descendants inherits that exact same colour, so a deep sub-branch
+    still traces back to its topic by colour alone - unless that specific
+    descendant carries its own manual colour override, which wins for
+    just that one node (its own children still fall back to the branch's
+    colour, not the overridden node's).
+
+    Canvas grows to fit (like _layout_cycle/_layout_radial_mindmap) rather
+    than capping branch spacing. Overlap safety is two separate, by-
+    construction guarantees rather than one tightly-tuned formula: a
+    weight-proportional angular partition (each node's own angular slice
+    is split among its children in proportion to their own subtree size,
+    recursively, always strictly nested inside the parent's own slice)
+    means siblings never overlap ANGULARLY, at any depth, by construction;
+    a generous fixed radius step per depth level (_ORGANIC_RADIUS_STEP_BY_
+    DEPTH) means no level ever overlaps the one before it RADIALLY,
+    regardless of how many branches or how deep the tree goes."""
+    if not nodes:
+        return [], CANVAS_WIDTH, 0.0
+    center = next((n for n in nodes if n.level == 0), nodes[0])
+    by_id = {n.id: n for n in nodes if n.id}
+    parent_of: dict[str, str] = {e.target: e.source for e in edges if e.target and e.source}
+
+    children_of: dict[str, list[str]] = {}
+    placed = {center.id} if center.id else set()
+    pending = [n for n in nodes if n is not center and n.id]
+    changed = True
+    while pending and changed:
+        changed = False
+        still_pending: list[DiagramNode] = []
+        for n in pending:
+            parent_id = parent_of.get(n.id)
+            if parent_id in placed:
+                children_of.setdefault(parent_id, []).append(n.id)
+                placed.add(n.id)
+                changed = True
+            else:
+                still_pending.append(n)
+        pending = still_pending
+    for n in pending:
+        # Unresolved (missing/unknown parent, or would only resolve via a
+        # cycle) - ghost-safe fallback: attach directly to the centre, the
+        # same reasoning _layout_radial_mindmap's own ghost-promotion
+        # already documents.
+        children_of.setdefault(center.id, []).append(n.id)
+        placed.add(n.id)
+
+    weight_cache: dict[str, float] = {}
+
+    def _weight(node_id: str) -> float:
+        if node_id in weight_cache:
+            return weight_cache[node_id]
+        kids = children_of.get(node_id, [])
+        value = sum(_weight(k) for k in kids) if kids else 1.0
+        weight_cache[node_id] = value
+        return value
+
+    angle_of: dict[str, float] = {}
+    depth_of: dict[str, int] = {center.id: 0}
+
+    def _assign_angles(node_id: str, start_angle: float, end_angle: float, depth: int) -> None:
+        depth_of[node_id] = depth
+        angle_of[node_id] = (start_angle + end_angle) / 2.0
+        kids = children_of.get(node_id, [])
+        if not kids:
+            return
+        total_w = sum(_weight(k) for k in kids)
+        solo = len(kids) == 1
+        angle = start_angle
+        for kid in kids:
+            w = _weight(kid)
+            span = (end_angle - start_angle) * (w / total_w if total_w > 0 else 1.0 / len(kids))
+            kid_start, kid_end = angle, angle + span
+            if solo:
+                # A single child inherits its parent's own FULL slice width
+                # (span == end_angle-start_angle here) - without a
+                # deliberate nudge, a chain of single-child hops (a plain
+                # strict hierarchy - very common content, e.g. Build ->
+                # Frontend -> Auth module) stays perfectly collinear with
+                # the overall diagram centre at every depth. That made
+                # _draw_subtree's own "bow away from centre" trick produce
+                # a dead-straight segment instead of a curve - a real,
+                # confirmed defect caught only by looking at a render, not
+                # by any QA geometry check (a straight line is still a
+                # perfectly valid, non-overlapping edge). Nudging the
+                # WHOLE inherited slice (not just the reported midpoint)
+                # keeps a solo child's own future descendants nudged the
+                # same way too, so the fix holds across an arbitrarily
+                # long single-child chain, not just its first hop.
+                # Alternating the direction by depth keeps the branch
+                # flowing rather than drifting toward one side over many
+                # hops.
+                nudge = math.radians(9.0) if depth % 2 == 0 else math.radians(-9.0)
+                kid_start, kid_end = kid_start + nudge, kid_end + nudge
+            _assign_angles(kid, kid_start, kid_end, depth + 1)
+            angle += span
+
+    _assign_angles(center.id, -math.pi / 2, -math.pi / 2 + 2 * math.pi, 0)
+
+    def _has_icon(node: DiagramNode) -> bool:
+        return bool(_ICON_DRAWERS.get(node.icon.strip().lower().replace(" ", "_").replace("-", "_")))
+
+    center_font = _clamp_node_font_override(center, _ORGANIC_CENTER_FONT)
+    center_ideal_w, center_ideal_h = _ideal_process_box_size(center, font_size=center_font)
+    center_w, center_h = _clamp_node_size_override(center, center_ideal_w, center_ideal_h)
+    if _HEX_RE.match(center.color.strip()):
+        center_stroke = center.color.strip()
+        center_fill = _tint(center_stroke)
+    else:
+        center_fill, center_stroke = theme.accent_soft, theme.accent_color
+
+    max_depth = max(depth_of.values(), default=0)
+    base_radius = max(center_w, center_h) / 2.0
+
+    def _label_reach(node_id: str, depth: int) -> float:
+        node = by_id.get(node_id)
+        if node is None:
+            return 0.0
+        font_size = _clamp_node_font_override(
+            node, _organic_mindmap_depth_value(depth, _ORGANIC_FONT_BY_DEPTH, _ORGANIC_FONT_FLOOR)
+        )
+        lines = _wrap(node.label, font_size=font_size, width=240.0, max_lines=1, bold=True)
+        text = lines[0] if lines else node.label.strip()
+        # The label rides OUTWARD along the branch's own curve past its
+        # dot, so the true extent is this reach ADDED to the node's own
+        # (x, y), never instead of it - a bare fraction of the label's own
+        # rendered width (never the full width) since `startOffset="58%"`
+        # (see _draw_subtree below) keeps the label's own visual centre
+        # well short of the dot, not starting right at it - confirmed via
+        # a real render at this exact value: no label clips the canvas
+        # edge, and growing it further (an earlier, more generous 0.6x+24
+        # attempt) measurably widened the canvas on an ordinary, realistic
+        # 14-node mind map enough to push this kind's own title text below
+        # the general readability floor once scaled to the page - a self-
+        # inflicted near-miss this kind doesn't need to risk for a reach
+        # estimate that was already safely conservative at this value.
+        # This reach is an absolute, already-rendered TEXT measurement -
+        # never scaled by `radius_scale` below, unlike the node's own
+        # position: shrinking how far a dot sits from the centre doesn't
+        # shrink its own label's real pixel width.
+        return len(text) * font_size * _BOLD_RATIO * 0.4 + 16.0
+
+    def _layout_at_scale(radius_scale: float) -> tuple[dict[str, tuple[float, float]], float, float, float, float]:
+        radius_at_depth = [0.0] * (max_depth + 1)
+        running = base_radius
+        for depth in range(1, max_depth + 1):
+            running += radius_scale * _organic_mindmap_depth_value(
+                depth, _ORGANIC_RADIUS_STEP_BY_DEPTH, _ORGANIC_RADIUS_STEP_FLOOR
+            )
+            radius_at_depth[depth] = running
+        local: dict[str, tuple[float, float]] = {center.id: (0.0, 0.0)}
+        for node_id, depth in depth_of.items():
+            if node_id == center.id:
+                continue
+            angle = angle_of[node_id]
+            r = radius_at_depth[depth]
+            local[node_id] = (r * math.cos(angle), r * math.sin(angle))
+        bx0, bx1 = -center_w / 2.0, center_w / 2.0
+        by0, by1 = -center_h / 2.0, center_h / 2.0
+        for node_id, (lx, ly) in local.items():
+            if node_id == center.id:
+                continue
+            depth = depth_of[node_id]
+            angle = angle_of[node_id]
+            reach = _label_reach(node_id, depth)
+            ex, ey = lx + reach * math.cos(angle), ly + reach * math.sin(angle)
+            bx0, bx1 = min(bx0, lx, ex), max(bx1, lx, ex)
+            by0, by1 = min(by0, ly, ey), max(by1, ly, ey)
+        return local, bx0, bx1, by0, by1
+
+    # Shrinks the branch radii (never font/dot/stroke sizes - see
+    # _ORGANIC_MAX_CANVAS_WIDTH's own comment above) until the canvas fits
+    # within the widest size _ORGANIC_FONT_FLOOR's own text can still clear
+    # the page's readability floor at, or until `radius_scale` hits its own
+    # floor (0.45 - tight, but every level still clears the one before it
+    # radially, since every depth shrinks by the SAME factor together) -
+    # the same bounded-retry shape `render_diagram_svg_fitting`'s own
+    # gap_scale compaction above already uses, never an unbounded loop.
+    radius_scale = 1.0
+    local_pos, min_x, max_x, min_y, max_y = _layout_at_scale(radius_scale)
+    while (max_x - min_x) + 2 * MARGIN > _ORGANIC_MAX_CANVAS_WIDTH and radius_scale > 0.45:
+        radius_scale = max(0.45, radius_scale * 0.85)
+        local_pos, min_x, max_x, min_y, max_y = _layout_at_scale(radius_scale)
+
+    canvas_w = max(CANVAS_WIDTH, (max_x - min_x) + 2 * MARGIN)
+    cx = (canvas_w - (max_x - min_x)) / 2.0 - min_x
+    cy = top + (-min_y) + 30.0
+    pos: dict[str, tuple[float, float]] = {node_id: (cx + lx, cy + ly) for node_id, (lx, ly) in local_pos.items()}
+
+    elements: list[str] = []
+    uid = uuid.uuid4().hex[:8]
+    path_counter = 0
+    key_entries: list[tuple[str, str, str]] = [("", center.label, center.detail)]
+
+    def _draw_subtree(node_id: str, parent_id: str, branch_hue: str, number_prefix: str) -> None:
+        nonlocal path_counter
+        node = by_id[node_id]
+        depth = depth_of[node_id]
+        p0 = pos[parent_id]
+        p1 = pos[node_id]
+        color = node.color.strip() if _HEX_RE.match(node.color.strip()) else branch_hue
+
+        if parent_id == center.id:
+            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+            dist = max(math.hypot(dx, dy), 1.0)
+            ux, uy = dx / dist, dy / dist
+            start = _ray_box_exit(p0[0], p0[1], ux, uy, center_w / 2.0, center_h / 2.0)
+        else:
+            parent_dot_r = _organic_mindmap_depth_value(
+                depth - 1, _ORGANIC_DOT_R_BY_DEPTH, _ORGANIC_DOT_R_FLOOR
+            )
+            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+            dist = max(math.hypot(dx, dy), 1.0)
+            ux, uy = dx / dist, dy / dist
+            start = (p0[0] + ux * parent_dot_r, p0[1] + uy * parent_dot_r)
+        dot_r = _organic_mindmap_depth_value(depth, _ORGANIC_DOT_R_BY_DEPTH, _ORGANIC_DOT_R_FLOOR)
+        edx, edy = p1[0] - start[0], p1[1] - start[1]
+        edist = max(math.hypot(edx, edy), 1.0)
+        eux, euy = edx / edist, edy / edist
+        end = (p1[0] - eux * dot_r, p1[1] - euy * dot_r)
+
+        mx, my = (start[0] + end[0]) / 2.0, (start[1] + end[1]) / 2.0
+        out_dx, out_dy = mx - cx, my - cy
+        out_dist = math.hypot(out_dx, out_dy)
+        if out_dist < 1.0:
+            out_dx, out_dy = math.cos(angle_of[node_id]), math.sin(angle_of[node_id])
+        else:
+            out_dx, out_dy = out_dx / out_dist, out_dy / out_dist
+        chord = math.hypot(end[0] - start[0], end[1] - start[1])
+        bow = min(42.0, chord * 0.3)
+        ctrl = (mx + out_dx * bow, my + out_dy * bow)
+
+        stroke_w = _organic_mindmap_depth_value(depth, _ORGANIC_STROKE_BY_DEPTH, _ORGANIC_STROKE_FLOOR)
+        path_counter += 1
+        path_id = f"om-edge-{uid}-{path_counter}"
+        d = f"M {start[0]:.1f},{start[1]:.1f} Q {ctrl[0]:.1f},{ctrl[1]:.1f} {end[0]:.1f},{end[1]:.1f}"
+        elements.append(
+            f'<path id="{path_id}" d="{d}" fill="none" stroke="{color}" '
+            f'stroke-width="{stroke_w:.2f}" stroke-linecap="round"/>'
+        )
+        font_size = _clamp_node_font_override(
+            node, _organic_mindmap_depth_value(depth, _ORGANIC_FONT_BY_DEPTH, _ORGANIC_FONT_FLOOR)
+        )
+        # The label never rides the visible stroke path itself - it has its
+        # own dedicated, invisible path, the exact same (start, ctrl, end)
+        # curve rigidly TRANSLATED by `text_offset` in a direction
+        # PERPENDICULAR TO THIS BRANCH'S OWN CHORD (start->end) - NOT
+        # `out_dx, out_dy` (the bow's own "away from the overall diagram
+        # centre" direction), a real, confirmed second defect past the
+        # first `dy`-on-textPath one below: for a depth-1 branch radiating
+        # almost straight out from the centre, that outward direction is
+        # itself nearly PARALLEL to the branch's own travel direction, so
+        # translating by it barely moves the curve away from itself at
+        # all near the middle of a longer branch/label (exactly the
+        # "Solar power"/"Wind power" merge a real render surfaced, while
+        # shorter depth-2 labels on more tangential branches looked fine
+        # by comparison, since their own travel direction already differed
+        # more from the outward one). Translating a Bezier's 3 control
+        # points by the SAME vector V produces an EXACT uniform shift of
+        # the whole curve by V (a basic affine property, not an
+        # approximation) - but that shift only reads as "separated from
+        # the original line" where V has a real perpendicular component to
+        # the curve's own LOCAL direction there; the chord's own
+        # perpendicular is never parallel to a curve whose bow is modest
+        # relative to its own chord length (true for every branch here,
+        # since `bow` is capped at 42.0), unlike a direction chosen
+        # independent of this branch's own geometry. Picking the side
+        # already facing `out_dx, out_dy` (a `>= 0` dot product) keeps the
+        # label on the same "outside of the curve" side the old, flawed
+        # choice was already aiming for, just correctly perpendicular now.
+        #
+        # A real, confirmed FIRST defect, found only by rendering an
+        # isolated probe case and LOOKING at it (not by reasoning about the
+        # SVG spec): `dy` on `<textPath>` was tried before this - most SVG
+        # tutorials document a browser rotating a text-on-path `dy` shift
+        # together with each glyph to stay perpendicular to the path's own
+        # LOCAL tangent; Chromium's actual behaviour is NOT that - the
+        # probe showed `dy` shifting the text a fixed amount in plain,
+        # UNROTATED screen-Y, separating text from a near-horizontal branch
+        # by coincidence while driving it straight across a diagonal or
+        # near-vertical one. `class="diagram-decoration"` keeps this helper
+        # path out of `_edge_segments` (app.services.diagram_render_qa) -
+        # it is a deliberate, separate curve from the real edge already
+        # validated above, not one to flag as a false "shared segment".
+        chord_dx, chord_dy = end[0] - start[0], end[1] - start[1]
+        chord_len = max(math.hypot(chord_dx, chord_dy), 1.0)
+        chord_ux, chord_uy = chord_dx / chord_len, chord_dy / chord_len
+        perp_x, perp_y = -chord_uy, chord_ux
+        if perp_x * out_dx + perp_y * out_dy < 0:
+            perp_x, perp_y = -perp_x, -perp_y
+        text_offset = font_size * 0.6 + stroke_w * 0.5 + 6.0
+        toff_x, toff_y = perp_x * text_offset, perp_y * text_offset
+        t_start = (start[0] + toff_x, start[1] + toff_y)
+        t_ctrl = (ctrl[0] + toff_x, ctrl[1] + toff_y)
+        t_end = (end[0] + toff_x, end[1] + toff_y)
+        # A depth-1 branch's own start sits right on the centre box's own
+        # edge (_ray_box_exit above) - a long label (e.g. "Geothermal") on
+        # a short, near-horizontal branch like this one can occasionally
+        # still brush the box border at its very last letter. Two attempts
+        # at nudging this invisible text-only curve to put more distance
+        # between the label and the box were tried and reverted: pulling
+        # the START back toward the box SHORTENED the path, and SVG's own
+        # textPath spec does not render any character that would start
+        # beyond its path's end - a real, confirmed regression that
+        # silently dropped a whole letter ("Geothermal" rendered as the
+        # truncated "Geotherma"); extending the far END changed the curve's
+        # own shape too much to matter in this spot's own, specific
+        # geometry. The line/text SEPARATION this whole offset exists for
+        # (the actual, repeatedly confirmed production defect) holds either
+        # way - a letter occasionally brushing the box border on one
+        # specific short, near-horizontal, long-labelled branch is a far
+        # smaller residual than either of those two regressions risked
+        # reintroducing, so this stays as the plain, unmodified offset.
+        path_counter += 1
+        text_path_id = f"om-edge-text-{uid}-{path_counter}"
+        # A browser lays <textPath> text along its path in the path's OWN
+        # drawn direction - left-to-right only reads upright when that
+        # direction also runs generally left-to-right on the page; a
+        # branch pointing the other way needs its own text curve built in
+        # the REVERSED point order instead, or the keyword would render
+        # upside down.
+        if t_end[0] < t_start[0]:
+            d_text = f"M {t_end[0]:.1f},{t_end[1]:.1f} Q {t_ctrl[0]:.1f},{t_ctrl[1]:.1f} {t_start[0]:.1f},{t_start[1]:.1f}"
+        else:
+            d_text = f"M {t_start[0]:.1f},{t_start[1]:.1f} Q {t_ctrl[0]:.1f},{t_ctrl[1]:.1f} {t_end[0]:.1f},{t_end[1]:.1f}"
+        elements.append(f'<path id="{text_path_id}" class="diagram-decoration" d="{d_text}" fill="none" stroke="none"/>')
+
+        label_lines = _wrap(node.label, font_size=font_size, width=240.0, max_lines=1, bold=True)
+        label_text = label_lines[0] if label_lines else node.label.strip()
+        elements.append(
+            f'<text font-size="{font_size:.1f}" font-weight="700" fill="{color}" '
+            f'font-family="{escape(theme.font_family)}">'
+            f'<textPath href="#{text_path_id}" startOffset="58%" text-anchor="middle">'
+            f"{escape(label_text)}</textPath></text>"
+        )
+
+        tooltip = node.label.strip()
+        if node.detail.strip():
+            tooltip = f"{tooltip} — {node.detail.strip()}" if tooltip else node.detail.strip()
+        node_id_attr = f' data-node-id="{escape(node.id)}"' if node.id else ""
+        elements.append(
+            f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">'
+            f"<title>{escape(tooltip)}</title>"
+            f'<circle class="diagram-box" cx="{p1[0]:.1f}" cy="{p1[1]:.1f}" r="{dot_r:.1f}" '
+            f'fill="{color}" stroke="{theme.page_background}" stroke-width="2"/></g>'
+        )
+        key_entries.append((number_prefix, node.label, node.detail))
+
+        for child_index, child_id in enumerate(children_of.get(node_id, []), start=1):
+            _draw_subtree(child_id, node_id, color, f"{number_prefix}.{child_index}")
+
+    center_svg = _draw_process_box(
+        center, cx=cx, cy=cy, width=center_w, height=center_h, theme=theme,
+        colors=(center_fill, center_stroke), base_size=center_font, min_size=center_font,
+    )
+    elements.insert(0, center_svg)
+
+    for branch_index, branch_id in enumerate(children_of.get(center.id, [])):
+        branch_node = by_id[branch_id]
+        _, branch_hue = _cycling_color(branch_node, theme, branch_index)
+        _draw_subtree(branch_id, center.id, branch_hue, str(branch_index + 1))
+
+    bottom = cy + max_y + 40.0
+    key_gap = 28.0
+    key_elements, key_h = _key_table_rows(key_entries, top=bottom + key_gap, width=canvas_w - 2 * MARGIN, theme=theme)
+    elements.extend(key_elements)
+    return elements, canvas_w, (bottom + key_gap + key_h - top)
+
+
 _VENN_SET_COLORS = [
     ("#bfdbfe", "#1d4ed8", 0.55),  # blue
     ("#fde68a", "#b45309", 0.55),  # amber
@@ -23124,6 +23598,8 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
         elements, canvas_w, content_h = _layout_network_mesh(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "class_diagram":
         elements, canvas_w, content_h = _layout_class_diagram(spec.nodes, spec.edges, theme=theme, top=top)
+    elif kind == "organic_mindmap":
+        elements, canvas_w, content_h = _layout_organic_mindmap(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "flow_network":
         elements, canvas_w, content_h = _layout_flow_network(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "radial_flow":

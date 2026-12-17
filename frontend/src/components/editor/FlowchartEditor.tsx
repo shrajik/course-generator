@@ -67,6 +67,20 @@ const NODE_RESIZE_SUPPORTED_KINDS = new Set([
   // box's content-driven size (name/attribute/method compartments) genuinely
   // varies enough that a fixed row/column width would never fit every class.
   "class_diagram",
+  // organic_mindmap: ONLY its one centre topic (_draw_process_box, a real
+  // <rect>) honours a width+height override via _clamp_node_size_override -
+  // every branch is a label riding its own curved line with a plain <circle>
+  // dot, no box to drag at all. Listing the kind here still grants it the
+  // centre's real drag-resize (and, transitively, the font-size stepper
+  // every node - centre and branch alike - genuinely supports, via
+  // supportsNodeFontResize below), but `handlePreviewClick` below special-
+  // cases this kind so clicking a branch's own circle never offers a drag
+  // overlay for it - the same "never show a handle that silently does
+  // nothing once saved" principle this set's own docstring already states,
+  // applied per-shape instead of per-kind since this is the first kind
+  // where ONE node type (not just one axis, like data_flow_diagram's own
+  // circle/height gap above) has no box to resize at all.
+  "organic_mindmap",
 ]);
 
 /** Kinds whose shared box-drawing primitive (`_node_block` in
@@ -436,6 +450,22 @@ export function FlowchartEditor({
     if (!spec || !NODE_RESIZE_SUPPORTED_KINDS.has(spec.kind)) return;
     const idGroup = (event.target as HTMLElement).closest("[data-node-id]");
     const nodeId = idGroup?.getAttribute("data-node-id") ?? null;
+    if (nodeId && spec.kind === "organic_mindmap") {
+      // This kind's centre topic alone is a <rect> (resizable); every
+      // branch is a plain <circle> dot with no box to drag - see
+      // NODE_RESIZE_SUPPORTED_KINDS' own organic_mindmap comment above.
+      // Deselecting rather than falling through to the generic
+      // `fixedSizeRect` notice below: that notice specifically means "this
+      // shape has NO size control at all," which would be wrong here since
+      // a branch's font-size IS still controllable via the per-node
+      // "Shape text size" stepper in the list, independent of this click.
+      const clickedBox = idGroup?.querySelector(".diagram-box");
+      if (clickedBox?.tagName.toLowerCase() !== "rect") {
+        setSelectedNodeId(null);
+        setFixedSizeRect(null);
+        return;
+      }
+    }
     setSelectedNodeId(nodeId);
     if (nodeId) {
       setFixedSizeRect(null);

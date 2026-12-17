@@ -919,7 +919,7 @@ How to produce blocks:
   the right SHAPE - ask whether a reader needs to see how the pieces
   connect, not just read a list of facts about each one, and if so this
   is not `comparison`.
-  Three further exceptions stay on `diagram` even for a technical topic,
+  Five further exceptions stay on `diagram` even for a technical topic,
   because concept_experience has no matching shape for them: a genuine
   multi-table DATABASE SCHEMA (2+ entities with their own fields, related by
   foreign keys - not just "explain what a JOIN is") gets `diagram_kind:
@@ -936,7 +936,13 @@ How to produce blocks:
   implements, composes, aggregates) - gets `diagram_kind: class_diagram`
   (concept_experience's cards have no compartments and no UML
   relationship markers; `hierarchy`/`architecture_diagram` have no field/
-  method compartments either).
+  method compartments either); a genuine BRAINSTORM/OVERVIEW topic with one
+  clear central idea branching into real sub-ideas (which may themselves
+  branch further) gets `diagram_kind: organic_mindmap` - never
+  `radial_mindmap`, which is restricted (see app.services.diagram_service's
+  own DIAGRAM_SYSTEM for the full reasoning) - because concept_experience's
+  cards have no way to draw one flowing, colour-coded branch structure
+  radiating outward from a single centre.
 - Every chapter that describes a SEQUENCE - steps that happen in order, a
   procedure, a decision path - and didn't already get `concept_experience`
   above (a one-shot technical procedure did; a REPEATING technical one

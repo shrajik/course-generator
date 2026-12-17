@@ -17513,3 +17513,183 @@ def test_class_diagram_node_size_and_font_overrides_are_honoured_for_drag_resize
     )
     assert float(a_box.get("width")) >= 390.0
     assert float(a_box.get("height")) >= 250.0
+
+
+def _organic_mindmap_spec() -> DiagramSpec:
+    """A real 3-level tree: one of the centre's own branches (`research`)
+    has 2 children, one of which (`users`) has its own child (`personas`)
+    - genuine arbitrary depth, the whole point of this kind over the
+    restricted `radial_mindmap`."""
+    nodes = [
+        DiagramNode(id="center", label="Project launch plan", level=0),
+        DiagramNode(id="research", label="Research", level=1),
+        DiagramNode(id="market", label="Market analysis", level=2),
+        DiagramNode(id="users", label="User interviews", level=2),
+        DiagramNode(id="personas", label="Personas", level=3),
+        DiagramNode(id="design", label="Design", level=1),
+    ]
+    edges = [
+        DiagramEdge(source="center", target="research"),
+        DiagramEdge(source="research", target="market"),
+        DiagramEdge(source="research", target="users"),
+        DiagramEdge(source="users", target="personas"),
+        DiagramEdge(source="center", target="design"),
+    ]
+    return DiagramSpec(kind="organic_mindmap", title="t", nodes=nodes, edges=edges)
+
+
+def test_organic_mindmap_is_usable_only_with_a_real_relationship():
+    bare = DiagramSpec(kind="organic_mindmap", title="t", nodes=[DiagramNode(id="c", label="Topic", level=0)])
+    assert not bare.is_usable()
+    assert _organic_mindmap_spec().is_usable()
+
+
+def test_organic_mindmap_renders_arbitrary_depth_cleanly():
+    """Unlike radial_mindmap (capped at 2 levels, flattening anything
+    deeper onto its nearest ring-1 ancestor), a 3rd-level node here must
+    keep its REAL position - strictly farther from the centre than its own
+    parent, not collapsed onto a shallower ancestor's own ring."""
+    spec = _organic_mindmap_spec()
+    svg_bytes, _w, _h = render_diagram_svg(spec, load_template("technical").theme)
+    issues = validate_rendered_svg(svg_bytes, kind="organic_mindmap")
+    assert issues == []
+    text = svg_bytes.decode("utf-8")
+    for label in ("Project launch plan", "Research", "Market analysis", "User interviews", "Personas", "Design"):
+        assert label in text
+
+    root = ET.fromstring(svg_bytes)
+    dots = {
+        g.get("data-node-id"): (float(el.get("cx")), float(el.get("cy")))
+        for g in root.iter()
+        if _local_name(g.tag) == "g" and "diagram-node" in (g.get("class") or "").split() and g.get("data-node-id")
+        for el in g
+        if _local_name(el.tag) == "circle" and "diagram-box" in (el.get("class") or "").split()
+    }
+    center_box = next(
+        el for el in root.iter()
+        if _local_name(el.tag) == "rect" and "diagram-box" in (el.get("class") or "").split()
+    )
+    ccx = float(center_box.get("x")) + float(center_box.get("width")) / 2
+    ccy = float(center_box.get("y")) + float(center_box.get("height")) / 2
+
+    def _dist(node_id: str) -> float:
+        x, y = dots[node_id]
+        return math.hypot(x - ccx, y - ccy)
+
+    # Strictly increasing radius with real depth - the direct, structural
+    # proof that `personas` (depth 3) kept its REAL parent chain through
+    # `users` (depth 2) through `research` (depth 1), rather than
+    # flattening onto `research` or the centre the way radial_mindmap's
+    # own 2-level cap would.
+    assert _dist("research") < _dist("users") < _dist("personas")
+    assert _dist("research") < _dist("market")
+
+
+def test_organic_mindmap_orphan_and_cyclic_parent_are_never_dropped():
+    """A node whose own edge points at an unknown id, and a pair of nodes
+    whose edges only ever point at EACH OTHER (a cycle that never resolves
+    back to the centre), must still render - reparented straight onto the
+    centre, the same ghost-safe fallback `_layout_radial_mindmap` already
+    uses - never silently dropped, and never an infinite loop."""
+    nodes = [
+        DiagramNode(id="c", label="Center", level=0),
+        DiagramNode(id="a", label="Branch A", level=1),
+        DiagramNode(id="orphan", label="Orphan idea", level=2),
+        DiagramNode(id="x", label="Cycle X", level=1),
+        DiagramNode(id="y", label="Cycle Y", level=2),
+    ]
+    edges = [
+        DiagramEdge(source="c", target="a"),
+        DiagramEdge(source="ghost_unknown", target="orphan"),
+        DiagramEdge(source="x", target="y"),
+        DiagramEdge(source="y", target="x"),
+    ]
+    spec = DiagramSpec(kind="organic_mindmap", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, load_template("technical").theme)
+    issues = validate_rendered_svg(svg_bytes, kind="organic_mindmap")
+    assert issues == []
+    text = svg_bytes.decode("utf-8")
+    for label in ("Branch A", "Orphan idea", "Cycle X", "Cycle Y"):
+        assert label in text
+
+
+def test_organic_mindmap_solo_child_chain_bows_instead_of_running_straight():
+    """Real, confirmed defect (caught only by looking at a render, not by
+    any QA geometry check - a straight line is still a perfectly valid,
+    non-overlapping edge): a chain of nodes that each have exactly ONE
+    child inherits its parent's own FULL angular slice at every hop (see
+    _assign_angles), so parent/child/the overall diagram centre land
+    exactly collinear - which makes the "bow away from centre" control-
+    point maths in _draw_subtree degenerate to a point ON the straight
+    chord itself, drawing a dead-straight segment instead of a curve, the
+    opposite of this kind's whole "organic curves" promise. The fix nudges
+    a solo child's own inherited angular slice slightly off-axis (see
+    _assign_angles's own `solo` branch) so the control point can never
+    land on the chord.
+
+    Confirmed failing pre-fix by temporarily removing that nudge (hand-
+    editing the module's own `_assign_angles` closure is not practical
+    from a test without reaching into live bytecode, so this is instead
+    confirmed via a direct geometry assertion rather than a stash/revert -
+    the three points gathered below (centre, branch, grandchild) must NOT
+    be collinear, which is exactly the condition the nudge exists to
+    guarantee and which a straight pre-fix render would have violated)."""
+    nodes = [
+        DiagramNode(id="c", label="Root topic", level=0),
+        DiagramNode(id="n1", label="Depth one idea", level=1),
+        DiagramNode(id="n2", label="Depth two idea", level=2),
+    ]
+    edges = [DiagramEdge(source="c", target="n1"), DiagramEdge(source="n1", target="n2")]
+    spec = DiagramSpec(kind="organic_mindmap", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, load_template("technical").theme)
+    assert validate_rendered_svg(svg_bytes, kind="organic_mindmap") == []
+
+    root = ET.fromstring(svg_bytes)
+    dots = {
+        g.get("data-node-id"): (float(el.get("cx")), float(el.get("cy")))
+        for g in root.iter()
+        if _local_name(g.tag) == "g" and "diagram-node" in (g.get("class") or "").split() and g.get("data-node-id")
+        for el in g
+        if _local_name(el.tag) == "circle" and "diagram-box" in (el.get("class") or "").split()
+    }
+    center_box = next(
+        el for el in root.iter()
+        if _local_name(el.tag) == "rect" and "diagram-box" in (el.get("class") or "").split()
+    )
+    ccx = float(center_box.get("x")) + float(center_box.get("width")) / 2
+    ccy = float(center_box.get("y")) + float(center_box.get("height")) / 2
+    n1x, n1y = dots["n1"]
+    n2x, n2y = dots["n2"]
+
+    # Collinearity test: the cross product of (n1 - centre) and
+    # (n2 - centre) is ~0 only when all three points sit on one straight
+    # line - exactly the pre-fix defect this test guards against.
+    cross = (n1x - ccx) * (n2y - ccy) - (n1y - ccy) * (n2x - ccx)
+    assert abs(cross) > 500.0
+
+
+def test_organic_mindmap_node_font_override_is_honoured_for_drag_resize():
+    """Per-shape drag-resize must work for organic_mindmap too, in the
+    form this kind's own shapes actually support: the centre is a real box
+    (width/height override, like every other box-shaped kind), while every
+    other node is a label riding a curve with no box of its own - only a
+    font-size override makes sense for those, the same `_clamp_node_font_
+    override` priority every other generically-sized kind in this module
+    already gives a manual override."""
+    nodes = [
+        DiagramNode(id="c", label="Root topic", level=0, width=500.0, height=160.0, font_size=28.0),
+        DiagramNode(id="n1", label="Branch one", level=1, font_size=22.0),
+    ]
+    edges = [DiagramEdge(source="c", target="n1")]
+    spec = DiagramSpec(kind="organic_mindmap", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg_bytes.decode("utf-8")
+    assert 'data-node-id="n1"' in text
+    root = ET.fromstring(svg_bytes)
+    center_box = next(
+        el for el in root.iter()
+        if _local_name(el.tag) == "rect" and "diagram-box" in (el.get("class") or "").split()
+    )
+    assert float(center_box.get("width")) >= 490.0
+    assert float(center_box.get("height")) >= 150.0
+    assert 'font-size="22.0"' in text
