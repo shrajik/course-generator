@@ -8011,6 +8011,32 @@ def _layout_flow_chart_tree(
             landing_total[edge.target] = landing_total.get(edge.target, 0) + 1
     landing_seen: dict[str, int] = {}
 
+    # Real, confirmed bug: when 2+ sibling branches (e.g. a decision's own
+    # "Yes"/"No" outcomes) each independently re-converge on the SAME next-
+    # row target (the common "every path eventually reaches Done" shape),
+    # each one drew its OWN separate trunk/bus/drop arrow into that target -
+    # landing_total/landing_seen above only gave each a few pixels of x-
+    # offset, so a reader saw two (or more) visibly distinct arrowheads side
+    # by side feeding the same box, not the single merged arrow a real
+    # flowchart draws at a genuine merge point. Fixed by detecting every
+    # target fed by 2+ DIFFERENT normal (same-row-below) sources up front,
+    # suppressing each such source's own direct drop into the target below,
+    # and instead routing all of them into one shared horizontal bus with
+    # exactly one final arrow dropping into the target in the post-pass
+    # further down - the same trunk/bus/drop shape already used for fan-OUT,
+    # mirrored for fan-IN.
+    normal_landing_sources: dict[str, set[str]] = {}
+    for src_id, src_edges in edges_by_source.items():
+        for edge in src_edges:
+            if level_of.get(edge.target) == level_of.get(src_id, -1) + 1:
+                normal_landing_sources.setdefault(edge.target, set()).add(src_id)
+    convergent_targets = {t for t, srcs in normal_landing_sources.items() if len(srcs) > 1}
+    merge_y_by_target: dict[str, float] = {}
+    for target_id in convergent_targets:
+        target_pos = positions[target_id]
+        deepest_source_bottom = max(positions[s][2] for s in normal_landing_sources[target_id])
+        merge_y_by_target[target_id] = (deepest_source_bottom + target_pos[1]) / 2
+
     # Real, confirmed bug: two branches converging on the SAME shared target
     # from DIFFERENT depths (the common "Yes path has extra steps, No path
     # skips straight to the end" pattern) forced the shorter branch's own
@@ -8142,29 +8168,19 @@ def _layout_flow_chart_tree(
         if not normal_edges:
             continue
         children = [(edge, positions[edge.target]) for edge in normal_edges]
-        mid_y = (parent[2] + min(child[1] for _, child in children)) / 2
-        trunk_x = parent[0]
-        elements.append(
-            f'<line x1="{trunk_x:.1f}" y1="{parent[2]:.1f}" x2="{trunk_x:.1f}" y2="{mid_y:.1f}" '
-            f'stroke="{theme.accent_color}" stroke-width="2.5"/>'
-        )
-        # Real, confirmed bug: this bus segment used to be skipped entirely
-        # whenever a parent had only ONE normal child - correct only by
-        # coincidence when that child's own x happens to already equal the
-        # parent's (the common case when every row has just one item each,
-        # so row-centering naturally aligns them), but a parent sharing its
-        # OWN row with siblings (any genuine branch) can easily have its
-        # single child centred on a DIFFERENT row-wide x, leaving the trunk
-        # (ending at the parent's x) and the drop (starting at the child's
-        # x) with no segment ever joining them - a visibly broken,
-        # disconnected connector. Always drawing it (a single aligned child
-        # simply produces a zero-length, invisible line) costs nothing and
-        # fixes every case at once.
-        xs = [trunk_x] + [child[0] for _, child in children]
-        elements.append(
-            f'<line x1="{min(xs):.1f}" y1="{mid_y:.1f}" x2="{max(xs):.1f}" y2="{mid_y:.1f}" '
-            f'stroke="{theme.accent_color}" stroke-width="2.5"/>'
-        )
+        # A child feeding a convergent target never gets its own fan-out
+        # trunk/bus/jog-to-child-x treatment below - that machinery exists
+        # to connect a parent to children centred on DIFFERENT x's, which
+        # is meaningless here since the convergent child's real landing
+        # point is the SHARED merge bus in the fan-IN post-pass further
+        # down, not this child's own x. Mixing it in used to draw an extra,
+        # overlapping horizontal segment at the exact same y as a sibling
+        # source's own bus line (two siblings converging on the same next-
+        # row target, from the same-height row, naturally compute the same
+        # mid_y) - a real, confirmed QA-visible defect on top of the
+        # original "two arrowheads" bug.
+        plain_children = [(edge, child) for edge, child in children if edge.target not in convergent_targets]
+        converge_children = [(edge, child) for edge, child in children if edge.target in convergent_targets]
         # A genuine branch (2+ TOTAL outgoing edges off this one node, per
         # branch_sources above) gets each labelled child's own condition
         # drawn as a real badge SHAPE beside its own drop line - see
@@ -8183,30 +8199,102 @@ def _layout_flow_chart_tree(
         # only ONE total outgoing edge still isn't a branch - keeps the
         # existing plain Key table row for that case, unchanged.
         has_branch = source_id in branch_sources
-        for edge, child in children:
-            total = landing_total.get(edge.target, 1)
-            land_x = child[0]
-            if total > 1:
-                idx = landing_seen.get(edge.target, 0)
-                landing_seen[edge.target] = idx + 1
-                spacing = min(_DUPLICATE_LANDING_SPACING, child[3] / total)
-                land_x += (idx - (total - 1) / 2) * spacing
+        # A source with BOTH kinds of child shares the exact same trunk
+        # start point (its own bottom-centre) for both - drawing two
+        # separate vertical lines from that identical point (one to mid_y
+        # for the plain group, one to merge_y for the converge group)
+        # produced a real, confirmed shared_edge_segment regression: the
+        # shorter segment is always a literal subset of the longer one.
+        # Drawing ONE trunk down to whichever depth is deepest covers every
+        # attachment point along its length - a bus line joining it partway
+        # down is a normal T-junction, not an overlap.
+        trunk_depths = [merge_y_by_target[edge.target] for edge, _child in converge_children]
+        if plain_children:
+            mid_y = (parent[2] + min(child[1] for _, child in plain_children)) / 2
+            trunk_depths.append(mid_y)
+        if trunk_depths:
+            trunk_x = parent[0]
             elements.append(
-                f'<path d="M{child[0]:.1f},{mid_y:.1f} L{land_x:.1f},{mid_y:.1f} '
-                f'L{land_x:.1f},{child[1] - 2:.1f}" '
-                f'fill="none" stroke="{theme.accent_color}" stroke-width="2.5" marker-end="url(#diagram-arrow)"/>'
+                f'<line x1="{trunk_x:.1f}" y1="{parent[2]:.1f}" x2="{trunk_x:.1f}" y2="{max(trunk_depths):.1f}" '
+                f'stroke="{theme.accent_color}" stroke-width="2.5"/>'
             )
+        if plain_children:
+            # Real, confirmed bug: this bus segment used to be skipped
+            # entirely whenever a parent had only ONE normal child -
+            # correct only by coincidence when that child's own x happens
+            # to already equal the parent's (the common case when every
+            # row has just one item each, so row-centering naturally
+            # aligns them), but a parent sharing its OWN row with siblings
+            # (any genuine branch) can easily have its single child
+            # centred on a DIFFERENT row-wide x, leaving the trunk (ending
+            # at the parent's x) and the drop (starting at the child's x)
+            # with no segment ever joining them - a visibly broken,
+            # disconnected connector. Always drawing it (a single aligned
+            # child simply produces a zero-length, invisible line) costs
+            # nothing and fixes every case at once.
+            xs = [trunk_x] + [child[0] for _, child in plain_children]
+            elements.append(
+                f'<line x1="{min(xs):.1f}" y1="{mid_y:.1f}" x2="{max(xs):.1f}" y2="{mid_y:.1f}" '
+                f'stroke="{theme.accent_color}" stroke-width="2.5"/>'
+            )
+            for edge, child in plain_children:
+                total = landing_total.get(edge.target, 1)
+                land_x = child[0]
+                if total > 1:
+                    idx = landing_seen.get(edge.target, 0)
+                    landing_seen[edge.target] = idx + 1
+                    spacing = min(_DUPLICATE_LANDING_SPACING, child[3] / total)
+                    land_x += (idx - (total - 1) / 2) * spacing
+                elements.append(
+                    f'<path d="M{child[0]:.1f},{mid_y:.1f} L{land_x:.1f},{mid_y:.1f} '
+                    f'L{land_x:.1f},{child[1] - 2:.1f}" '
+                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2.5" marker-end="url(#diagram-arrow)"/>'
+                )
+                if edge.label.strip() and has_branch:
+                    badge_cy = parent[2] + (mid_y - parent[2]) * 0.5
+                    badge_max_w = max(60.0, min(220.0, child[3] + _FLOW_TREE_COL_GAP * 0.8))
+                    badge_svg, _bw, _bh = _decision_branch_badge(
+                        land_x, badge_cy, edge.label.strip(), theme=theme, max_width=badge_max_w
+                    )
+                    elements.append(badge_svg)
+                elif edge.label.strip() and edge.target in by_id:
+                    key_entries.append((
+                        "", f"{by_id[source_id].label} → {by_id[edge.target].label}", edge.label.strip(),
+                    ))
+        for edge, child in converge_children:
+            merge_y = merge_y_by_target[edge.target]
+            source_x = parent[0]
             if edge.label.strip() and has_branch:
-                badge_cy = parent[2] + (mid_y - parent[2]) * 0.5
+                badge_cy = parent[2] + (merge_y - parent[2]) * 0.5
                 badge_max_w = max(60.0, min(220.0, child[3] + _FLOW_TREE_COL_GAP * 0.8))
                 badge_svg, _bw, _bh = _decision_branch_badge(
-                    land_x, badge_cy, edge.label.strip(), theme=theme, max_width=badge_max_w
+                    source_x, badge_cy, edge.label.strip(), theme=theme, max_width=badge_max_w
                 )
                 elements.append(badge_svg)
             elif edge.label.strip() and edge.target in by_id:
                 key_entries.append((
                     "", f"{by_id[source_id].label} → {by_id[edge.target].label}", edge.label.strip(),
                 ))
+
+    # Fan-IN post-pass: one shared horizontal bus plus exactly one final
+    # arrow per convergent target, mirroring the fan-OUT trunk/bus/drop
+    # shape above - see convergent_targets' own comment for the bug this
+    # closes. Each converging source's own trunk (drawn above, long enough
+    # to already reach this target's own merge_y) supplies the vertical
+    # half of this T-junction - only the shared horizontal bus and the
+    # single final drop are drawn here.
+    for target_id in convergent_targets:
+        target_pos = positions[target_id]
+        merge_y = merge_y_by_target[target_id]
+        xs_in = [positions[s][0] for s in normal_landing_sources[target_id]] + [target_pos[0]]
+        elements.append(
+            f'<line x1="{min(xs_in):.1f}" y1="{merge_y:.1f}" x2="{max(xs_in):.1f}" y2="{merge_y:.1f}" '
+            f'stroke="{theme.accent_color}" stroke-width="2.5"/>'
+        )
+        elements.append(
+            f'<line x1="{target_pos[0]:.1f}" y1="{merge_y:.1f}" x2="{target_pos[0]:.1f}" y2="{target_pos[1] - 2:.1f}" '
+            f'stroke="{theme.accent_color}" stroke-width="2.5" marker-end="url(#diagram-arrow)"/>'
+        )
 
     bottom = y - _FLOW_TREE_ROW_GAP
     if key_entries:
@@ -16763,33 +16851,37 @@ def _layout_decision_tree(
             landing_total[edge.target] = landing_total.get(edge.target, 0) + 1
     landing_seen: dict[str, int] = {}
 
+    # Real, client-reported bug (WhatsApp screenshot): when 2+ DIFFERENT
+    # decisions/outcomes (same row, converging one row down - the common
+    # "every path eventually reaches the same next step" shape) each land on
+    # the SAME shared target, the per-x-offset fix above still drew each
+    # one's OWN separate trunk/bus/drop arrow into that target - a reader
+    # saw two (or more) visibly distinct arrowheads side by side feeding the
+    # same box, not the single merged arrow a real flowchart draws at a
+    # genuine reconvergence point. Fixed by detecting every target fed by
+    # 2+ different same-row-below sources up front, suppressing each such
+    # source's own direct drop into the target below, and instead routing
+    # all of them into one shared horizontal bus with exactly one final
+    # arrow dropping into the target in the post-pass further down - the
+    # same trunk/bus/drop shape already used for fan-OUT, mirrored for
+    # fan-IN. A target fed by edges from different ROW DEPTHS, or by a mix
+    # of a normal edge and a back-edge, isn't touched here - only genuine
+    # same-row-below siblings merge.
+    normal_landing_sources: dict[str, set[str]] = {}
+    for src_id, src_edges in edges_by_source.items():
+        for edge in src_edges:
+            if _levels_by_id.get(edge.target, 0) == _levels_by_id.get(src_id, 0) + 1:
+                normal_landing_sources.setdefault(edge.target, set()).add(src_id)
+    convergent_targets = {t for t, srcs in normal_landing_sources.items() if len(srcs) > 1}
+    merge_y_by_target: dict[str, float] = {}
+    for target_id in convergent_targets:
+        target_pos = positions[target_id]
+        deepest_source_bottom = max(positions[s][2] for s in normal_landing_sources[target_id])
+        merge_y_by_target[target_id] = (deepest_source_bottom + target_pos[1]) / 2
+
     for source_id, child_edges in edges_by_source.items():
         parent = positions[source_id]
         children = [(edge, positions[edge.target]) for edge in child_edges]
-        mid_y = (parent[2] + min(child[1] for _, child in children)) / 2
-        trunk_x = parent[0]
-        elements.append(
-            f'<line x1="{trunk_x:.1f}" y1="{parent[2]:.1f}" x2="{trunk_x:.1f}" y2="{mid_y:.1f}" '
-            f'stroke="{theme.accent_color}" stroke-width="2"/>'
-        )
-        # Real, confirmed bug: this bus segment used to be skipped entirely
-        # whenever a parent had only ONE child - correct only by
-        # coincidence when that child's own x happens to already equal the
-        # parent's (the common case when every row has just one item each),
-        # but a parent sharing its OWN row with siblings (any genuine
-        # branch) can easily have its single child centred on a DIFFERENT
-        # row-wide x, leaving the trunk (ending at the parent's x) and the
-        # drop (starting at the child's x) with no segment ever joining
-        # them - a visibly broken, disconnected connector (confirmed: a hub
-        # with a single child whose own row also held an unrelated
-        # sibling box). Always drawing it (a single aligned child simply
-        # produces a zero-length, invisible line) costs nothing and fixes
-        # every case at once.
-        xs = [trunk_x] + [child[0] for _, child in children]
-        elements.append(
-            f'<line x1="{min(xs):.1f}" y1="{mid_y:.1f}" x2="{max(xs):.1f}" y2="{mid_y:.1f}" '
-            f'stroke="{theme.accent_color}" stroke-width="2"/>'
-        )
         # A genuine branch (2+ children off this one decision - the "Yes/No"
         # shape) gets each labelled child's own condition drawn as a REAL
         # BADGE SHAPE on the diagram itself - see _decision_branch_badge's
@@ -16799,31 +16891,91 @@ def _layout_decision_tree(
         # really a "branch" at all - keeps the existing plain Key-table
         # row, unchanged.
         has_branch = len(children) > 1
-        for edge, child in children:
-            total = landing_total.get(edge.target, 1)
-            land_x = child[0]
-            if total > 1:
-                idx = landing_seen.get(edge.target, 0)
-                landing_seen[edge.target] = idx + 1
-                spacing = min(_DUPLICATE_LANDING_SPACING, child[3] / total)
-                land_x += (idx - (total - 1) / 2) * spacing
+        # A child feeding a convergent target never gets its own fan-out
+        # trunk/bus/jog-to-child-x treatment below - see convergent_targets'
+        # own comment above for the bug this closes.
+        plain_children = [(edge, child) for edge, child in children if edge.target not in convergent_targets]
+        converge_children = [(edge, child) for edge, child in children if edge.target in convergent_targets]
+        # A source with BOTH kinds of child shares the exact same trunk
+        # start point (its own bottom-centre) for both - drawing two
+        # separate vertical <line>s from that identical point (one to
+        # mid_y for the plain group, one to merge_y for the converge group)
+        # produced a real, confirmed shared_edge_segment regression: the
+        # shorter segment is always a literal subset of the longer one.
+        # Drawing ONE trunk down to whichever depth is deepest covers every
+        # attachment point along its length - a bus line joining it partway
+        # down is a normal T-junction, not an overlap.
+        trunk_depths = [merge_y_by_target[edge.target] for edge, _child in converge_children]
+        if plain_children:
+            mid_y = (parent[2] + min(child[1] for _, child in plain_children)) / 2
+            trunk_depths.append(mid_y)
+        if trunk_depths:
+            trunk_x = parent[0]
             elements.append(
-                f'<path d="M{child[0]:.1f},{mid_y:.1f} L{land_x:.1f},{mid_y:.1f} '
-                f'L{land_x:.1f},{child[1] - 2:.1f}" '
-                f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+                f'<line x1="{trunk_x:.1f}" y1="{parent[2]:.1f}" x2="{trunk_x:.1f}" y2="{max(trunk_depths):.1f}" '
+                f'stroke="{theme.accent_color}" stroke-width="2"/>'
             )
+        if plain_children:
+            # Real, confirmed bug: this bus segment used to be skipped
+            # entirely whenever a parent had only ONE child - correct only
+            # by coincidence when that child's own x happens to already
+            # equal the parent's (the common case when every row has just
+            # one item each), but a parent sharing its OWN row with
+            # siblings (any genuine branch) can easily have its single
+            # child centred on a DIFFERENT row-wide x, leaving the trunk
+            # (ending at the parent's x) and the drop (starting at the
+            # child's x) with no segment ever joining them - a visibly
+            # broken, disconnected connector (confirmed: a hub with a
+            # single child whose own row also held an unrelated sibling
+            # box). Always drawing it (a single aligned child simply
+            # produces a zero-length, invisible line) costs nothing and
+            # fixes every case at once.
+            xs = [trunk_x] + [child[0] for _, child in plain_children]
+            elements.append(
+                f'<line x1="{min(xs):.1f}" y1="{mid_y:.1f}" x2="{max(xs):.1f}" y2="{mid_y:.1f}" '
+                f'stroke="{theme.accent_color}" stroke-width="2"/>'
+            )
+            for edge, child in plain_children:
+                total = landing_total.get(edge.target, 1)
+                land_x = child[0]
+                if total > 1:
+                    idx = landing_seen.get(edge.target, 0)
+                    landing_seen[edge.target] = idx + 1
+                    spacing = min(_DUPLICATE_LANDING_SPACING, child[3] / total)
+                    land_x += (idx - (total - 1) / 2) * spacing
+                elements.append(
+                    f'<path d="M{child[0]:.1f},{mid_y:.1f} L{land_x:.1f},{mid_y:.1f} '
+                    f'L{land_x:.1f},{child[1] - 2:.1f}" '
+                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+                )
+                if edge.label.strip() and has_branch:
+                    # Centred in the open gap directly above this child's
+                    # own drop line (between the parent's bottom and the
+                    # bus at mid_y) - a region no other line ever passes
+                    # through (the shared trunk only occupies the PARENT's
+                    # own x, which only coincides with this child's land_x
+                    # when there's exactly one child, excluded by
+                    # `has_branch` above), so the badge never sits on top
+                    # of a connector.
+                    badge_cy = parent[2] + (mid_y - parent[2]) * 0.5
+                    badge_max_w = max(60.0, min(220.0, child[3] + _DECISION_TREE_COL_GAP * 0.8))
+                    badge_svg, _bw, _bh = _decision_branch_badge(
+                        land_x, badge_cy, edge.label.strip(), theme=theme, max_width=badge_max_w
+                    )
+                    elements.append(badge_svg)
+                elif edge.label.strip() and edge.target in by_id:
+                    child_label = by_id[edge.target].label.strip()
+                    key_entries.append(
+                        ("", f"If {edge.label.strip()}", f'leads to "{child_label}"', edge.label.strip())
+                    )
+        for edge, child in converge_children:
+            merge_y = merge_y_by_target[edge.target]
+            source_x = parent[0]
             if edge.label.strip() and has_branch:
-                # Centred in the open gap directly above this child's own
-                # drop line (between the parent's bottom and the bus at
-                # mid_y) - a region no other line ever passes through
-                # (the shared trunk only occupies the PARENT's own x,
-                # which only coincides with this child's land_x when
-                # there's exactly one child, excluded by `has_branch`
-                # above), so the badge never sits on top of a connector.
-                badge_cy = parent[2] + (mid_y - parent[2]) * 0.5
+                badge_cy = parent[2] + (merge_y - parent[2]) * 0.5
                 badge_max_w = max(60.0, min(220.0, child[3] + _DECISION_TREE_COL_GAP * 0.8))
                 badge_svg, _bw, _bh = _decision_branch_badge(
-                    land_x, badge_cy, edge.label.strip(), theme=theme, max_width=badge_max_w
+                    source_x, badge_cy, edge.label.strip(), theme=theme, max_width=badge_max_w
                 )
                 elements.append(badge_svg)
             elif edge.label.strip() and edge.target in by_id:
@@ -16831,6 +16983,26 @@ def _layout_decision_tree(
                 key_entries.append(
                     ("", f"If {edge.label.strip()}", f'leads to "{child_label}"', edge.label.strip())
                 )
+
+    # Fan-IN post-pass: one shared horizontal bus plus exactly one final
+    # arrow per convergent target, mirroring the fan-OUT trunk/bus/drop
+    # shape above - see convergent_targets' own comment for the bug this
+    # closes. Each converging source's own trunk (drawn above, long enough
+    # to already reach this target's own merge_y) supplies the vertical
+    # half of this T-junction - only the shared horizontal bus and the
+    # single final drop are drawn here.
+    for target_id in convergent_targets:
+        target_pos = positions[target_id]
+        merge_y = merge_y_by_target[target_id]
+        xs_in = [positions[s][0] for s in normal_landing_sources[target_id]] + [target_pos[0]]
+        elements.append(
+            f'<line x1="{min(xs_in):.1f}" y1="{merge_y:.1f}" x2="{max(xs_in):.1f}" y2="{merge_y:.1f}" '
+            f'stroke="{theme.accent_color}" stroke-width="2"/>'
+        )
+        elements.append(
+            f'<line x1="{target_pos[0]:.1f}" y1="{merge_y:.1f}" x2="{target_pos[0]:.1f}" y2="{target_pos[1] - 2:.1f}" '
+            f'stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+        )
 
     # Back-edge (genuine retry/reassess loop) side-rail routing - reuses the
     # exact "out the source's own right edge, down/up a clear rail, back

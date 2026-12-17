@@ -1567,6 +1567,98 @@ def test_flow_chart_tree_style_branch_badge_is_a_real_shape_not_text_on_the_arro
     assert "Monthly spend threshold? → Flag for review" not in text  # never duplicated into the Key table too
 
 
+def test_flow_chart_tree_style_both_branches_merge_into_one_arrow_at_reconvergence():
+    """Real, client-reported bug (WhatsApp screenshot): a genuine decision's
+    two outcomes ("Process request" / "Return 401") both routing straight
+    back into a single shared next step ("Done") used to each draw their OWN
+    independent trunk/bus/drop arrow into that shared box - landing_total/
+    landing_seen only nudged them a few pixels apart, so a reader saw TWO
+    separate arrowheads side by side feeding the same node, not the single
+    merged arrow a real flowchart draws at a genuine reconvergence point.
+    Fixed by detecting every target fed by 2+ different same-row-below
+    sources and routing all of them into one shared horizontal bus with
+    exactly one final arrow - mirroring the existing fan-OUT trunk/bus/drop
+    shape, inverted for fan-IN."""
+    from app.render.diagram_renderer import _flow_chart_style, flow_chart_allow_standard_only
+
+    nodes = [
+        DiagramNode(id="start", label="Request received", role="start"),
+        DiagramNode(id="check", label="Valid token?"),
+        DiagramNode(id="ok", label="Process request"),
+        DiagramNode(id="bad", label="Return 401"),
+        DiagramNode(id="done", label="Done", role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="check"),
+        DiagramEdge(source="check", target="ok", label="Valid"),
+        DiagramEdge(source="check", target="bad", label="Invalid"),
+        DiagramEdge(source="ok", target="done"),
+        DiagramEdge(source="bad", target="done"),
+    ]
+    allow_standard = flow_chart_allow_standard_only(nodes, edges)
+    title = None
+    for i in range(300):
+        probe = f"Reconverge merge probe {i}"
+        key = probe + "|" + "|".join(n.label for n in nodes)
+        if _flow_chart_style(key, allow_standard_only=allow_standard) == "tree":
+            title = probe
+            break
+    assert title is not None
+
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    # Exactly one arrow per genuine drop: start->check, check->ok,
+    # check->bad, and ONE merged arrow for ok+bad->done - never two separate
+    # arrows converging on "Done".
+    arrow_landings = re.findall(r'marker-end="url\(#diagram-arrow[^)]*\)"', text)
+    assert len(arrow_landings) == 4
+
+
+def test_flow_chart_tree_style_a_source_with_a_plain_and_a_converging_child_has_one_trunk():
+    """Follow-up bug found while fixing the merge above: a decision with
+    one plain same-row-below child AND one child feeding a convergent
+    target shares the exact same trunk start point (its own bottom-centre)
+    for both - drawing two separate vertical lines from that identical
+    point (one for the plain group's own bus, one reaching the convergent
+    target's merge bus) produced a real shared_edge_segment regression,
+    confirmed via git-stash against the fix above in isolation. A single
+    combined trunk, long enough to reach whichever is deeper, must cover
+    both without ever drawing the same segment twice."""
+    from app.render.diagram_renderer import _flow_chart_style, flow_chart_allow_standard_only
+
+    nodes = [
+        DiagramNode(id="root", label="Root decision"),
+        DiagramNode(id="hubA", label="Hub A"),
+        DiagramNode(id="hubB", label="Hub B"),
+        DiagramNode(id="a1", label="A1 outcome"),
+        DiagramNode(id="shared", label="Shared outcome"),
+        DiagramNode(id="b1", label="B1 outcome"),
+    ]
+    edges = [
+        DiagramEdge(source="root", target="hubA", label="x"),
+        DiagramEdge(source="root", target="hubB", label="y"),
+        DiagramEdge(source="hubA", target="a1", label="1"),
+        DiagramEdge(source="hubA", target="shared", label="2"),
+        DiagramEdge(source="hubB", target="shared", label="1"),
+        DiagramEdge(source="hubB", target="b1", label="2"),
+    ]
+    allow_standard = flow_chart_allow_standard_only(nodes, edges)
+    title = None
+    for i in range(300):
+        probe = f"Interleaved trunk probe {i}"
+        key = probe + "|" + "|".join(n.label for n in nodes)
+        if _flow_chart_style(key, allow_standard_only=allow_standard) == "tree":
+            title = probe
+            break
+    assert title is not None
+
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+
+
 def test_flow_chart_tree_style_single_child_still_uses_the_key_table():
     """A step with only ONE normal child isn't really a "branch" -
     _decision_branch_badge is deliberately never used for it (mirrors
