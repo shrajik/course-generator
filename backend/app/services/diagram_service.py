@@ -204,7 +204,12 @@ First decide what the brief actually needs, then pick exactly one `kind`:
 - The brief describes STEPS that happen in order (a procedure, a sequence of
   stages, a decision path) -> flow_chart or process. Order `nodes` the way
   the steps happen and add one `edge` per consecutive pair. Add an edge
-  `label` only when the transition needs one (e.g. "if valid").
+  `label` only when the transition needs one (e.g. "if valid"). Leave every
+  node's `color` empty - start/decision/process/end each already render in
+  their own rich, bright fixed colour (green/purple/blue/red) with no
+  `color` set at all; filling it in with a uniform, muted hex yourself
+  (even a dark, legible one) only makes the whole diagram look flatter and
+  duller than that existing default, never better.
 - The steps repeat with no fixed end -> cycle. Order `nodes` around the loop;
   the renderer closes it back to the first node automatically.
 - The brief describes a procedure with one explicit "revise and go back"
@@ -744,7 +749,12 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   drawn as a decision diamond, a node with none as a rounded outcome box;
   only set `role` to "decision"/"outcome" explicitly if that auto-
   detection would ever be wrong for a leaf that still happens to need an
-  edge for some other reason.
+  edge for some other reason. Leave every node's `color` empty - a
+  decision diamond already renders in a rich, bright purple and every
+  outcome box already cycles through its own rich, saturated colours with
+  no `color` set at all; filling it in with a uniform, muted hex yourself
+  (even a dark, legible one) only makes the whole tree look flatter and
+  duller than that existing default, never better.
 - The brief is a root-cause analysis - what are the different CATEGORIES
   of causes behind one effect/problem (a fishbone/Ishikawa diagram - "why
   did X happen", a postmortem, a quality/defect investigation) ->

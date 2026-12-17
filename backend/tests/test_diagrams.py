@@ -1383,6 +1383,74 @@ def test_standard_flowchart_branch_badge_sits_inline_on_the_wire_not_floating_be
     )
 
 
+def test_standard_flowchart_straight_edge_badge_never_crowds_the_arrowhead_below_it():
+    """Real, client-reported bug (an actual generated course screenshot): a
+    straight-edge branch badge ("If high risk") sat right on top of / right
+    up against the arrowhead entering the next box, instead of leaving clear
+    spacing on the line like every other badge. Root cause: the badge's own
+    vertical placement (mid-way in the plain inter-node gap) assumed that
+    gap was always big enough to fit the badge's own real height plus
+    clearance on both sides - untrue for a long condition label, whose own
+    badge can need more room than the default gap leaves. Fixed by widening
+    that one specific transition's own gap up front (see
+    extra_gap_for_badge in _layout_standard_flowchart) whenever the badge's
+    own measured height needs more room than the plain gap provides."""
+    from app.render.diagram_renderer import _flow_chart_style
+
+    nodes = [
+        DiagramNode(id="start", label="Receive request"),
+        DiagramNode(id="risk", label="Evaluate risk level"),
+        DiagramNode(id="mfa", label="Require step-up multi-factor authentication"),
+        DiagramNode(id="grant", label="Grant access"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="risk"),
+        DiagramEdge(source="risk", target="mfa", label="If risk level is evaluated as high"),
+        DiagramEdge(source="risk", target="grant", label="If low risk"),
+    ]
+    labels = [n.label for n in nodes]
+    title = ""
+    for i in range(300):
+        probe = f"Badge gap probe {i}"
+        key = probe + "|" + "|".join(labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "standard":
+            title = probe
+            break
+    assert title, "no title found that forces the standard style"
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    # A compacted gap_scale (see render_diagram_svg_fitting) is exactly how
+    # the real, client-reported case arose: the badge's own fixed height
+    # (22px) plus clearance needs 50px, which the UNcompacted default gap
+    # (also 50px) happens to just barely cover - compaction (here, the
+    # tightest fitting scale) is what actually shrinks the plain gap below
+    # what the badge needs, which is what exposed the crowding bug.
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme(), gap_scale=0.4)
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+
+    badge_idx = text.index(">If risk level")
+    rect_before = re.findall(
+        r'<rect x="([-\d.]+)" y="([-\d.]+)" width="[\d.]+" height="([\d.]+)" rx="[\d.]+\.0"', text[:badge_idx]
+    )[-1]
+    badge_top = float(rect_before[1])
+    badge_bottom = badge_top + float(rect_before[2])
+
+    lines = re.findall(r'<line x1="([-\d.]+)" y1="([-\d.]+)" x2="([-\d.]+)" y2="([-\d.]+)"', text)
+    lead_in = [(float(y1), float(y2)) for _x1, y1, _x2, y2 in lines if float(y2) <= badge_top]
+    lead_out = [(float(y1), float(y2)) for _x1, y1, _x2, y2 in lines if float(y1) >= badge_bottom]
+    assert lead_in, "no line segment leads into the badge from above"
+    assert lead_out, "no line segment resumes below the badge"
+
+    # Real spacing on both sides - not just "a segment exists", but a
+    # visible gap (the exact crowding bug: a segment existed, but its own
+    # length had collapsed to near zero or even gone negative).
+    clearance_above = badge_top - max(y1 for y1, _y2 in lead_in)
+    clearance_below = min(y2 for _y1, y2 in lead_out) - badge_bottom
+    assert clearance_above > 4.0, f"badge crowds the line above it (clearance={clearance_above})"
+    assert clearance_below > 4.0, f"badge crowds the arrowhead below it (clearance={clearance_below})"
+
+
 def test_flow_chart_tree_loop_back_branch_gets_a_real_badge_not_just_its_sibling():
     """Real, confirmed gap found while extending the chain-link redesign
     to _layout_flow_chart_tree: a decision with one NORMAL (same-row-
@@ -8733,8 +8801,7 @@ def test_data_flow_diagram_entity_box_honours_a_manual_width_override():
 
 
 def test_data_flow_diagram_process_circle_honours_a_manual_width_override():
-    """The width override's diameter counterpart for a process circle (see
-    `_layout_dfd`'s own docstring on why height has no effect here) -
+    """The width override's diameter counterpart for a process circle -
     confirmed both ways: a bigger override grows the circle past its
     ordinary `_DFD_PROCESS_R` floor, exactly like a real drag-resize."""
     spec = DiagramSpec(
@@ -8748,6 +8815,55 @@ def test_data_flow_diagram_process_circle_honours_a_manual_width_override():
     assert match, "expected a diagram-box circle"
     radius = float(match.group(1))
     assert radius >= 245.0, f"expected the circle to grow with the width override, got r={radius}"
+
+
+def test_data_flow_diagram_process_circle_gets_a_data_node_id_so_it_can_be_selected():
+    """Real, confirmed bug: a process circle's `_circle_node` call never
+    passed `node_id`, so it rendered with NO `data-node-id` attribute at
+    all - FlowchartEditor.tsx's own click handler keys off exactly that
+    attribute to let a person select a shape before dragging to resize it
+    (see `handlePreviewClick`). Without it, a click on this circle could
+    never even select it, let alone resize it - the literal "I can't
+    resize these circles via drag" the editor's per-node resize feature
+    was supposed to support for this kind."""
+    spec = DiagramSpec(
+        kind="data_flow_diagram",
+        nodes=[DiagramNode(id="aws-sts-exchange", label="Validate")],
+        edges=[],
+    )
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert 'data-node-id="aws-sts-exchange"' in text
+
+
+def test_data_flow_diagram_process_circle_also_honours_a_height_only_override():
+    """A circle has only one true size - diameter - but used to read ONLY
+    `node.width`, silently ignoring `node.height` entirely. Someone
+    dragging the editor's own north/south (or a diagonal) resize handle
+    changes `node.height`, not `node.width` - that drag used to grow the
+    live overlay instantly and then visibly snap back to the old size once
+    the debounced server preview landed, since the renderer discarded the
+    height value outright. A height-only override must now grow the
+    circle exactly as a same-sized width-only override already does."""
+    def radius_for(**overrides: float) -> float:
+        spec = DiagramSpec(
+            kind="data_flow_diagram",
+            nodes=[DiagramNode(id="a", label="Validate", **overrides)],
+            edges=[],
+        )
+        svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+        text = svg_bytes.decode("utf-8")
+        match = re.search(r'<circle class="diagram-box"[^>]*? r="([\d.]+)"', text)
+        assert match, "expected a diagram-box circle"
+        return float(match.group(1))
+
+    default_radius = radius_for()
+    height_only = radius_for(height=400.0)
+    width_only = radius_for(width=400.0)
+    assert height_only > default_radius, "a height-only override should grow the circle past the default floor"
+    assert height_only == pytest.approx(width_only, abs=0.5), (
+        "a height-only override should grow the circle exactly as the same-sized width-only override does"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -17160,6 +17276,118 @@ def test_sequence_diagram_narrative_style_renders_cleanly_with_consistent_actor_
     assert len(set(fills)) == 1
 
 
+def test_sequence_diagram_narrative_connector_line_never_crosses_a_badges_own_number():
+    """Real, client-reported bug (an actual generated course screenshot): the
+    vertical line connecting two consecutive step badges was drawn CENTRE to
+    CENTRE, running straight across the full radius of both circles it
+    connects, not just the gap between them - a later step's own line (added
+    to the SVG before that step's own badge, but after the PREVIOUS step's
+    badge was already drawn) painted on top of - and so visibly cut across -
+    the previous badge's own number. The fix starts/ends the line at each
+    badge's own edge instead of its centre, so it can never overlap either
+    circle's own number regardless of draw order."""
+    from app.render.diagram_renderer import _sequence_diagram_style
+
+    def key_for(title: str) -> str:
+        return title + "|" + "|".join(["Client", "OIDC IdP", "AWS STS"])
+
+    title = None
+    for i in range(300):
+        probe = f"Badge line probe {i}"
+        if _sequence_diagram_style(key_for(probe)) == "narrative":
+            title = probe
+            break
+    assert title is not None
+
+    nodes = [
+        DiagramNode(id="client", label="Client"),
+        DiagramNode(id="idp", label="OIDC IdP"),
+        DiagramNode(id="sts", label="AWS STS"),
+    ]
+    edges = [
+        DiagramEdge(source="client", target="idp", label="Authenticate"),
+        DiagramEdge(source="idp", target="client", label="Return ID token"),
+        DiagramEdge(source="client", target="sts", label="Assume role"),
+    ]
+    spec = DiagramSpec(kind="sequence_diagram", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="sequence_diagram") == []
+
+    from app.render.diagram_renderer import _SEQ_NARR_BADGE_R
+
+    badge_cys = sorted(float(m) for m in re.findall(r'<circle cx="[\d.]+" cy="([\d.]+)" r="24\.0"', text))
+    assert len(badge_cys) >= 2
+    lines = re.findall(
+        r'<line x1="[\d.]+" y1="([\d.]+)" x2="[\d.]+" y2="([\d.]+)" stroke="#[0-9a-f]{6}" stroke-width="2"/>', text
+    )
+    connector_lines = sorted(
+        (min(float(y1), float(y2)), max(float(y1), float(y2))) for y1, y2 in lines if abs(float(y1) - float(y2)) > 1.0
+    )
+    assert len(connector_lines) == len(badge_cys) - 1, "expected one connector line between each consecutive pair of badges"
+    # Positionally match each connector line to the two badges it sits
+    # between (both lists are sorted top to bottom) - the fixed geometry
+    # must start/end EXACTLY at each neighbour's own edge (centre +/- its
+    # radius), never anywhere nearer that badge's own centre.
+    for i, (lo, hi) in enumerate(connector_lines):
+        above_cy, below_cy = badge_cys[i], badge_cys[i + 1]
+        assert lo == pytest.approx(above_cy + _SEQ_NARR_BADGE_R, abs=0.5), (
+            f"connector line {i} starts at y={lo}, not at the badge above it's own edge "
+            f"(centre={above_cy}, radius={_SEQ_NARR_BADGE_R})"
+        )
+        assert hi == pytest.approx(below_cy - _SEQ_NARR_BADGE_R, abs=0.5), (
+            f"connector line {i} ends at y={hi}, not at the badge below it's own edge "
+            f"(centre={below_cy}, radius={_SEQ_NARR_BADGE_R})"
+        )
+
+
+def test_sequence_diagram_narrative_style_ends_with_an_explanatory_key_table():
+    """Real, client-reported gap: this style's own `_layout_sequence_
+    diagram` lifeline sibling closes with a plain numbered Key table
+    summarising every real relationship - this style was collecting the
+    exact same entries (`key_entries`) but never actually rendering them,
+    leaving the diagram with no scannable, textbook-style summary of the
+    whole exchange underneath it, unlike every other diagram kind."""
+    from app.render.diagram_renderer import _sequence_diagram_style
+
+    def key_for(title: str) -> str:
+        return title + "|" + "|".join(["Client", "OIDC IdP", "AWS STS"])
+
+    title = None
+    for i in range(300):
+        probe = f"Key table probe {i}"
+        if _sequence_diagram_style(key_for(probe)) == "narrative":
+            title = probe
+            break
+    assert title is not None
+
+    nodes = [
+        DiagramNode(id="client", label="Client"),
+        DiagramNode(id="idp", label="OIDC IdP"),
+        DiagramNode(id="sts", label="AWS STS"),
+    ]
+    edges = [
+        DiagramEdge(source="client", target="idp", label="Authenticate"),
+        DiagramEdge(source="idp", target="client", label="Return ID token"),
+        DiagramEdge(source="client", target="sts", label="Assume role"),
+    ]
+    spec = DiagramSpec(kind="sequence_diagram", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert validate_rendered_svg(svg_bytes, kind="sequence_diagram") == []
+    # _key_table_rows' own distinctive markup - a numbered "1. " prefix on a
+    # row's own label, plus the thin per-row separator rule it draws after
+    # each entry - neither of which exists anywhere else in this style's
+    # own markup (the FROM/TO pills, the per-card message text, and the
+    # `<title>` tooltip never produce either), so finding them is real proof
+    # the Key table itself was rendered, not just that the same text happens
+    # to exist somewhere else in the SVG (e.g. inside a tooltip).
+    assert re.search(r">1\. Client -&gt; OIDC IdP<", text), "no numbered Key table row for step 1"
+    assert re.search(r">2\. OIDC IdP -&gt; Client<", text), "no numbered Key table row for step 2"
+    assert re.search(r">3\. Client -&gt; AWS STS<", text), "no numbered Key table row for step 3"
+    assert len(re.findall(r'stroke-width="0\.75" opacity="0\.5"', text)) >= 3
+
+
 # ---------------------------------------------------------------------------
 # _readable_text_colors / _cycling_color_bold - the "dark, rich fill" palette
 # ---------------------------------------------------------------------------
@@ -17179,6 +17407,32 @@ def test_readable_text_colors_switches_to_white_only_on_a_dark_fill():
     pale_label, pale_detail = _readable_text_colors("#d6dde6", theme)  # corporate navy's own pale fill
     assert pale_label == theme.text_color
     assert pale_detail == theme.muted_color
+
+
+def test_node_colors_override_renders_as_a_solid_fill_not_a_pale_tint():
+    """Real, client-reported bug (an actual generated course): the
+    diagram-authoring model set a legitimately dark, DIAGRAM_SYSTEM-
+    compliant `color` override on every decision_tree node ("#374151" for
+    its decisions, "#1f8a70" for its outcomes - both well under the < 0.45
+    luminance bar DiagramService._normalise already enforces for "too
+    pale"), yet the resulting boxes still looked dull/washed-out, because
+    `_node_colors`'s own override branch used the override only for the
+    BORDER, with the box's actual fill a pale 82%-toward-white TINT of it
+    (`_tint(stroke)`) - a different, far less saturated convention than
+    every un-overridden role already uses (`_flow_role_colors` - the raw
+    hue itself, solid, as the fill). `_cycling_color_bold` already gives
+    every ring/wheel-style kind's own override this exact bold treatment;
+    this brings flow_chart/decision_tree/swimlane's own role-shaped boxes
+    (every caller of `_node_colors`) into line with it: the override is
+    now the fill itself, with a further-darkened shade of it as the
+    border - as rich and solid as the default it replaces, never duller."""
+    from app.render.diagram_renderer import _node_colors, _shade
+
+    node = DiagramNode(label="Need centralized AWS account governance?", color="#374151")
+    fill, border = _node_colors(node, "decision")
+    assert fill == "#374151"
+    assert border == _shade("#374151", toward_black=0.3)
+    assert border != fill
 
 
 def test_cycling_color_bold_uses_the_palettes_own_stroke_hue_as_a_solid_fill():

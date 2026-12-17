@@ -430,6 +430,23 @@ def shrink_image_width_to_fit(
     kind = content.get("kind")
     if kind in _UNCAPPED_IMAGE_KINDS or (content.get("illustration_style") or "") == "section_intro":
         return None
+    # Real, client-reported bug: a structured diagram's node/edge text is
+    # drawn at a deliberately chosen, legible size by its own layout
+    # function - this is a pure uniform zoom of the WHOLE rendered image,
+    # so narrowing it (even within the "gentler" floor below) shrinks that
+    # text right along with it, undoing the careful per-kind sizing this
+    # file's own renderer does. A client explicitly asked that a diagram's
+    # text never shrink to save page space - a box/canvas should grow to
+    # fit its own text instead (already true everywhere in diagram_
+    # renderer.py), never the other way around. gap_scale (render_diagram_
+    # svg_fitting, used by app.course.document.diagram_compaction's own
+    # lever 1) is still available to recover page space for the kinds it
+    # supports, since it only tightens spacing between nodes and never
+    # touches font or box size - only this width-zoom lever is disabled for
+    # diagrams; everything else (an ordinary photo/illustration) keeps its
+    # own existing floor unchanged.
+    if kind == "diagram":
+        return None
     intrinsic_w = content.get("width")
     intrinsic_h = content.get("height")
     if not intrinsic_w or not intrinsic_h:
@@ -1301,7 +1318,25 @@ def flow_blocks(
                     # run here regardless of the waste budget below, not
                     # get short-circuited out of running by `and`).
                     shrunk = try_shrink_trailing_visual(visual_pair, pair_height, space_here)
-                    worth_abandoning = space_here <= _MAX_EARLY_BREAK_WASTE
+                    # Real, confirmed bug: shrink_image_width_to_fit now
+                    # refuses any `kind == "diagram"` trailing visual
+                    # outright (see its own docstring - a client explicitly
+                    # asked that a diagram's text never shrink to save page
+                    # space), so `shrunk` is unconditionally False for one -
+                    # `worth_abandoning`'s own waste budget below exists to
+                    # avoid moving to a fresh page when shrinking was a
+                    # genuinely viable alternative that just wasn't tried
+                    # yet; for a diagram, shrinking was NEVER a real
+                    # alternative at all, so gating the move behind that
+                    # same budget would (and, before this fix, genuinely
+                    # did - a real generated course's heading+icon+diagram
+                    # slot) let the two visuals split across pages anyway
+                    # whenever the wasted space happened to exceed the
+                    # budget, silently breaking this function's own "never
+                    # split a back-to-back visual pair" guarantee for the
+                    # one visual kind now most likely to need it.
+                    trailing_kind = visual_pair[-1].content.get("kind")
+                    worth_abandoning = trailing_kind == "diagram" or space_here <= _MAX_EARLY_BREAK_WASTE
                     if not shrunk and pair_fits_a_fresh_page and worth_abandoning:
                         start_new_page()
                         gap = 0.0

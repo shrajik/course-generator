@@ -56,9 +56,11 @@ import type { DiagramEdge, DiagramNode, FlowchartSpec } from "@/lib/types/docume
  * an entity/store box fully (as both a widen-past and narrow-below-default
  * override, since this kind's box ordinarily spans the full page width with
  * nothing to share a row with), and a process circle's own diameter floor
- * (its `node.height` has no effect on a circle - a known, narrow gap, see
- * `_layout_dfd`'s own docstring - never worse than the no-control-at-all
- * this kind had before). */
+ * from EITHER override (`node.width` or `node.height`, whichever is larger -
+ * a real, confirmed bug: the circle used to read width alone, AND never got
+ * a `data-node-id` attribute at all, so it could never even be selected for
+ * a drag in the first place - see `beginNodeResize`'s own `isCircleShape`
+ * comment for the matching frontend half of this fix). */
 const NODE_RESIZE_SUPPORTED_KINDS = new Set([
   "flow_chart", "process", "decision_tree", "architecture_diagram", "flow_network", "data_flow_diagram",
   // class_diagram's own box (_class_box_size in diagram_renderer.py) honours
@@ -283,6 +285,17 @@ export function FlowchartEditor({
     overlayTop: number;
     scaleX: number;
     scaleY: number;
+    // True when the dragged shape's own `.diagram-box` is a `<circle>`
+    // (today, only data_flow_diagram's process role - see
+    // NODE_RESIZE_SUPPORTED_KINDS' own comment: the backend's circle
+    // sizing reads ONLY node.width, never node.height). A circle has just
+    // ONE true size, diameter, so handleNodeResizeMove below forces both
+    // axes to move together for this drag - without it, grabbing a
+    // north/south (or diagonal) handle grew the live overlay instantly but
+    // then visibly snapped back once the debounced server preview landed,
+    // indistinguishable from "resize does nothing" to anyone who happened
+    // to grab a vertical handle instead of a horizontal one.
+    isCircleShape: boolean;
   } | null>(null);
   const supportsNodeResize = !!spec && NODE_RESIZE_SUPPORTED_KINDS.has(spec.kind);
   // Width+height drag overlay kinds also always support the font-size
@@ -486,6 +499,10 @@ export function FlowchartEditor({
     if (!selectedNodeId || !previewContainerRef.current) return;
     const measured = measureNodeBox(previewContainerRef.current, selectedNodeId);
     if (!measured) return;
+    const group = previewContainerRef.current
+      .querySelector("svg")
+      ?.querySelector(`[data-node-id="${CSS.escape(selectedNodeId)}"]`);
+    const isCircleShape = group?.querySelector(".diagram-box")?.tagName.toLowerCase() === "circle";
     event.stopPropagation();
     event.preventDefault();
     (event.target as HTMLElement).setPointerCapture?.(event.pointerId);
@@ -502,6 +519,7 @@ export function FlowchartEditor({
       overlayTop: measured.top,
       scaleX: measured.scaleX,
       scaleY: measured.scaleY,
+      isCircleShape,
     };
   };
 
@@ -542,6 +560,19 @@ export function FlowchartEditor({
       heightPx = Math.max(MIN_NODE_OVERLAY_PX, drag.startHeightPx - dyPx);
       overlayTop = drag.overlayTop + (drag.startHeightPx - heightPx);
     }
+    // A circle only has one true size (see dragRef's own `isCircleShape`
+    // comment) - force the overlay to a square matching whichever axis
+    // actually moved further from its start, so the live preview already
+    // shows the shape it will actually become instead of a rectangle that
+    // would snap back to square once the debounced server render lands.
+    if (drag.isCircleShape) {
+      const diameterPx =
+        Math.abs(heightPx - drag.startHeightPx) > Math.abs(widthPx - drag.startWidthPx) ? heightPx : widthPx;
+      if (drag.handle.includes("w")) overlayLeft = drag.overlayLeft + (drag.startWidthPx - diameterPx);
+      if (drag.handle.includes("n")) overlayTop = drag.overlayTop + (drag.startHeightPx - diameterPx);
+      widthPx = diameterPx;
+      heightPx = diameterPx;
+    }
     setOverlayRect({ left: overlayLeft, top: overlayTop, width: widthPx, height: heightPx });
 
     // The actual spec value, in the SVG's own user units (what
@@ -558,6 +589,23 @@ export function FlowchartEditor({
     if (drag.handle.includes("w")) widthUnits = Math.max(minW, drag.startWidthUnits - dxUnits);
     if (drag.handle.includes("s")) heightUnits = Math.max(minH, drag.startHeightUnits + dyUnits);
     if (drag.handle.includes("n")) heightUnits = Math.max(minH, drag.startHeightUnits - dyUnits);
+    // Same one-true-size rule as the pixel overlay above, applied to the
+    // real spec units this time - whichever axis actually moved (a single
+    // horizontal or vertical handle leaves the OTHER axis exactly at its
+    // start value, so "moved further" unambiguously picks the dragged one;
+    // a diagonal corner handle picks whichever component dominates the
+    // drag). Both DiagramNode.width and height end up equal, so it no
+    // longer matters that the backend's circle sizing reads only width -
+    // every handle, from any direction, now visibly and durably resizes
+    // the circle once the debounced preview lands.
+    if (drag.isCircleShape) {
+      const diameterUnits =
+        Math.abs(heightUnits - drag.startHeightUnits) > Math.abs(widthUnits - drag.startWidthUnits)
+          ? heightUnits
+          : widthUnits;
+      widthUnits = diameterUnits;
+      heightUnits = diameterUnits;
+    }
 
     // A branch-condition pill (flow_network's chain-link badge, see
     // _decision_branch_badge's own `badge_id`) isn't a DiagramNode at all -

@@ -213,27 +213,27 @@ def _concept_map_document(*, first_page_fill: float, n_satellites: int = 3) -> C
     )
 
 
-async def test_a_concept_map_bridged_off_a_page_is_recovered_via_width_narrowing(storage):
-    """A concept_map (gap_scale-ineligible) left just a little too tall for
-    page 1's own remainder gets a real second chance now - proof it's lever
-    2, not lever 1: the reported new_height exactly equals the diagram's own
-    original, UNCOMPACTED height (lever 1 never touched it), yet the page's
-    own trailing gap still closes."""
+async def test_a_concept_map_bridged_off_a_page_is_left_full_size_not_width_narrowed(storage):
+    """Real, client-reported bug: lever 2's own uniform display-width zoom
+    shrinks a diagram's baked-in node/edge text right along with its width -
+    a client explicitly asked that a diagram's text never shrink to save
+    page space (a box should grow to fit its own text, never the other way
+    round - already true everywhere in diagram_renderer.py's own layout
+    functions). shrink_image_width_to_fit now refuses any `kind == "diagram"`
+    block outright, so lever 2 can no longer narrow one at all - a
+    concept_map (gap_scale-ineligible, so lever 1 is also a no-op for it)
+    left just a little too tall for page 1's own remainder is correctly
+    reported as skipped (never silently compacted into a narrower, harder-
+    to-read rendering) and simply stays on its own bridged page at full
+    size and full legibility."""
     template = load_template("technical_v1")
     document = _concept_map_document(first_page_fill=0.0, n_satellites=6)
-    original_height = document.pages[1].blocks[1].content.get("height")
 
     report = await compact_diagrams_for_spacing(document, template, storage=storage)
 
-    assert len(report.compacted) == 1
-    compacted = report.compacted[0]
-    assert compacted["new_height"] == original_height  # lever 1 is a no-op for concept_map
-    assert compacted["compacted_display_width"] < CONTENT_WIDTH  # lever 2 is what actually fired
-    content_pages = [p for p in document.pages if p.kind == "content" and p.blocks]
-    first_page = content_pages[0]
-    last_bottom = max(b.layout.y + b.layout.height for b in first_page.blocks)
-    blank_pct = (PAGE_MARGIN_TOP + CONTENT_HEIGHT - last_bottom) / CONTENT_HEIGHT * 100
-    assert blank_pct <= 15.0  # the page the diagram was bridged off now passes the QA gate
+    assert report.compacted == []
+    assert len(report.skipped) == 1
+    assert "no available compaction lever" in report.skipped[0]["reason"]
 
 
 async def test_a_concept_map_whose_gap_is_too_large_for_either_lever_is_reported_not_silenced(storage):

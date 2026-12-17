@@ -215,11 +215,27 @@ def _flow_role_colors(role: str) -> tuple[str, str]:
 def _node_colors(node: DiagramNode, role: str) -> tuple[str, str]:
     """(fill, stroke) for drawing `node` - Edit Visuals (flowchart editor):
     the node's own `color` override when it's a valid hex, else the role's
-    existing fixed _FLOW_ROLE_COLORS pair, byte-identical to before this
-    override existed."""
+    existing fixed _FLOW_ROLE_COLORS pair.
+
+    Real, client-reported bug: an override used to render as a PALE tint of
+    itself for the box's own fill (`_tint(stroke)`, 82% blended toward
+    white) with the raw colour only on the border - a real generated course
+    had the diagram-authoring model set legitimately dark, DIAGRAM_SYSTEM-
+    compliant hex overrides (e.g. "#374151", "#1f8a70" - both well under
+    the < 0.45 luminance bar DiagramService._normalise already enforces for
+    "too pale"), yet the resulting boxes still looked dull/washed-out next
+    to this module's own un-overridden roles, which already draw as a
+    SOLID, saturated fill (see _flow_role_colors - no pale tint at all).
+    `_cycling_color_bold` already gives every ring/wheel-style kind's own
+    override this exact bold treatment ("the box's own fill instead of a
+    pale tint, with a further-darkened shade of the same hue as its
+    border") - this brings flow_chart/decision_tree/swimlane's own
+    role-shaped boxes into line with that same, already-proven convention,
+    so an override reads exactly as rich/solid as the default it's
+    replacing, never duller."""
     if _HEX_RE.match(node.color.strip()):
         stroke = node.color.strip()
-        return (_tint(stroke), stroke)
+        return (stroke, _shade(stroke, toward_black=0.3))
     return _flow_role_colors(role)
 
 # hierarchy: root = purple, its direct children = teal, everything deeper =
@@ -4398,10 +4414,29 @@ def _layout_dfd(
             # smaller override never truncates a label that genuinely needs
             # more room, the same safety every other override in this
             # module already has.
-            min_radius = (
-                _DFD_PROCESS_R if node.width is None
-                else min(_MAX_NODE_OVERRIDE_W, max(_MIN_NODE_OVERRIDE_W, node.width)) / 2
-            )
+            #
+            # Real, confirmed bug: a circle only has ONE true size
+            # (diameter), but this used to read ONLY node.width, silently
+            # ignoring node.height - and the call below never passed
+            # `node_id` at all, so this shape got no `data-node-id`
+            # attribute whatsoever. FlowchartEditor.tsx's own click handler
+            # keys off exactly that attribute to decide a shape is
+            # resizable; without it, clicking a process circle could never
+            # even select it for a drag in the first place, let alone move
+            # its size - the literal "I can't resize these circles" the
+            # editor's drag-per-node feature was supposed to support for
+            # this kind (see NODE_RESIZE_SUPPORTED_KINDS in
+            # FlowchartEditor.tsx). Reading BOTH overrides and taking
+            # whichever is larger - rather than width alone - also means
+            # the editor no longer needs the user to drag specifically a
+            # horizontal handle; any handle that grows either axis now
+            # visibly grows the real circle once saved.
+            override_candidates = [
+                min(_MAX_NODE_OVERRIDE_W, max(_MIN_NODE_OVERRIDE_W, override)) / 2
+                for override in (node.width, node.height)
+                if override is not None
+            ]
+            min_radius = max(override_candidates) if override_candidates else _DFD_PROCESS_R
             sizing = _circle_node_size(node.label, min_radius=min_radius, font_size=_DFD_LABEL_SIZE)
             radius = sizing[1]
             cy = y + radius
@@ -4409,6 +4444,7 @@ def _layout_dfd(
             svg, radius = _circle_node(
                 node.label, cx=center_x, cy=cy, theme=theme, number="", fill=fill, stroke=stroke,
                 min_radius=min_radius, font_size=_DFD_LABEL_SIZE, detail=node.detail, sizing=sizing,
+                node_id=node.id,
             )
             elements.append(svg)
             height = radius * 2
@@ -7608,6 +7644,31 @@ def _layout_standard_flowchart(
     # diagram itself - see this function's own docstring.
     key_entries: list[tuple[str, str, str]] = []
 
+    # Real, confirmed bug: a straight-edge branch badge (drawn mid-way in
+    # the gap between two consecutive nodes - see the edge-drawing loop
+    # below) could end up crowding right up against the second node's own
+    # incoming arrowhead whenever the plain inter-node gap was smaller than
+    # the badge's own real height plus a little clearance on each side -
+    # that badge's own height always comes from the content's real label
+    # text, never anything this layout controls, so a long condition could
+    # easily need more room than the ordinary gap leaves. Precomputed here,
+    # before any node's own y-position is assigned, so the one transition
+    # that actually needs it gets a wider gap up front rather than
+    # squeezing the badge into whatever room the plain gap happened to
+    # leave (which is what used to make the badge visually touch the
+    # arrowhead just below it).
+    extra_gap_for_badge: dict[int, float] = {}
+    for i in range(len(nodes) - 1):
+        straight_edge = edge_by_pair.get((nodes[i].id, nodes[i + 1].id))
+        if straight_edge and straight_edge.label.strip() and straight_edge.source in branch_sources:
+            badge_cap = min(200.0, CANVAS_WIDTH - 2 * MARGIN - 20.0)
+            _discard_svg, _real_w, badge_h = _decision_branch_badge(
+                0.0, 0.0, straight_edge.label.strip(), theme=theme, max_width=badge_cap,
+            )
+            needed = badge_h + 2 * 14.0
+            if needed > gap:
+                extra_gap_for_badge[i] = needed - gap
+
     for index, node in enumerate(nodes):
         out_degree = len(out_edges.get(node.id, []))
         role = _flowchart_role(node, out_degree=out_degree)
@@ -7633,7 +7694,7 @@ def _layout_standard_flowchart(
         positions.append((cx, y, y + height))
         widths.append(width)
         is_decision.append(role == "decision")
-        y += height + gap
+        y += height + gap + extra_gap_for_badge.get(index, 0.0)
 
     def _side_connector_exit_x(node_index: int, exit_y: float) -> float:
         """The node's own x at height `exit_y` on its right side - its full
@@ -23428,8 +23489,20 @@ def _layout_sequence_diagram_narrative(
 
         badge_cy = y + card_h / 2
         if prev_badge_cy is not None:
+            # Real, client-reported bug: drawn from CENTRE to CENTRE, this
+            # line ran straight across the full radius of both badges it
+            # connects, not just the gap between them. Since each badge's
+            # own circle+number is appended to `elements` only once ITS OWN
+            # iteration finishes, a later iteration's line (added before
+            # that later iteration's own badge) painted on top of - and so
+            # visibly cut across - the PREVIOUS badge's already-drawn
+            # number. Starting/ending the line at each badge's own edge
+            # (centre +/- its radius) keeps it entirely in the gap between
+            # the two circles, so it can never overlap either one's number
+            # regardless of draw order.
             elements.append(
-                f'<line x1="{badge_cx:.1f}" y1="{prev_badge_cy:.1f}" x2="{badge_cx:.1f}" y2="{badge_cy:.1f}" '
+                f'<line x1="{badge_cx:.1f}" y1="{prev_badge_cy + _SEQ_NARR_BADGE_R:.1f}" '
+                f'x2="{badge_cx:.1f}" y2="{badge_cy - _SEQ_NARR_BADGE_R:.1f}" '
                 f'stroke="{theme.border_color}" stroke-width="2"/>'
             )
         elements.append(
@@ -23500,7 +23573,20 @@ def _layout_sequence_diagram_narrative(
         y += card_h + _SEQ_NARR_CARD_GAP
 
     bottom = y - _SEQ_NARR_CARD_GAP
-    return elements, CANVAS_WIDTH, (bottom - top)
+    # Real, client-reported gap: every other kind in this module - this
+    # style's own `_layout_sequence_diagram` lifeline sibling included -
+    # closes with a plain numbered Key table summarising every real
+    # relationship, so a reader gets one scannable overview of the whole
+    # exchange in addition to reading each card. `key_entries` was already
+    # being collected above every call this ran, just never actually
+    # rendered - a real, confirmed omission, not a deliberate "redundant
+    # with the inline message text" design choice.
+    key_gap = 30.0
+    key_elements, key_h = _key_table_rows(
+        key_entries, top=bottom + key_gap, width=CANVAS_WIDTH - 2 * MARGIN, theme=theme
+    )
+    elements.extend(key_elements)
+    return elements, CANVAS_WIDTH, (bottom + key_gap + key_h - top)
 
 
 # ---------------------------------------------------------------------------

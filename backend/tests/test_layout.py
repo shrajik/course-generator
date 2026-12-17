@@ -363,42 +363,38 @@ def test_two_visuals_placed_back_to_back_move_together_not_split_across_pages():
     assert icon_page is diagram_page, "the two back-to-back images were split across pages"
 
 
-def test_a_near_miss_diagram_is_gently_narrowed_to_fit_instead_of_wasting_a_page():
-    """A real, measured bug: a diagram only a LITTLE too tall for what's
-    left on the page used to forfeit that entire remaining space (confirmed
-    via a real generated course, pages up to 80%+ blank) by moving whole to
-    a fresh page - even though previously-excluded-from-shrinking diagrams
-    don't need to be: a few percent narrower keeps node/axis labels legible
-    (see shrink_image_width_to_fit's _MIN_DIAGRAM_SHRINK_WIDTH_FRACTION,
-    capped at a ~15% reduction) while reclaiming the page instead of
-    wasting it."""
+def test_a_near_miss_diagram_is_never_narrowed_even_to_save_a_page():
+    """A real, client-reported bug: shrink_image_width_to_fit's own uniform
+    display-width zoom shrinks a diagram's baked-in node/edge text right
+    along with its width - a client explicitly asked that a diagram's text
+    never shrink to save page space (a box should grow to fit its own text,
+    never the other way round - already true everywhere in diagram_
+    renderer.py's own layout functions). A diagram only a little too tall
+    for what's left on the page must now move whole to a fresh page rather
+    than being narrowed at all, even though the page it leaves behind is
+    not fully used."""
     heading = _heading("Visual Explanation")
     small_icon = _section_intro_image()
     near_miss_diagram = _image_block("diagram", width=666, height=750)
 
     pages = flow_blocks([heading, small_icon, near_miss_diagram])
 
-    assert len(pages) == 1
-    assert 0.70 * 666 <= near_miss_diagram.layout.width < 666
-    # A real, confirmed bug: a narrowed block left at its old full-width x
-    # (margin_x) renders pinned to the page's left edge instead of centered
-    # - .figure-box's own flex centering (course.html.j2) only centers
-    # WITHIN the block's own (now too-narrow, left-pinned) box, not within
-    # the page. x must move inward by half of whatever width was trimmed.
-    expected_x = CONTENT_WIDTH / 2 + PAGE_MARGIN_X - near_miss_diagram.layout.width / 2
-    assert near_miss_diagram.layout.x == pytest.approx(expected_x)
+    assert len(pages) == 2
+    assert near_miss_diagram.layout.width == 666
+    assert near_miss_diagram in pages[1]
 
 
-def test_a_near_miss_diagram_bridged_by_pending_visual_run_is_also_centered():
+def test_a_near_miss_diagram_bridged_by_pending_visual_run_is_never_narrowed():
     """Same bug, the OTHER code path that can apply a preset shrink width
     (_pending_visual_run, via a text lead-in rather than a back-to-back
-    visual pair - see try_shrink_trailing_visual's own two call sites)."""
+    visual pair - see try_shrink_trailing_visual's own two call sites):
+    a diagram must never be narrowed by this path either."""
     lead_in = _paragraph(200)
     near_miss_diagram = _image_block("diagram", width=666, height=800)
 
     flow_blocks([_paragraph(110), lead_in, near_miss_diagram])
 
-    assert near_miss_diagram.layout.width < 666  # shrink actually happened
+    assert near_miss_diagram.layout.width == 666  # never narrowed
     expected_x = CONTENT_WIDTH / 2 + PAGE_MARGIN_X - near_miss_diagram.layout.width / 2
     assert near_miss_diagram.layout.x == pytest.approx(expected_x)
 
