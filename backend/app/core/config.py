@@ -508,6 +508,13 @@ class Settings(BaseSettings):
     # (app.course.templates.registry). 0 turns the background refresh off;
     # a template a worker has never seen is still loaded on first use.
     template_refresh_seconds: float = Field(default=60, ge=0)
+    # Task Management System (app/services/task_overdue_worker.py): how
+    # often the background worker scans for tasks that just crossed their
+    # own `due_at` - flipping status to 'overdue' and notifying once per
+    # task. 0 disables the worker entirely (reading "is this overdue?"
+    # still works on every list/detail call either way - see docs/
+    # TASK_MANAGEMENT_DESIGN.md §5; only the NOTIFICATION needs a worker).
+    task_overdue_poll_seconds: float = Field(default=300, ge=0)
 
     # --- uploaded source material (app/services/source_service.py) -----------
     max_source_bytes: int = Field(default=20 * 1024 * 1024, ge=1024)

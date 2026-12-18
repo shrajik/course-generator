@@ -41,8 +41,19 @@ const ROLE_LABELS: Record<Role, string> = {
   editor_reviewer: "Editor/Reviewer",
   manager: "Manager",
   admin: "Admin",
+  super_admin: "Super Admin",
+  sme: "SME",
+  qa: "QA",
 };
-const ROLE_OPTIONS: Role[] = ["author", "editor_reviewer", "manager", "admin"];
+const ROLE_OPTIONS: Role[] = [
+  "author",
+  "editor_reviewer",
+  "manager",
+  "admin",
+  "super_admin",
+  "sme",
+  "qa",
+];
 const selectClass =
   "h-10 rounded-[8px] border border-line bg-white px-3 text-[13px] text-ink outline-none transition-colors focus:border-brand-500";
 const inputClass =
@@ -61,7 +72,8 @@ function formatDate(value: string): string {
 }
 
 function RoleBadge({ role }: { role: Role }) {
-  return <AdminStatusBadge tone={role === "admin" ? "warning" : "neutral"}>{ROLE_LABELS[role] ?? role}</AdminStatusBadge>;
+  const tone = role === "admin" || role === "super_admin" ? "warning" : role === "sme" || role === "qa" ? "success" : "neutral";
+  return <AdminStatusBadge tone={tone}>{ROLE_LABELS[role] ?? role}</AdminStatusBadge>;
 }
 
 function StateBadge({ active, activeLabel, inactiveLabel }: {

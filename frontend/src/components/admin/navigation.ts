@@ -1,4 +1,4 @@
-import { BarChart3, BookOpen, Images, LayoutDashboard, Layers3, Library, Settings, Users } from "lucide-react";
+import { BarChart3, BookOpen, CheckSquare, Images, LayoutDashboard, Layers3, Library, Settings, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
 export interface AdminNavigationItem {
@@ -12,6 +12,7 @@ export const ADMIN_NAVIGATION: AdminNavigationItem[] = [
   { label: "Users", href: "/admin/users", icon: Users },
   { label: "Courses", href: "/admin/courses", icon: BookOpen },
   { label: "Templates", href: "/admin/templates", icon: Layers3 },
+  { label: "Task Types", href: "/admin/task-types", icon: CheckSquare },
   { label: "Knowledge library", href: "/admin/knowledge", icon: Library },
   { label: "Visual & content library", href: "/admin/visuals", icon: Images },
 ];

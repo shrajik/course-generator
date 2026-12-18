@@ -84,7 +84,7 @@ def require_roles(*allowed: Role) -> Callable[[User], Coroutine[None, None, User
     return dependency
 
 
-get_current_admin = require_roles(Role.ADMIN)
+get_current_admin = require_roles(Role.ADMIN, Role.SUPER_ADMIN)
 
 
 def _bearer_token(authorization: str | None) -> str | None:

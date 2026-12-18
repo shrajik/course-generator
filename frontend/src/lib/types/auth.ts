@@ -1,4 +1,11 @@
-export type Role = "author" | "editor_reviewer" | "manager" | "admin";
+export type Role =
+  | "author"
+  | "editor_reviewer"
+  | "manager"
+  | "admin"
+  | "super_admin"
+  | "sme"
+  | "qa";
 
 export interface User {
   id: string;

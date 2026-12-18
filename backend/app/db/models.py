@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -316,3 +316,205 @@ class MemoryEmbedding(Base):
     embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIMENSIONS), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# Task Management System - see docs/TASK_MANAGEMENT_DESIGN.md for the full
+# design (roles, workflow, open questions and their confirmed answers).
+# ---------------------------------------------------------------------------
+
+
+class TaskType(Base):
+    """The "Task Master Table": a named, versioned workflow definition - an
+    ordered list of stages, each naming the platform `Role` responsible for
+    it and an optional SLA. Same create-a-new-version-rather-than-mutate
+    discipline as `Template` above (`is_current` flips to the newest row for
+    a `slug`); only SUPER_ADMIN may create one (enforced in the service, the
+    same way `Template` creation already restricts who may publish a new
+    version - see app/services/template_service.py)."""
+
+    __tablename__ = "task_types"
+    __table_args__ = (UniqueConstraint("slug", "version", name="uq_task_types_slug_version"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    slug: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    is_current: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Ordered list of {key, label, responsible_role, sla_hours,
+    # allow_multiple_assignees, require_all_assignees} - validated by a
+    # Pydantic schema (app/schemas/task.py), never raw-dict access, the same
+    # discipline Template.template_json already follows.
+    stages_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class Task(Base):
+    """One running instance of a `TaskType` - the "Task Tracker" row a
+    reader actually looks at. `course_pk` is nullable: most tasks will
+    review a course, but a task need not be course-bound (confirmed - see
+    design doc §7 Q2)."""
+
+    __tablename__ = "tasks"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    task_type_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("task_types.id", ondelete="RESTRICT"), nullable=False
+    )
+    course_pk: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("courses.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    # Indexes into task_type.stages_json[].key - which stage this task is
+    # currently sitting in.
+    current_stage_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    # 'ongoing' | 'overdue' | 'on_hold' | 'returned' | 'completed' | 'cancelled'
+    # - a small closed state machine kept in its own column (same pattern as
+    # Course.review_status), not derived only from due_at, since on_hold/
+    # returned/cancelled are not time-based.
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="ongoing", index=True)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # Which Template this task is producing content for - a soft reference
+    # (Template.template_id, the versioned slug), never a hard FK: a task
+    # must still read sensibly after that template version is superseded or
+    # archived, the same reasoning Course.template_id already follows.
+    template_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # Computed from the current stage's own sla_hours the moment that stage
+    # became current; NULL = that stage has no deadline.
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    assignments: Mapped[list["TaskAssignment"]] = relationship(
+        back_populates="task", passive_deletes=True
+    )
+    transitions: Mapped[list["TaskTransition"]] = relationship(
+        back_populates="task", passive_deletes=True
+    )
+    evidence: Mapped[list["TaskEvidence"]] = relationship(
+        back_populates="task", passive_deletes=True
+    )
+
+
+class TaskAssignment(Base):
+    """Who is responsible for ONE stage of ONE task, right now - one row per
+    (task, stage, assignee). This is what makes "select multiple SME" work:
+    a stage with 3 SMEs selected gets 3 rows, each tracked independently;
+    `TaskType.stages_json[].require_all_assignees` decides whether the stage
+    advances on the first `accept` or needs every row to have one (default
+    confirmed: first accept closes the stage - see design doc §7 Q1)."""
+
+    __tablename__ = "task_assignments"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    stage_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    assignee_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    assigned_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # 'accept' | 'return' | 'hold', NULL = still pending.
+    action: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    actioned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    task: Mapped[Task] = relationship(back_populates="assignments")
+
+
+class TaskTransition(Base):
+    """Append-only audit trail - the "Task Tracker" in the literal sense,
+    same philosophy as CourseActivity (denormalised actor email so the log
+    still reads correctly after a user is deleted)."""
+
+    __tablename__ = "task_transitions"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    from_stage_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    to_stage_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 'created'|'submitted'|'accepted'|'returned'|'held'|'completed'|'cancelled'
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+    task: Mapped[Task] = relationship(back_populates="transitions")
+
+
+class TaskEvidence(Base):
+    """"Evidences for SME" - a file an assignee attaches to support one of
+    their own actions on a task, stored under data/task_evidence/<task_id>/,
+    the same data/ directory convention UploadFile handling already uses
+    elsewhere (see app/api/course_templates.py)."""
+
+    __tablename__ = "task_evidence"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    transition_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("task_transitions.id", ondelete="SET NULL"), nullable=True
+    )
+    uploaded_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    file_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    task: Mapped[Task] = relationship(back_populates="evidence")
+
+
+class TemplateAccessGrant(Base):
+    """"Admin ... give access to a particular content creator" - which
+    AUTHOR users may create a Task against a given Template. A partial
+    unique index (`WHERE revoked_at IS NULL`) rather than a plain unique
+    constraint: the same (template, user) pair may legitimately be granted,
+    revoked, and re-granted later, and each of those is its own row for the
+    audit trail - only ever one ACTIVE grant per pair at a time."""
+
+    __tablename__ = "template_access_grants"
+    __table_args__ = (
+        Index(
+            "uq_template_access_grants_active",
+            "template_id",
+            "user_id",
+            unique=True,
+            postgresql_where=text("revoked_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # Template.template_id (the versioned slug) - a soft reference, same
+    # reasoning as Task.template_id above.
+    template_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    granted_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

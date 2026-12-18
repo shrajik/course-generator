@@ -11,7 +11,15 @@ from pydantic import BaseModel, Field
 from app.core.roles import Role
 
 
-UserRole = Literal[Role.AUTHOR.value, Role.EDITOR_REVIEWER.value, Role.MANAGER.value, Role.ADMIN.value]
+UserRole = Literal[
+    Role.AUTHOR.value,
+    Role.EDITOR_REVIEWER.value,
+    Role.MANAGER.value,
+    Role.ADMIN.value,
+    Role.SUPER_ADMIN.value,
+    Role.SME.value,
+    Role.QA.value,
+]
 
 
 class AdminDashboardResponse(BaseModel):

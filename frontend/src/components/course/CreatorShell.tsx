@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { BookOpen, Clock3, FileText, Menu, Plus, Sparkles, X } from "lucide-react";
+import { BookOpen, CheckSquare, Clock3, FileText, Menu, Plus, Sparkles, X } from "lucide-react";
 import { usePathname } from "next/navigation";
 import { cn } from "@/lib/utils/cn";
 import { NotificationBell } from "./NotificationBell";
@@ -10,6 +10,7 @@ import { NotificationBell } from "./NotificationBell";
 const NAV_ITEMS = [
   { label: "Create Course", href: "/", icon: Plus },
   { label: "My Courses", href: "/courses", icon: BookOpen },
+  { label: "Tasks", href: "/tasks", icon: CheckSquare },
   { label: "Templates", href: "/templates", icon: FileText },
   { label: "History", href: "/history", icon: Clock3 },
 ];

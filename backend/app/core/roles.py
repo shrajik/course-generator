@@ -21,6 +21,16 @@ class Role(str, Enum):
     EDITOR_REVIEWER = "editor_reviewer"
     MANAGER = "manager"
     ADMIN = "admin"
+    # Task Management System roles (see docs/TASK_MANAGEMENT_DESIGN.md).
+    # SUPER_ADMIN sits above ADMIN (owns the Task Master Table - only this
+    # role may create/version a TaskType); SME and QA are two distinct
+    # review stages, not one generic reviewer, matching the notes' own
+    # "SME review, then QA validation" two-stage pipeline. No CLIENT role:
+    # the client-delivery stage is confirmed as "no login, email only" (the
+    # existing Mailer), so it never needs a platform account.
+    SUPER_ADMIN = "super_admin"
+    SME = "sme"
+    QA = "qa"
 
 
 DEFAULT_ROLE = Role.AUTHOR
@@ -51,6 +61,15 @@ class Permission(str, Enum):
     MANAGE_SYSTEM_CONFIGURATION = "manage_system_configuration"
     EXPORT_ANY_CONTENT = "export_any_content"
 
+    # Task Management System (see docs/TASK_MANAGEMENT_DESIGN.md §3.7).
+    MANAGE_TASK_TYPES = "manage_task_types"
+    GRANT_TEMPLATE_ACCESS = "grant_template_access"
+    CREATE_TASK = "create_task"
+    SUBMIT_TASK_FOR_REVIEW = "submit_task_for_review"
+    REVIEW_AS_SME = "review_as_sme"
+    REVIEW_AS_QA = "review_as_qa"
+    VIEW_TASK_DASHBOARD = "view_task_dashboard"
+
 
 ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
     Role.AUTHOR: frozenset(
@@ -59,6 +78,10 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.EDIT_OWN_DRAFT,
             Permission.COMMENT_OWN_CONTENT,
             Permission.EXPORT_OWN_DRAFT,
+            # Task Management: AUTHOR is the "Content Creator" of the notes -
+            # owns a task end to end (create -> update -> verify -> submit).
+            Permission.CREATE_TASK,
+            Permission.SUBMIT_TASK_FOR_REVIEW,
         }
     ),
     Role.EDITOR_REVIEWER: frozenset(
@@ -77,6 +100,9 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.VIEW_PUBLISHED_CONTENT,
             Permission.COMMENT_FOR_COORDINATION,
             Permission.MANAGE_PROJECT_SCHEDULE,
+            # Task Management: MANAGER is the Project Coordinator - dashboard
+            # access only, never an action endpoint (see design doc §6).
+            Permission.VIEW_TASK_DASHBOARD,
         }
     ),
     Role.ADMIN: frozenset(
@@ -86,8 +112,29 @@ ROLE_PERMISSIONS: dict[Role, frozenset[Permission]] = {
             Permission.MANAGE_TEMPLATES_AND_KNOWLEDGE_BASE,
             Permission.MANAGE_SYSTEM_CONFIGURATION,
             Permission.EXPORT_ANY_CONTENT,
+            # Task Management: ADMIN grants template access to content
+            # creators and can see the full dashboard, but does not own the
+            # Task Master Table itself (that is SUPER_ADMIN-only).
+            Permission.GRANT_TEMPLATE_ACCESS,
+            Permission.VIEW_TASK_DASHBOARD,
         }
     ),
+    Role.SUPER_ADMIN: frozenset(
+        {
+            # Everything ADMIN has, plus ownership of the Task Master Table -
+            # SUPER_ADMIN sits above ADMIN, never a narrower role than it.
+            Permission.FULL_PLATFORM_VISIBILITY,
+            Permission.MANAGE_USERS_AND_ROLES,
+            Permission.MANAGE_TEMPLATES_AND_KNOWLEDGE_BASE,
+            Permission.MANAGE_SYSTEM_CONFIGURATION,
+            Permission.EXPORT_ANY_CONTENT,
+            Permission.GRANT_TEMPLATE_ACCESS,
+            Permission.VIEW_TASK_DASHBOARD,
+            Permission.MANAGE_TASK_TYPES,
+        }
+    ),
+    Role.SME: frozenset({Permission.REVIEW_AS_SME}),
+    Role.QA: frozenset({Permission.REVIEW_AS_QA}),
 }
 
 

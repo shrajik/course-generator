@@ -26,6 +26,7 @@ from app.api import (
     knowledge,
     notifications,
     sources,
+    tasks,
     templates,
 )
 from app.core.config import get_settings
@@ -104,7 +105,24 @@ async def lifespan(app: FastAPI):
             log.exception("Could not verify the knowledge item number sequence")
         kb_stop = asyncio.Event()
         kb_worker = asyncio.create_task(KbWorker(settings=settings).run_forever(kb_stop))
+    # Task Management System: flags tasks that crossed their own due_at and
+    # notifies the owner once - see app/services/task_overdue_worker.py's
+    # own docstring on why reading "is this overdue?" needs no worker by
+    # itself, only the notification does.
+    task_overdue_stop: asyncio.Event | None = None
+    task_overdue_worker: asyncio.Task | None = None
+    if settings.use_database and settings.task_overdue_poll_seconds > 0:
+        from app.services.task_overdue_worker import TaskOverdueWorker
+
+        task_overdue_stop = asyncio.Event()
+        task_overdue_worker = asyncio.create_task(
+            TaskOverdueWorker(settings=settings).run_forever(task_overdue_stop)
+        )
     yield
+    if task_overdue_stop is not None and task_overdue_worker is not None:
+        task_overdue_stop.set()
+        with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+            await asyncio.wait_for(task_overdue_worker, 10)
     if kb_stop is not None and kb_worker is not None:
         kb_stop.set()
         with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
@@ -162,3 +180,4 @@ app.include_router(pedagogy.router)
 app.include_router(sources.router)
 app.include_router(notifications.router)
 app.include_router(knowledge.router)
+app.include_router(tasks.router)

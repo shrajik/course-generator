@@ -20,7 +20,12 @@ from app.core.roles import DEFAULT_ROLE, Permission, ROLE_PERMISSIONS, ROLE_VALU
 
 
 def test_role_enum_matches_frd_roles():
-    assert set(ROLE_VALUES) == {"author", "editor_reviewer", "manager", "admin"}
+    # super_admin/sme/qa added for the Task Management System - see
+    # docs/TASK_MANAGEMENT_DESIGN.md §3.7 (no "client" role: the client-
+    # delivery stage is confirmed email-only, never a platform login).
+    assert set(ROLE_VALUES) == {
+        "author", "editor_reviewer", "manager", "admin", "super_admin", "sme", "qa",
+    }
     assert DEFAULT_ROLE is Role.AUTHOR
 
 
@@ -40,8 +45,11 @@ def test_manager_cannot_edit_content():
 
 
 def test_only_admin_manages_users_and_roles():
+    # SUPER_ADMIN sits above ADMIN and holds every ADMIN permission too (see
+    # ROLE_PERMISSIONS' own comment) - "only admin" now means "admin or
+    # higher", not literally the ADMIN role alone.
     for role in Role:
-        expected = role is Role.ADMIN
+        expected = role in (Role.ADMIN, Role.SUPER_ADMIN)
         assert has_permission(role, Permission.MANAGE_USERS_AND_ROLES) is expected
 
 

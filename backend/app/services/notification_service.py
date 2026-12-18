@@ -33,7 +33,10 @@ from app.core.logging import get_logger
 log = get_logger(__name__)
 
 NotificationKind = Literal[
-    "generation_done", "review_requested", "course_approved", "changes_requested"
+    "generation_done", "review_requested", "course_approved", "changes_requested",
+    # Task Management System - see docs/TASK_MANAGEMENT_DESIGN.md §5.
+    "task_assigned", "task_returned", "task_held", "task_overdue",
+    "task_accepted", "task_completed",
 ]
 MAX_PER_USER = 200
 _USER_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")

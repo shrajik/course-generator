@@ -74,7 +74,7 @@ function AuthBar() {
               </button>
               {profileOpen ? (
                 <div className="absolute right-0 top-10 z-30 min-w-[180px] rounded-[9px] border border-line bg-white p-1.5 shadow-pop" role="menu">
-                  {user.role === "admin" ? (
+                  {user.role === "admin" || user.role === "super_admin" ? (
                     <Link
                       href="/admin"
                       role="menuitem"
