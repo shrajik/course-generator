@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 
 from app.api.course_authorization import (
     check_document_owner,
+    check_document_owner_for_docx_export,
     check_document_owner_for_pdf_export,
     check_document_owner_for_pptx_export,
 )
@@ -415,6 +416,64 @@ async def download_exported_pptx(
         path=str(path),
         media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
         filename=f"{slugify(document.course_title)}.pptx",
+    )
+
+
+@router.post("/{document_id}/export/docx")
+async def export_docx(
+    document_id: str,
+    download: bool = Query(default=True, description="Stream the DOCX instead of JSON"),
+    service: DocumentService = Depends(_service),
+    course_service: CourseService = Depends(_course_service),
+    current_user: User | None = Depends(get_current_user_if_db_enabled),
+) -> Any:
+    """Render the current Course Document JSON to a real, editable .docx -
+    one flowing Word document, each block a real paragraph/table/image in
+    document order - see docx_service.py."""
+    await check_document_owner_for_docx_export(document_id, current_user, course_service, service)
+    path, document = await service.export_docx(document_id)
+    if current_user is not None:
+        await course_service.record_activity(
+            document.course_id, str(current_user.id), current_user.email, "exported"
+        )
+    if not download:
+        return {
+            "document_id": document.document_id,
+            "course_id": document.course_id,
+            "version": document.version,
+            "pages": len(document.pages),
+            "docx_path": path.as_posix(),
+            "size_bytes": path.stat().st_size,
+        }
+    return FileResponse(
+        path=str(path),
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        filename=f"{slugify(document.course_title)}.docx",
+    )
+
+
+@router.get("/{document_id}/export/docx/download")
+async def download_exported_docx(
+    document_id: str,
+    service: DocumentService = Depends(_service),
+    course_service: CourseService = Depends(_course_service),
+    current_user: User | None = Depends(get_current_user_if_db_enabled),
+) -> FileResponse:
+    """Serve the already-exported DOCX (written by `export_docx` above) as a
+    plain GET, mirroring `download_exported_pptx`'s own native-browser-download
+    resilience reasoning exactly - never regenerates it, so GETting it before
+    an export has ever run is a 404, not silent nonsense."""
+    course_id = await check_document_owner_for_docx_export(document_id, current_user, course_service, service)
+    path = service.storage.docx_path(course_id)
+    if not path.exists():
+        from app.core.errors import NotFoundError
+
+        raise NotFoundError("No exported DOCX yet for this document - call export/docx first")
+    document = await service.load(document_id)
+    return FileResponse(
+        path=str(path),
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        filename=f"{slugify(document.course_title)}.docx",
     )
 
 

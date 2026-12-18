@@ -34,10 +34,12 @@ interface EditorToolbarProps {
   onPreview: () => void;
   onExport: () => void;
   onExportPptx: () => void;
+  onExportDocx: () => void;
   onReload: () => void;
   onSave: () => void;
   exporting: boolean;
   exportingPptx: boolean;
+  exportingDocx: boolean;
   reloading: boolean;
   saving: boolean;
   saveError: string | null;
@@ -78,10 +80,12 @@ export function EditorToolbar({
   onPreview,
   onExport,
   onExportPptx,
+  onExportDocx,
   onReload,
   onSave,
   exporting,
   exportingPptx,
+  exportingDocx,
   reloading,
   saving,
   saveError,
@@ -322,7 +326,12 @@ export function EditorToolbar({
           Preview
         </Button>
 
-        <Button size="sm" className="shrink-0" onClick={onExport} disabled={exporting || exportingPptx || saving}>
+        <Button
+          size="sm"
+          className="shrink-0"
+          onClick={onExport}
+          disabled={exporting || exportingPptx || exportingDocx || saving}
+        >
           {exporting ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
           Export PDF
         </Button>
@@ -332,10 +341,21 @@ export function EditorToolbar({
           size="sm"
           className="shrink-0"
           onClick={onExportPptx}
-          disabled={exporting || exportingPptx || saving}
+          disabled={exporting || exportingPptx || exportingDocx || saving}
         >
           {exportingPptx ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
           Export PPTX
+        </Button>
+
+        <Button
+          variant="outline"
+          size="sm"
+          className="shrink-0"
+          onClick={onExportDocx}
+          disabled={exporting || exportingPptx || exportingDocx || saving}
+        >
+          {exportingDocx ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+          Export Word
         </Button>
 
         {activity ? (

@@ -20,8 +20,10 @@ import { UploadsPanel } from "./UploadsPanel";
 import { ApiError } from "@/lib/api/client";
 import {
   aiEdit,
+  exportedDocxDownloadUrl,
   exportedPdfDownloadUrl,
   exportedPptxDownloadUrl,
+  generateExportedDocx,
   generateExportedPdf,
   generateExportedPptx,
   getDocument,
@@ -54,6 +56,7 @@ export function CourseEditor({ documentId }: { documentId: string }) {
   const [reloading, setReloading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportingPptx, setExportingPptx] = useState(false);
+  const [exportingDocx, setExportingDocx] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [justSaved, setJustSaved] = useState(false);
@@ -464,6 +467,34 @@ export function CourseEditor({ documentId }: { documentId: string }) {
     }
   }, [documentId, editor.dirty, editor.document, saveManualEdits, courseId, refreshActivity]);
 
+  // Same shape/reasoning as handleExport above, for the DOCX path
+  // (backend/app/services/docx_service.py) - one real, editable Word document.
+  const handleExportDocx = useCallback(async () => {
+    setExportingDocx(true);
+    setSaveError(null);
+    try {
+      if (editor.dirty && editor.document) {
+        await saveManualEdits(editor.document);
+      }
+      await generateExportedDocx(documentId);
+      const link = document.createElement("a");
+      link.href = exportedDocxDownloadUrl(documentId);
+      link.download = `${(editor.document?.course_title ?? "course")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "")}.docx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      if (courseId) refreshActivity(courseId);
+    } catch (caught) {
+      console.error("DOCX export failed:", caught);
+      setAiError(caught instanceof Error ? caught.message : "DOCX export failed.");
+    } finally {
+      setExportingDocx(false);
+    }
+  }, [documentId, editor.dirty, editor.document, saveManualEdits, courseId, refreshActivity]);
+
   // --- keyboard shortcuts --------------------------------------------------
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -528,10 +559,12 @@ export function CourseEditor({ documentId }: { documentId: string }) {
         onPreview={() => router.push(`/preview/${documentId}`)}
         onExport={handleExport}
         onExportPptx={handleExportPptx}
+        onExportDocx={handleExportDocx}
         onReload={handleReload}
         onSave={handleSave}
         exporting={exporting}
         exportingPptx={exportingPptx}
+        exportingDocx={exportingDocx}
         reloading={reloading}
         saving={saving}
         saveError={saveError}

@@ -207,6 +207,22 @@ export function exportedPptxDownloadUrl(documentId: string): string {
   return apiUrl(`/api/documents/${documentId}/export/pptx/download`);
 }
 
+/** Same request/response shape as generateExportedPdf, for the DOCX export
+ * path (backend/app/services/docx_service.py) - one real, editable Word
+ * document, each block a flowing paragraph/table/image in document order. */
+export function generateExportedDocx(documentId: string): Promise<{ size_bytes: number }> {
+  return request(`/api/documents/${documentId}/export/docx`, {
+    method: "POST",
+    query: { download: false },
+  });
+}
+
+/** Same native-browser-download reasoning as exportedPdfDownloadUrl, for the
+ * already-exported DOCX. */
+export function exportedDocxDownloadUrl(documentId: string): string {
+  return apiUrl(`/api/documents/${documentId}/export/docx/download`);
+}
+
 /** API-relative path for a document-relative asset such as "assets/image_001.png". */
 export function assetPath(documentId: string, path: string | null | undefined): string | null {
   if (!path) return null;

@@ -32,6 +32,7 @@ from app.schemas.document import (
 from app.schemas.patch import AiEditRequest, AiEditResponse
 from app.services.image_service import ImageService
 from app.services.openai_service import AIClient, get_ai_client
+from app.services.docx_service import DocxService
 from app.services.pdf_service import PdfService
 from app.services.pptx_service import PptxService
 from app.services.storage_service import StorageService, get_storage
@@ -91,6 +92,7 @@ class DocumentService:
         self.images = ImageService(self.ai, self.storage, self.settings)
         self.pdf = PdfService(self.storage, self.settings)
         self.pptx = PptxService(self.storage)
+        self.docx = DocxService(self.storage)
 
     # --- persistence: same short-lived-session pattern as CourseService.
     # Each call opens its own session rather than holding one on the instance,
@@ -576,6 +578,11 @@ class DocumentService:
     async def export_pptx(self, document_id: str) -> tuple[Path, CourseDocument]:
         document = await self.load(document_id)
         path = await self.pptx.export_pptx_to_disk(document)
+        return path, document
+
+    async def export_docx(self, document_id: str) -> tuple[Path, CourseDocument]:
+        document = await self.load(document_id)
+        path = await self.docx.export_docx_to_disk(document)
         return path, document
 
 

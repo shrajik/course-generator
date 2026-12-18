@@ -87,6 +87,9 @@ class StorageService:
     def pptx_path(self, course_id: str) -> Path:
         return self.exports_dir(course_id) / "course.pptx"
 
+    def docx_path(self, course_id: str) -> Path:
+        return self.exports_dir(course_id) / "course.docx"
+
     def html_path(self, course_id: str) -> Path:
         return self.exports_dir(course_id) / "course.html"
 
