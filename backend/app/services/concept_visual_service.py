@@ -37,6 +37,27 @@ log = get_logger(__name__)
 _CORRECTION_DRIFT_MIN_LABELS = 2
 _CORRECTION_DRIFT_RATIO_FLOOR = 0.4
 
+# RESTRICTED (client requirement - top-to-bottom flow charts only): a real,
+# confirmed regression on a production course (doc_146aab1ec668) - a
+# previously-withheld concept_experience block, regenerated via the editor's
+# "replace_image" chat with a plain "sequential flowchart" request, came
+# back as this module's own left-to-right numbered-card grid/zigzag look
+# (`_render_process`'s "process"/"sequence"/"pipeline"/"state_machine"
+# family in `concept_experience_renderer.py`) instead of the vertical
+# top-to-bottom flow chart `DiagramService`'s `flow_chart` layout already
+# produces (and was specifically fixed, earlier this same session, to
+# render top-to-bottom). The two renderers are completely separate code
+# paths reached via a different `content["kind"]` - that earlier fix never
+# touched this one, so any content classified as `concept_experience` here
+# kept the old look no matter what. Steered away in both VisualPlanner's own
+# CONCEPT_SYSTEM prompt and the editor-chat prompt (see prompts.py), AND
+# enforced here server-side exactly like DiagramService's own swimlane/
+# radial_flow/radial_mindmap restrictions: if a plan still comes back with
+# one of these four representations regardless, this block is redirected to
+# DiagramService's `flow_chart` layout instead of ever rendering the
+# restricted look.
+_RESTRICTED_SEQUENTIAL_REPRESENTATIONS = {"process", "sequence", "pipeline", "state_machine"}
+
 
 def _spec_labels(spec: DiagramSpec) -> set[str]:
     return {
@@ -164,6 +185,30 @@ class ConceptVisualService:
         )
         return apply_concept_blueprint_defaults(spec)
 
+    async def _redirect_to_flow_chart(
+        self, *, course_id: str, block: Block, template: CourseTemplate, course_title: str, source_excerpt: str,
+    ) -> bool:
+        """See `_RESTRICTED_SEQUENTIAL_REPRESENTATIONS`'s own module-level
+        comment. Local import - `DiagramService` has no reason to import
+        this module back, but importing it at module scope here would add
+        an easily-forgotten direction to that invariant for a cross-service
+        hop only this one restriction needs."""
+        from app.services.diagram_service import DiagramService
+
+        block.content["kind"] = "diagram"
+        block.content["diagram_kind"] = "flow_chart"
+        # The concept_experience spec shape (`steps`/`concept_states`) has no
+        # meaning to DiagramService's own `nodes`/`edges` schema - leaving it
+        # would only risk a wasted, silently-caught validation attempt there
+        # (see DiagramService.generate_for_block's own `raw_existing_spec`
+        # handling), never a correct reuse.
+        block.content.pop("spec", None)
+        diagrams = DiagramService(ai=self.ai, storage=self.storage, settings=self.settings, memory=self.memory)
+        return await diagrams.generate_for_block(
+            course_id=course_id, block=block, template=template, course_title=course_title,
+            source_excerpt=source_excerpt,
+        )
+
     async def generate_for_block(
         self,
         *,
@@ -210,6 +255,17 @@ class ConceptVisualService:
                 block.id, spec.concept, len(spec.entities), len(spec.steps), len(spec.concept_states),
             )
             return False
+
+        if spec.representation in _RESTRICTED_SEQUENTIAL_REPRESENTATIONS:
+            log.info(
+                "Concept visual spec for %s chose restricted representation %r - redirecting to "
+                "DiagramService's flow_chart layout instead",
+                block.id, spec.representation,
+            )
+            return await self._redirect_to_flow_chart(
+                course_id=course_id, block=block, template=template, course_title=course_title,
+                source_excerpt=source_excerpt,
+            )
 
         result = await self._check(spec, source_excerpt=source_excerpt)
         if not result.passed:
@@ -278,6 +334,19 @@ class ConceptVisualService:
                 "asset_id": relative.rsplit("/", 1)[-1],
                 "generated": True,
                 "error": None,
+                # Universal fix mirrored from DiagramService.generate_for_
+                # block's identical, already-confirmed bug (doc_81d0b1d44cae):
+                # a block withheld on an earlier attempt
+                # (`omitted_after_qa_failure: true`, no `path`) that later
+                # regenerates cleanly here kept that stale `true` forever -
+                # this success path never reset it. The compact placeholder
+                # never actually reappeared (`image_generation_failed()`
+                # also checks `path` itself), but the raw field stayed a
+                # live lie - a real visual shipped while its own content
+                # still claimed "withheld", which is also what quality_
+                # framework reads to flag a block as an unresolved blocker,
+                # confirmed on a real regenerated concept_experience block.
+                "omitted_after_qa_failure": False,
                 "width": width,
                 "height": height,
                 # The structured spec this rendering came from - kept (not

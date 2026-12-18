@@ -3178,6 +3178,70 @@ class TestImageServiceWiring:
         assert block.content["kind"] == "concept_experience"
         assert not block.content["path"].endswith(".html")
 
+    async def test_a_successful_regeneration_clears_a_stale_omitted_after_qa_failure_flag(self, service):
+        """Mirrors DiagramService.generate_for_block's identical, already-fixed bug
+        (doc_81d0b1d44cae): a block withheld on an earlier failed attempt carries
+        `omitted_after_qa_failure: True` forever unless the success path explicitly
+        clears it. Confirmed on a real regenerated concept_experience block in
+        production (doc_146aab1ec668, block_53fa8f09d613) - `generated: True` with a
+        real, valid `path`, yet still flagged as an unresolved QA blocker."""
+        service.settings.enable_concept_experience_visuals = True
+        try:
+            template = load_template("technical")
+            block = _concept_block(omitted_after_qa_failure=True, error="earlier failure")
+            ok = await service.images.generate_for_block(
+                course_id="course_concept_stale_flag", block=block, template=template, course_title="Java Basics",
+            )
+            assert ok is True
+            assert block.content["generated"] is True
+            assert block.content["omitted_after_qa_failure"] is False
+            assert block.content["error"] is None
+        finally:
+            service.settings.enable_concept_experience_visuals = False
+
+    @pytest.mark.parametrize("representation", ["process", "sequence", "pipeline", "state_machine"])
+    async def test_a_restricted_sequential_representation_is_redirected_to_a_flow_chart_diagram(
+        self, service, monkeypatch, representation,
+    ):
+        """Client requirement (real, confirmed regression on doc_146aab1ec668):
+        top-to-bottom flow charts only. `process`/`sequence`/`pipeline`/
+        `state_machine` are concept_experience's own left-to-right numbered
+        step-card/zigzag look (`_render_process` in
+        concept_experience_renderer.py) - a completely different renderer
+        from DiagramService's `flow_chart` layout, which this same session
+        already fixed to render top-to-bottom. Restricted exactly like
+        DiagramService's own swimlane/radial_flow/radial_mindmap
+        restrictions: whatever VisualPlanner plans, this must redirect to
+        DiagramService's flow_chart instead of ever rendering the
+        restricted look."""
+
+        async def fake_plan(self, **kwargs):
+            return DiagramSpec(
+                kind="concept_experience", representation=representation,
+                concept="federation_flow", title="Federation flow",
+                steps=[
+                    VisualStep(id="s1", label="User", order=0),
+                    VisualStep(id="s2", label="IdP", order=1),
+                    VisualStep(id="s3", label="AWS STS", order=2),
+                ],
+            )
+
+        monkeypatch.setattr(VisualPlanner, "plan", fake_plan)
+        service.settings.enable_concept_experience_visuals = True
+        try:
+            template = load_template("technical")
+            block = _concept_block()
+            ok = await service.images.generate_for_block(
+                course_id="course_concept_redirect", block=block, template=template, course_title="Java Basics",
+            )
+            assert ok is True
+            assert block.content["kind"] == "diagram"
+            assert block.content["diagram_kind"] == "flow_chart"
+            assert block.content["generated"] is True
+            assert not block.content["path"].endswith(".html")
+        finally:
+            service.settings.enable_concept_experience_visuals = False
+
 
 # ---------------------------------------------------------------------------
 # "comparison" / "timeline" / "before_after" - three more dedicated

@@ -3212,6 +3212,103 @@ async def test_replace_image_on_a_diagram_feeds_its_existing_spec_back_in_as_cor
     assert captured.get("existing_outline") == diagram_outline(original_spec)
 
 
+async def test_a_same_kind_correction_pins_and_trims_even_the_first_call(service, monkeypatch):
+    """Latency fix (real, confirmed client complaint: regenerating a diagram
+    took 4-5 minutes) - a `replace_image` CORRECTION (existing_outline
+    present, `diagram_kind` matching that outline's own kind - the model is
+    not being asked to reclassify anything) must pin+trim this module's
+    OWN first `_request_spec` call, not just its retries, cutting the
+    ~15.7k-token DIAGRAM_SYSTEM prompt down to a few thousand for this
+    common case. See `can_pin_first_call` in generate_for_block."""
+    template = load_template("technical")
+    original_spec = DiagramSpec(
+        kind="flow_chart",
+        nodes=[
+            DiagramNode(id="a", label="Start"),
+            DiagramNode(id="b", label="Process"),
+            DiagramNode(id="c", label="End"),
+        ],
+        edges=[
+            DiagramEdge(source="a", target="b"),
+            DiagramEdge(source="b", target="c"),
+        ],
+    )
+    block = _diagram_block(
+        diagram_kind="flow_chart",
+        prompt="Fix the overlapping arrow near the end",
+        spec=original_spec.model_dump(mode="json"),
+    )
+
+    captured: dict = {}
+
+    async def fake_request_spec(self, *, pin_kind, **kwargs):
+        captured["pin_kind"] = pin_kind
+        return original_spec
+
+    monkeypatch.setattr(DiagramService, "_request_spec", fake_request_spec)
+
+    ok = await service.images.diagrams.generate_for_block(
+        course_id="course_pin_first_call", block=block, template=template, course_title="Test Course"
+    )
+
+    assert ok is True
+    assert captured["pin_kind"] is True
+
+
+async def test_a_reclassification_or_restricted_kind_hint_keeps_the_first_call_untrimmed(
+    service, monkeypatch,
+):
+    """The safety net `can_pin_first_call` must never remove: when
+    `diagram_kind` disagrees with the existing outline's own kind (a
+    genuine reclassification request) or names a restricted kind, the
+    model still gets the full, untrimmed prompt and full freedom to pick
+    whatever kind the content actually needs - pinning here would silently
+    force the model into (or confusingly describe-then-forbid) a kind
+    without ever giving it the classification guidance to disagree."""
+    template = load_template("technical")
+    original_spec = DiagramSpec(
+        kind="flow_chart",
+        nodes=[DiagramNode(id="a", label="Start"), DiagramNode(id="b", label="End")],
+        edges=[DiagramEdge(source="a", target="b")],
+    )
+
+    # Only the FIRST call's `pin_kind` matters here - the mock below always
+    # returns `original_spec` (kind="flow_chart") regardless of `kind_hint`,
+    # so a `kind_hint` that genuinely disagrees (e.g. "hierarchy") legitimately
+    # triggers this module's OWN, separate `needs_kind_correction` retry
+    # (itself pinned) right after - capturing every call would overwrite the
+    # first call's value with that unrelated retry's.
+    calls: list[bool] = []
+
+    async def fake_request_spec(self, *, pin_kind, **kwargs):
+        calls.append(pin_kind)
+        return original_spec
+
+    monkeypatch.setattr(DiagramService, "_request_spec", fake_request_spec)
+
+    # Reclassification: diagram_kind doesn't match the existing outline's kind.
+    reclass_block = _diagram_block(
+        diagram_kind="hierarchy", spec=original_spec.model_dump(mode="json"),
+    )
+    ok = await service.images.diagrams.generate_for_block(
+        course_id="course_reclassify", block=reclass_block, template=template, course_title="Test Course",
+    )
+    assert ok is True
+    assert calls[0] is False
+
+    # Restricted kind: even though it matches the existing outline's own kind.
+    calls.clear()
+    restricted_spec = original_spec.model_copy(update={"kind": "radial_mindmap"})
+    restricted_block = _diagram_block(
+        diagram_kind="radial_mindmap", spec=restricted_spec.model_dump(mode="json"),
+    )
+    ok = await service.images.diagrams.generate_for_block(
+        course_id="course_restricted_pin", block=restricted_block, template=template, course_title="Test Course",
+    )
+    assert ok is True
+    assert calls[0] is False
+
+
 async def test_a_correction_that_discards_most_original_labels_is_flagged_as_drift(service, monkeypatch):
     """Phase 3 quality-verification step (deterministic, zero extra AI
     calls): when a replace_image correction's regenerated spec keeps very

@@ -15,7 +15,7 @@ import pytest
 
 from app.api.course_authorization import check_document_owner_for_pptx_export, user_can_export_pdf
 from app.schemas.blocks import BlockType
-from app.schemas.document import Block, BlockLayout, CourseDocument, Page
+from app.schemas.document import Block, BlockLayout, BlockStyle, CourseDocument, Page
 from app.services.pptx_service import PptxService
 from app.course.templates.registry import load_template
 from tests.test_pdf import _document_with_every_block_type
@@ -459,6 +459,101 @@ def test_slide_size_follows_the_common_page_size_not_a_rare_overflow_page():
             assert shape.left + shape.width <= prs.slide_width + 100
 
 
+def test_svg_native_size_reads_the_root_elements_own_dimensions():
+    """Unit coverage for `_svg_native_size`'s parsing - it must read the
+    root `<svg>` tag's own width/height, never a nested child element's
+    (e.g. a `<rect width="...">` inside the diagram), and fall back to the
+    viewBox when no explicit width/height attribute is present."""
+    from app.services.pptx_service import _svg_native_size
+
+    svg_with_dims = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="880" height="1604" '
+        'viewBox="0 0 880 1604"><rect width="50" height="50"/></svg>'
+    )
+    assert _svg_native_size(svg_with_dims) == (880.0, 1604.0)
+
+    svg_viewbox_only = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"></svg>'
+    assert _svg_native_size(svg_viewbox_only) == (400.0, 300.0)
+
+    assert _svg_native_size("<p>not an svg</p>") is None
+
+
+def test_rasterised_svg_is_scaled_to_fit_its_box_not_clipped_to_it():
+    """Root-cause regression for a real, confirmed bug: an image block's
+    `block.layout.width/height` is a box sized by the document's layout
+    engine, independently of the diagram's own real rendered canvas size -
+    the two can genuinely disagree (confirmed on a real production
+    diagram: a 666x954px layout box holding an 880x1604px SVG). This used
+    to force the Chromium viewport to the stale box size while the
+    embedded `<svg>` kept its own, larger width/height attributes -
+    silently clipping whatever part of the diagram fell outside that
+    viewport, which is exactly what a user saw as a diagram "cut off" on
+    its right/bottom edge in a real exported deck.
+
+    `_rasterize_svg` must instead scale the diagram to fit WITHIN the box
+    (preserving its aspect ratio, like html_renderer.py's own PDF path
+    already does via `img.figure`'s `max-width/max-height` CSS), returning
+    its real, uncut rendered size - here, height is the binding dimension
+    (954/1604 < 666/880), so the real width must come out smaller than the
+    666px box, not stretched/clipped to fill it."""
+    import tempfile
+    from pathlib import Path
+
+    from PIL import Image
+
+    svg_markup = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="880" height="1604" '
+        'viewBox="0 0 880 1604"><rect width="880" height="1604" fill="#eee"/>'
+        '<circle cx="860" cy="1580" r="15" fill="red"/></svg>'
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        svg_path = Path(tmp_dir) / "diagram.svg"
+        svg_path.write_text(svg_markup, encoding="utf-8")
+        png_bytes, actual_w, actual_h = _run(PptxService()._rasterize_svg(svg_path, 666.0, 954.0))
+
+    expected_scale = 954.0 / 1604.0
+    expected_w = round(880.0 * expected_scale)
+    assert abs(actual_w - expected_w) <= 1
+    assert abs(actual_h - 954.0) <= 1
+    # The old, buggy behaviour always returned exactly the stale box size
+    # (666x954) regardless of the SVG's real aspect ratio - asserting the
+    # width came out smaller than the box proves this is no longer so.
+    assert actual_w < 666.0
+
+    with Image.open(BytesIO(png_bytes)) as rendered:
+        assert abs(rendered.width - actual_w) <= 1
+        assert abs(rendered.height - actual_h) <= 1
+
+
+def test_style_font_size_is_converted_from_css_px_to_real_points():
+    """Root-cause regression for a real, confirmed bug: `block.style.font_size`
+    is stored in CSS pixels at 96dpi (the same convention html_renderer.py's
+    own `font-size:{...}px` rule uses - see schemas/document.py's
+    PAGE_WIDTH comment) - but this export used to pass it straight into
+    `Pt(...)` as if it were already in points, inflating every explicitly-
+    styled font by 1/0.75 = 1.333x. That is large enough that text no
+    longer fit the box height the layout engine computed for it, so it
+    visibly overflowed into the next block - confirmed on a real production
+    document's title page. 42px must render as 31.5pt, not 42pt."""
+    block = Block(
+        type=BlockType.PARAGRAPH,
+        content={"text": "Hello"},
+        style=BlockStyle(font_size=42.0),
+    )
+    document = CourseDocument(
+        document_id="doc_fs", course_id="crs_fs", course_title="Font Size Test",
+        template_id="technical_v1",
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=[block])],
+    )
+    data = _run(PptxService().export_pptx(document))
+    from pptx import Presentation
+
+    prs = Presentation(BytesIO(data))
+    shape = next(iter(prs.slides[0].shapes))
+    run = shape.text_frame.paragraphs[0].runs[0]
+    assert abs(run.font.size.pt - 31.5) < 0.01
+
+
 def test_line_height_letter_spacing_and_border_radius_are_actually_applied():
     """Verified against the real generated XML/properties, not just 'it did
     not crash' - line_spacing and the OOXML `spc` run attribute must carry
@@ -486,7 +581,9 @@ def test_line_height_letter_spacing_and_border_radius_are_actually_applied():
     assert para.line_spacing == 1.8
     run = para.runs[0]
     spc = run._r.get_or_add_rPr().get("spc")
-    assert spc == str(int(round(2.5 * 100)))
+    # letter_spacing is stored in CSS px (96dpi), same as every other
+    # BlockStyle size field - 2.5px is 1.875pt (x0.75), not 2.5pt.
+    assert spc == str(int(round(2.5 * 0.75 * 100)))
 
 
 @pytest.mark.parametrize(

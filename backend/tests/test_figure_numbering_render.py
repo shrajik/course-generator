@@ -106,7 +106,7 @@ def _pptx_caption_text(data: bytes) -> str:
 
 
 def test_pptx_export_bolds_the_figure_label_and_appends_the_caption(monkeypatch):
-    monkeypatch.setattr(PptxService, "_image_bytes_for", lambda *a, **k: _async_result(_TINY_PNG))
+    monkeypatch.setattr(PptxService, "_image_bytes_for", lambda *a, **k: _async_result((_TINY_PNG, 100.0, 100.0)))
     document = _document([_image_block("b1", figure_number="1.1", caption="A transformer schematic")])
     data = _run(PptxService().export_pptx(document))
     all_text = _pptx_caption_text(data)
@@ -124,14 +124,14 @@ def test_pptx_export_bolds_the_figure_label_and_appends_the_caption(monkeypatch)
 
 
 def test_pptx_export_shows_a_bare_figure_label_when_there_is_no_caption(monkeypatch):
-    monkeypatch.setattr(PptxService, "_image_bytes_for", lambda *a, **k: _async_result(_TINY_PNG))
+    monkeypatch.setattr(PptxService, "_image_bytes_for", lambda *a, **k: _async_result((_TINY_PNG, 100.0, 100.0)))
     document = _document([_image_block("b1", figure_number="3", caption="")])
     data = _run(PptxService().export_pptx(document))
     assert "Figure 3" in _pptx_caption_text(data)
 
 
 def test_pptx_export_omits_the_caption_textbox_entirely_when_there_is_neither(monkeypatch):
-    monkeypatch.setattr(PptxService, "_image_bytes_for", lambda *a, **k: _async_result(_TINY_PNG))
+    monkeypatch.setattr(PptxService, "_image_bytes_for", lambda *a, **k: _async_result((_TINY_PNG, 100.0, 100.0)))
     document = _document([_image_block("b1", figure_number=None, caption="")])
     data = _run(PptxService().export_pptx(document))
     assert "Figure" not in _pptx_caption_text(data)

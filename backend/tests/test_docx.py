@@ -13,7 +13,7 @@ from io import BytesIO
 
 from app.api.course_authorization import check_document_owner_for_docx_export, user_can_export_pdf
 from app.schemas.blocks import BlockType
-from app.schemas.document import Block, BlockLayout, CourseDocument, Page
+from app.schemas.document import Block, BlockLayout, BlockStyle, CourseDocument, Page
 from app.services.docx_service import DocxService
 from app.course.templates.registry import load_template
 from tests.test_pdf import _document_with_every_block_type
@@ -132,6 +132,30 @@ def test_unordered_list_block_uses_the_real_list_bullet_style():
     texts = [p.text for p in list_paragraphs]
     assert "Alpha" in texts
     assert "Beta" in texts
+
+
+def test_style_font_size_is_converted_from_css_px_to_real_points():
+    """Root-cause regression mirrored from test_pptx.py's identical bug:
+    `block.style.font_size` is stored in CSS pixels at 96dpi, but this
+    export used to pass it straight into `Pt(...)` as if it were already
+    in points, inflating every explicitly-styled font by 1/0.75 = 1.333x.
+    42px must render as 31.5pt, not 42pt."""
+    block = Block(
+        type=BlockType.PARAGRAPH,
+        content={"text": "Hello"},
+        style=BlockStyle(font_size=42.0),
+    )
+    document = CourseDocument(
+        document_id="doc_fs", course_id="crs_fs", course_title="Font Size Test",
+        template_id="technical_v1",
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=[block])],
+    )
+    data = _run(DocxService().export_docx(document))
+    from docx import Document as WordDocument
+
+    doc = WordDocument(BytesIO(data))
+    run = doc.paragraphs[0].runs[0]
+    assert abs(run.font.size.pt - 31.5) < 0.01
 
 
 def test_jargon_tags_are_stripped_like_the_pdf_path_already_does():
@@ -302,6 +326,59 @@ def test_an_ungenerated_image_block_renders_a_placeholder_not_a_crash():
     )
     data = _run(DocxService().export_docx(document))
     assert len(data) > 0
+
+
+def test_svg_native_size_reads_the_root_elements_own_dimensions():
+    """Mirrors test_pptx.py's identical unit test - `_svg_native_size` must
+    read the root `<svg>` tag's own width/height, never a nested child
+    element's, and fall back to the viewBox when no explicit width/height
+    attribute is present."""
+    from app.services.docx_service import _svg_native_size
+
+    svg_with_dims = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="880" height="1604" '
+        'viewBox="0 0 880 1604"><rect width="50" height="50"/></svg>'
+    )
+    assert _svg_native_size(svg_with_dims) == (880.0, 1604.0)
+
+    svg_viewbox_only = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"></svg>'
+    assert _svg_native_size(svg_viewbox_only) == (400.0, 300.0)
+
+    assert _svg_native_size("<p>not an svg</p>") is None
+
+
+def test_rasterised_svg_is_scaled_to_fit_its_box_not_clipped_to_it():
+    """Root-cause regression mirrored from test_pptx.py's identical bug: a
+    diagram's own real SVG canvas size (e.g. 880x1604) is not guaranteed to
+    match the image block's `block.layout.width/height` (e.g. 666x954) - a
+    real production document had exactly this mismatch, and the old
+    `_rasterize_svg` forced the Chromium viewport to the stale box size
+    while the embedded `<svg>` kept its own, larger attributes, silently
+    clipping the diagram. Must now scale to fit within the box instead."""
+    import tempfile
+    from pathlib import Path
+
+    from PIL import Image
+
+    svg_markup = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="880" height="1604" '
+        'viewBox="0 0 880 1604"><rect width="880" height="1604" fill="#eee"/>'
+        '<circle cx="860" cy="1580" r="15" fill="red"/></svg>'
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        svg_path = Path(tmp_dir) / "diagram.svg"
+        svg_path.write_text(svg_markup, encoding="utf-8")
+        png_bytes, actual_w, actual_h = _run(DocxService()._rasterize_svg(svg_path, 666.0, 954.0))
+
+    expected_scale = 954.0 / 1604.0
+    expected_w = round(880.0 * expected_scale)
+    assert abs(actual_w - expected_w) <= 1
+    assert abs(actual_h - 954.0) <= 1
+    assert actual_w < 666.0
+
+    with Image.open(BytesIO(png_bytes)) as rendered:
+        assert abs(rendered.width - actual_w) <= 1
+        assert abs(rendered.height - actual_h) <= 1
 
 
 def test_section_intro_image_and_its_paragraph_can_never_overlap():

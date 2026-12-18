@@ -103,6 +103,63 @@ def _emu(px: float) -> Emu:
     return Emu(int(round(px * PX_TO_EMU)))
 
 
+_SVG_ROOT_TAG_RE = re.compile(r"<svg\b[^>]*>", re.IGNORECASE)
+_SVG_DIM_ATTR_RE = re.compile(r'\b(width|height)\s*=\s*["\']?([\d.]+)')
+_SVG_VIEWBOX_RE = re.compile(r'viewBox\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+
+
+def _svg_native_size(svg_markup: str) -> tuple[float, float] | None:
+    """Mirrors pptx_service.py's identical helper - the root `<svg>`
+    element's own intrinsic width/height (falling back to its viewBox),
+    which is not guaranteed to match `block.layout.width/height` for that
+    image block (see `_rasterize_svg`'s own docstring)."""
+    match = _SVG_ROOT_TAG_RE.search(svg_markup)
+    if not match:
+        return None
+    root_tag = match.group(0)
+    dims = dict(_SVG_DIM_ATTR_RE.findall(root_tag))
+    if "width" in dims and "height" in dims:
+        try:
+            return float(dims["width"]), float(dims["height"])
+        except ValueError:
+            pass
+    view_box = _SVG_VIEWBOX_RE.search(root_tag)
+    if view_box:
+        parts = view_box.group(1).replace(",", " ").split()
+        if len(parts) == 4:
+            try:
+                return float(parts[2]), float(parts[3])
+            except ValueError:
+                pass
+    return None
+
+
+def _pt_from_css_px(px: float) -> float:
+    """Every `BlockStyle.font_size` is stored in CSS pixels at 96dpi - the
+    same convention html_renderer.py's own `font-size:{...}px` rule uses
+    (see schemas/document.py's PAGE_WIDTH comment) - but python-docx's
+    `Pt()` expects real typographic points; 1px at 96dpi is 0.75pt.
+
+    Root-cause fix mirrored from pptx_service.py's identical bug: every
+    call site below used to pass `style.font_size` straight into `Pt(...)`
+    as if it were already in points, inflating every explicitly-styled
+    font by 1/0.75 = 1.333x. An inline `<size pt="N">` richtext override
+    (see `app.render.richtext`) is a *different*, already-correct
+    convention - its own `pt="..."` attribute name says so - so `fmt.size`
+    must never be passed through this conversion, only `style.font_size`
+    itself and defaults derived from it."""
+    return px * 0.75
+
+
+def _effective_pt_size(font_size_px: float | None, fallback_pt: float) -> float:
+    """`block.style.font_size or 12.0`-shaped expressions throughout this
+    module build a derived override size from whichever of the two is set
+    - `style.font_size` (CSS px) or a literal pt fallback chosen for when
+    there is no explicit style. Converts only the former, leaving an
+    already-correct pt literal fallback untouched."""
+    return _pt_from_css_px(font_size_px) if font_size_px else fallback_pt
+
+
 def _hex_to_rgb(value: str | None, default: str = _DEFAULT_TEXT_COLOR) -> RGBColor:
     raw = (value or default).lstrip("#")
     if len(raw) != 6:
@@ -217,7 +274,21 @@ class DocxService:
     # --- asset handling (deliberate copy of PptxService's own - see module
     # docstring) -------------------------------------------------------------
 
-    async def _rasterize_svg(self, svg_path: Path, width_px: float, height_px: float) -> bytes:
+    async def _rasterize_svg(self, svg_path: Path, width_px: float, height_px: float) -> tuple[bytes, float, float]:
+        """Root-cause fix mirrored from pptx_service.py's identical bug:
+        `width_px`/`height_px` (from `block.layout`) are not guaranteed to
+        match the SVG's own real canvas size (confirmed on a real
+        production diagram: a 666x954px layout box holding an 880x1604px
+        SVG). This used to force the Chromium viewport to the stale
+        `width_px`x`height_px` while the embedded `<svg>` kept its own,
+        different `width`/`height` attributes - clipping whatever part of
+        the diagram fell outside that viewport. Now scaled to fit within
+        the box, preserving aspect ratio (same `img.figure` CSS trick
+        html_renderer.py's PDF path already uses), with the real rendered
+        size returned alongside the bytes - though `_add_image_block`
+        places the picture at `block.layout.width` with auto height either
+        way, since python-docx derives a correct, undistorted height from
+        an aspect-ratio-correct image regardless of its raw pixel size."""
         try:
             from playwright.async_api import async_playwright
         except ImportError as exc:  # pragma: no cover
@@ -226,11 +297,18 @@ class DocxService:
             ) from exc
 
         svg_markup = svg_path.read_text(encoding="utf-8")
-        width = max(1, int(round(width_px)))
-        height = max(1, int(round(height_px)))
+        native = _svg_native_size(svg_markup)
+        if native and native[0] > 0 and native[1] > 0:
+            scale = min(width_px / native[0], height_px / native[1])
+            render_w, render_h = native[0] * scale, native[1] * scale
+        else:
+            render_w, render_h = width_px, height_px
+        width = max(1, int(round(render_w)))
+        height = max(1, int(round(render_h)))
         html = (
             "<!doctype html><html><head><style>"
             f"html,body{{margin:0;padding:0;width:{width}px;height:{height}px;background:transparent;}}"
+            "svg{display:block;width:100%;height:100%;}"
             "</style></head><body>" + svg_markup + "</body></html>"
         )
 
@@ -244,7 +322,8 @@ class DocxService:
             try:
                 page = await browser.new_page(viewport={"width": width, "height": height})
                 await page.set_content(html, wait_until="load")
-                return await page.screenshot(type="png", omit_background=True)
+                png = await page.screenshot(type="png", omit_background=True)
+                return png, float(width), float(height)
             finally:
                 await browser.close()
 
@@ -358,7 +437,8 @@ html,body{{margin:0;padding:0;background:transparent;}}
             return None
         if abs_path.suffix.lower() == ".svg":
             try:
-                return await self._rasterize_svg(abs_path, width_px, height_px)
+                png, _actual_w, _actual_h = await self._rasterize_svg(abs_path, width_px, height_px)
+                return png
             except Exception as exc:  # noqa: BLE001 - never fail the whole export over one asset
                 log.warning("Could not rasterise %s for DOCX export: %s", abs_path, exc)
                 return None
@@ -415,7 +495,9 @@ html,body{{margin:0;padding:0;background:transparent;}}
                 para,
                 prefixed,
                 base_font_name=font_name,
-                base_size=overrides.get("size", style.font_size or default_size),
+                base_size=overrides.get(
+                    "size", _pt_from_css_px(style.font_size) if style.font_size else default_size
+                ),
                 base_bold=overrides.get("bold", default_bold or bool(style.font_weight and style.font_weight >= 600)),
                 base_italic=overrides.get("italic", bool(style.italic)),
                 base_color=overrides.get("color", color),
@@ -494,7 +576,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
             paras = [(content.get("text", ""), {"italic": True})]
             attribution = content.get("attribution")
             if attribution:
-                paras.append((f"— {attribution}", {"italic": True, "size": (block.style.font_size or 12.0) * 0.9}))
+                paras.append((f"— {attribution}", {"italic": True, "size": _effective_pt_size(block.style.font_size, 12.0) * 0.9}))
             await self._add_paragraphs(doc, block, paras)
 
         elif btype == BlockType.CALLOUT:
@@ -516,7 +598,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
             title = content.get("title", "")
             items = content.get("items", [])
             if title:
-                await self._add_paragraphs(doc, block, [(title, {"bold": True, "size": (block.style.font_size or 12.0) + 1})])
+                await self._add_paragraphs(doc, block, [(title, {"bold": True, "size": _effective_pt_size(block.style.font_size, 12.0) + 1})])
             if content.get("intro"):
                 await self._add_paragraphs(doc, block, [(content["intro"], {})])
             style_name = "List Number" if content.get("ordered") else "List Bullet"
@@ -525,7 +607,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
                 _apply_richtext_runs(
                     para, item,
                     base_font_name=block.style.font_family or _DEFAULT_FONT,
-                    base_size=block.style.font_size or 12.0,
+                    base_size=_effective_pt_size(block.style.font_size, 12.0),
                     base_bold=False, base_italic=False,
                     base_color=_hex_to_rgb(block.style.color),
                 )

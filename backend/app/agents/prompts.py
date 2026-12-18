@@ -2175,15 +2175,23 @@ Rules:
   cloud/DevOps/cybersecurity/AI-ML/data-engineering/Git/software-engineering
   topic centered on one nameable technical concept with real internal
   structure (a class and its objects, a data structure, a protocol
-  handshake, a pipeline, a state machine, a SQL JOIN)? If yes, set `kind` to
-  "concept_experience" and leave `diagram_kind` blank - this is the right
-  choice for that content, not a fallback, including for a technical
-  SEQUENCE (concept_experience's "process"/"sequence"/"pipeline" numbered
-  step-card look is the right, approved look for a technical procedure).
-  The one exception is a REPEATING sequence (the last step feeds back into
-  the first): never set `representation: "cycle"` on a concept_experience
-  (no good renderer for it - a real, confirmed complaint about its
-  circular icon-card look) - give that `kind: "diagram"` with
+  handshake, a SQL JOIN)? If yes, set `kind` to "concept_experience" and
+  leave `diagram_kind` blank - this is the right choice for that content,
+  not a fallback.
+  Two exceptions, both RESTRICTED from concept_experience (client
+  requirement - top-to-bottom flow charts only, a real, confirmed
+  regression where this card-grid look reappeared on a diagram that had
+  already been fixed to the vertical layout below): a SEQUENCE/PROCESS/
+  PIPELINE/STATE MACHINE (a protocol handshake, a pipeline, a state
+  machine, any ordered or staged technical procedure) never gets `kind:
+  "concept_experience"` with `representation: "process"/"sequence"/
+  "pipeline"/"state_machine"` (its left-to-right numbered step-card/zigzag
+  look) - give it `kind: "diagram"` with `diagram_kind: "flow_chart"`
+  instead, the plain top-to-bottom textbook flow chart. A REPEATING
+  sequence (the last step feeds back into the first) never sets
+  `representation: "cycle"` on a concept_experience either (no good
+  renderer for it - a real, confirmed complaint about its circular
+  icon-card look) - give that `kind: "diagram"` with
   `diagram_kind: "cycle"` instead, the plain textbook ring diagram. Otherwise set `kind` to
   "diagram" for a flow chart, process, hierarchy, comparison, concept
   map/labelled relationship diagram or SmartArt-style list (rendered from

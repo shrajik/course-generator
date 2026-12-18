@@ -96,6 +96,80 @@ _CODE_CARD_FILL = "272B33"
 _CODE_CARD_TEXT = "E8E8E8"
 
 
+_SVG_ROOT_TAG_RE = re.compile(r"<svg\b[^>]*>", re.IGNORECASE)
+_SVG_DIM_ATTR_RE = re.compile(r'\b(width|height)\s*=\s*["\']?([\d.]+)')
+_SVG_VIEWBOX_RE = re.compile(r'viewBox\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+
+
+def _svg_native_size(svg_markup: str) -> tuple[float, float] | None:
+    """The root `<svg>` element's own intrinsic width/height (falling back
+    to its viewBox) - the diagram/figure's REAL aspect ratio, as generated
+    by diagram_renderer.py, which is not guaranteed to match the Course
+    Document's own `block.layout.width/height` for that image block (that
+    figure is sized by a separate, earlier layout estimate - see
+    `_rasterize_svg`'s own docstring for why the two can genuinely
+    disagree). Returns None if neither is present/parseable, so the caller
+    can fall back to its old behaviour rather than crash."""
+    match = _SVG_ROOT_TAG_RE.search(svg_markup)
+    if not match:
+        return None
+    root_tag = match.group(0)
+    dims = dict(_SVG_DIM_ATTR_RE.findall(root_tag))
+    if "width" in dims and "height" in dims:
+        try:
+            return float(dims["width"]), float(dims["height"])
+        except ValueError:
+            pass
+    view_box = _SVG_VIEWBOX_RE.search(root_tag)
+    if view_box:
+        parts = view_box.group(1).replace(",", " ").split()
+        if len(parts) == 4:
+            try:
+                return float(parts[2]), float(parts[3])
+            except ValueError:
+                pass
+    return None
+
+
+def _pt_from_css_px(px: float) -> float:
+    """Every `BlockStyle` size field (`font_size`, `letter_spacing`) is
+    stored in CSS pixels at 96dpi - the same convention html_renderer.py's
+    own `font-size:{...}px`/`letter-spacing:{...}px` rules use (see
+    schemas/document.py's PAGE_WIDTH comment, which anchors the whole
+    document to that same 96dpi canvas). `Pt()` and OOXML's `spc` attribute
+    both expect real typographic points, not pixels - 1px at 96dpi is
+    0.75pt.
+
+    Root-cause fix for a real, confirmed bug: every call site below used to
+    pass `style.font_size`/`style.letter_spacing` straight into `Pt(...)`
+    as if it were already in points, inflating every explicitly-styled
+    font (and spacing) by 1/0.75 = 1.333x. That is large enough that normal
+    body text no longer fit the box height the layout engine computed for
+    it at its real (smaller) size, so it visibly overflowed into the next
+    block - confirmed against a real production document's title page,
+    where several text boxes with no vertical gap between their nominal
+    positions still overlapped on screen because of this.
+
+    Note: an inline `<size pt="N">` richtext override (see
+    `app.render.richtext`) is a *different*, already-correct convention -
+    its own `pt="..."` attribute name says so, and html_renderer.py already
+    renders it as `font-size:{pt}pt` for the PDF path - so `fmt.size` must
+    never be passed through this conversion, only `style.font_size` itself
+    and defaults derived from it."""
+    return px * 0.75
+
+
+def _effective_pt_size(font_size_px: float | None, fallback_pt: float) -> float:
+    """`block.style.font_size or 16.0`-shaped expressions throughout this
+    module build a derived override size (e.g. an attribution line at 0.85x
+    the body text, a card title a couple of points larger) from whichever
+    of the two is set - `style.font_size` (CSS px) or a literal pt fallback
+    chosen for when there is no explicit style. Converts only the former,
+    exactly like `_pt_from_css_px`, while leaving an already-correct pt
+    literal fallback untouched."""
+    return _pt_from_css_px(font_size_px) if font_size_px else fallback_pt
+
+
 def _set_letter_spacing(run, points: float) -> None:
     """`letter_spacing` has no python-pptx property - OOXML exposes it as the
     `spc` attribute (hundredths of a point) on a run's `<a:rPr>`, so this sets
@@ -243,10 +317,30 @@ class PptxService:
 
     # --- asset handling -----------------------------------------------------
 
-    async def _rasterize_svg(self, svg_path: Path, width_px: float, height_px: float) -> bytes:
-        """Renders an SVG asset to PNG bytes at the given pixel size via a
-        headless Chromium page - reuses the same Playwright dependency the
-        PDF path already requires, rather than adding a new SVG library."""
+    async def _rasterize_svg(self, svg_path: Path, width_px: float, height_px: float) -> tuple[bytes, float, float]:
+        """Renders an SVG asset to PNG bytes via a headless Chromium page -
+        reuses the same Playwright dependency the PDF path already
+        requires, rather than adding a new SVG library.
+
+        Root-cause fix for a real, confirmed bug: `width_px`/`height_px`
+        come from the image block's `block.layout` - a box sized by the
+        document's layout engine, independently of the diagram's own real
+        rendered canvas size. The two can genuinely disagree (confirmed on
+        a real production diagram: a 666x954px layout box holding an
+        880x1604px SVG). This used to force the Chromium viewport AND the
+        page body to exactly `width_px`x`height_px` while leaving the
+        embedded `<svg>` tag's own, different `width`/`height` attributes
+        untouched - the SVG does not shrink to fit an HTML body that
+        merely surrounds it, so whatever portion of the diagram fell
+        outside the forced viewport was silently clipped by the
+        screenshot. The PDF path never has this problem: its `img.figure`
+        CSS (`max-width:100%;max-height:100%;width:auto;height:auto`)
+        already scales the image to fit its box, preserving aspect ratio.
+        This mirrors that exact CSS trick on the inline `<svg>` element
+        instead, and returns the PNG's own (possibly smaller, letterboxed-
+        free) actual pixel size alongside its bytes, so the caller can
+        place the picture at its real proportions instead of stretching or
+        clipping it back to the stale box."""
         try:
             from playwright.async_api import async_playwright
         except ImportError as exc:  # pragma: no cover
@@ -255,11 +349,18 @@ class PptxService:
             ) from exc
 
         svg_markup = svg_path.read_text(encoding="utf-8")
-        width = max(1, int(round(width_px)))
-        height = max(1, int(round(height_px)))
+        native = _svg_native_size(svg_markup)
+        if native and native[0] > 0 and native[1] > 0:
+            scale = min(width_px / native[0], height_px / native[1])
+            render_w, render_h = native[0] * scale, native[1] * scale
+        else:
+            render_w, render_h = width_px, height_px
+        width = max(1, int(round(render_w)))
+        height = max(1, int(round(render_h)))
         html = (
             "<!doctype html><html><head><style>"
             f"html,body{{margin:0;padding:0;width:{width}px;height:{height}px;background:transparent;}}"
+            "svg{display:block;width:100%;height:100%;}"
             "</style></head><body>" + svg_markup + "</body></html>"
         )
 
@@ -273,7 +374,8 @@ class PptxService:
             try:
                 page = await browser.new_page(viewport={"width": width, "height": height})
                 await page.set_content(html, wait_until="load")
-                return await page.screenshot(type="png", omit_background=True)
+                png = await page.screenshot(type="png", omit_background=True)
+                return png, float(width), float(height)
             finally:
                 await browser.close()
 
@@ -398,7 +500,14 @@ html,body{{margin:0;padding:0;background:transparent;}}
 
     async def _image_bytes_for(
         self, course_id: str, path: str, width_px: float, height_px: float
-    ) -> bytes | None:
+    ) -> tuple[bytes, float, float] | None:
+        """Returns the image's bytes together with its own actual display
+        size - for an SVG, `_rasterize_svg`'s real (aspect-ratio-preserving,
+        possibly smaller than the requested box) size; for a raster asset,
+        the requested box unchanged, since this codebase's own generated
+        raster images are already produced at the same aspect ratio as
+        their allocated layout box (unlike diagrams, whose real canvas size
+        is computed independently - see `_rasterize_svg`'s docstring)."""
         abs_path = self.storage.asset_abs_path(course_id, path)
         if not abs_path.exists():
             return None
@@ -408,7 +517,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
             except Exception as exc:  # noqa: BLE001 - never fail the whole export over one asset
                 log.warning("Could not rasterise %s for PPTX export: %s", abs_path, exc)
                 return None
-        return abs_path.read_bytes()
+        return abs_path.read_bytes(), width_px, height_px
 
     # --- text helpers ---------------------------------------------------------
 
@@ -504,14 +613,16 @@ html,body{{margin:0;padding:0;background:transparent;}}
                 para,
                 prefixed,
                 base_font_name=font_name,
-                base_size=overrides.get("size", style.font_size or default_size),
+                base_size=overrides.get(
+                    "size", _pt_from_css_px(style.font_size) if style.font_size else default_size
+                ),
                 base_bold=overrides.get("bold", default_bold or bool(style.font_weight and style.font_weight >= 600)),
                 base_italic=overrides.get("italic", bool(style.italic)),
                 base_color=overrides.get("color", color),
             )
             if style.letter_spacing:
                 for run in para.runs:
-                    _set_letter_spacing(run, style.letter_spacing)
+                    _set_letter_spacing(run, _pt_from_css_px(style.letter_spacing))
         return box
 
     async def _add_card_block(self, slide, block: Block, paragraphs: list[tuple[str, dict]]):
@@ -563,7 +674,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
             paras = [(content.get("text", ""), {"italic": True})]
             attribution = content.get("attribution")
             if attribution:
-                paras.append((f"— {attribution}", {"italic": True, "size": (block.style.font_size or 16.0) * 0.85}))
+                paras.append((f"— {attribution}", {"italic": True, "size": _effective_pt_size(block.style.font_size, 16.0) * 0.85}))
             await self._add_textbox(slide, block, paras)
 
         elif btype == BlockType.CALLOUT:
@@ -586,7 +697,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
             items = content.get("items", [])
             paras: list[tuple[str, dict]] = []
             if title:
-                paras.append((title, {"bold": True, "size": (block.style.font_size or 16.0) + 2}))
+                paras.append((title, {"bold": True, "size": _effective_pt_size(block.style.font_size, 16.0) + 2}))
             if content.get("intro"):
                 paras.append((content["intro"], {}))
             # BlockType.LIST's own `ordered` flag (see ListContent's
@@ -669,7 +780,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
                 await self._add_textbox(slide, block, [(preview, {})])
 
     async def _add_callout_box(self, slide, block: Block, title: str, lines: list[str]) -> None:
-        paras: list[tuple[str, dict]] = [(title, {"bold": True, "size": (block.style.font_size or 16.0) + 1})]
+        paras: list[tuple[str, dict]] = [(title, {"bold": True, "size": _effective_pt_size(block.style.font_size, 16.0) + 1})]
         paras += [(line, {}) for line in lines]
         box = await self._add_textbox(
             slide, block, paras, fill=block.style.background or "F2F2F2", force_rounded=True
@@ -728,10 +839,10 @@ html,body{{margin:0;padding:0;background:transparent;}}
         content = block.content
         path = content.get("path")
         width_px, height_px = block.layout.width, max(block.layout.height, 20)
-        image_bytes: bytes | None = None
+        image: tuple[bytes, float, float] | None = None
         if path and content.get("generated"):
-            image_bytes = await self._image_bytes_for(document.course_id, path, width_px, height_px)
-        if image_bytes is None:
+            image = await self._image_bytes_for(document.course_id, path, width_px, height_px)
+        if image is None:
             placeholder = slide.shapes.add_textbox(_emu(block.layout.x), _emu(block.layout.y), _emu(width_px), _emu(height_px))
             placeholder.fill.solid()
             placeholder.fill.fore_color.rgb = RGBColor(0xEE, 0xEE, 0xEE)
@@ -742,9 +853,19 @@ html,body{{margin:0;padding:0;background:transparent;}}
                 para.runs[0].font.italic = True
                 para.runs[0].font.color.rgb = RGBColor(0x88, 0x88, 0x88)
             return
-        slide.shapes.add_picture(
-            BytesIO(image_bytes), _emu(block.layout.x), _emu(block.layout.y), _emu(width_px), _emu(height_px)
-        )
+        image_bytes, actual_w, actual_h = image
+        # Root-cause fix for a real, confirmed bug: the picture used to be
+        # forced to exactly width_px x height_px (the block's own, possibly
+        # stale layout box - see `_rasterize_svg`'s docstring), which
+        # stretched it to a different aspect ratio whenever that box didn't
+        # match the image's real one. `_image_bytes_for` now returns the
+        # image's own actual, aspect-ratio-correct size - placed centred
+        # within the original box instead, so it is never stretched, and
+        # (being no larger than the box in either dimension) never
+        # overflows into whatever follows it on the slide either.
+        pic_x = block.layout.x + (width_px - actual_w) / 2
+        pic_y = block.layout.y + (height_px - actual_h) / 2
+        slide.shapes.add_picture(BytesIO(image_bytes), _emu(pic_x), _emu(pic_y), _emu(actual_w), _emu(actual_h))
         caption = content.get("caption")
         figure_number = block.meta.figure_number
         if caption or figure_number:

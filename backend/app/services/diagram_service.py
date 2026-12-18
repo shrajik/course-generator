@@ -1148,6 +1148,16 @@ _ARROW_CONNECTORS = frozenset({"or", "and"})
 _NO_OWN_BULLET_EXPECTED = frozenset({"schematic", "concept_experience", "swimlane", "radial_flow"})
 _KIND_ALIASES = {"conceptual": "concept_map"}
 
+# Latency fix (see `generate_for_block`'s own `can_pin_first_call` comment):
+# never pin/trim the FIRST call's prompt to one of these kinds, even when
+# `existing_outline` already carries this exact value - "schematic" is
+# permanently retired (never a real choice) and the other three are
+# RESTRICTED (see DIAGRAM_SYSTEM's own restriction bullets on each) - a
+# trimmed prompt built from one of their own dispatch bullets would both
+# describe AND pin the model to the exact kind every fresh choice is
+# steered away from, undermining the restriction instead of respecting it.
+_RESTRICTED_DIAGRAM_KINDS = {"schematic", "swimlane", "radial_flow", "radial_mindmap"}
+
 
 def _find_universal_span(system_text: str) -> str:
     start = system_text.index(_UNIVERSAL_START_MARKER)
@@ -2561,10 +2571,34 @@ class DiagramService:
         )
         memory_text = memory.render()
 
+        # Latency fix (real, confirmed client complaint: a single
+        # regeneration taking 4-5 minutes). The full, untrimmed
+        # DIAGRAM_SYSTEM prompt (~15.7k tokens) was sent on every call,
+        # including this very first one - even when `existing_outline`
+        # already proves this exact kind rendered successfully before and
+        # the caller (a `replace_image` CORRECTION - see prompts.py's own
+        # "a CORRECTION, not a request for a different picture" rule) is
+        # deliberately keeping the same kind, not asking to reclassify it.
+        # Pinning + trimming this first call too (the SAME
+        # `_build_trimmed_diagram_system` mechanism every other retry call
+        # site already uses) cuts its prompt to a few thousand tokens for
+        # this common correction case. `kind_hint` differing from the
+        # existing outline's own kind (a genuine reclassification request,
+        # or a fresh first-time generation with no prior outline at all)
+        # still gets `pin_kind=False` and the full untrimmed prompt exactly
+        # as before, so the model keeps full freedom to pick a better-
+        # fitting kind whenever one is actually being asked for.
+        can_pin_first_call = bool(
+            kind_hint
+            and kind_hint not in _RESTRICTED_DIAGRAM_KINDS
+            and existing_outline is not None
+            and existing_outline.get("kind") == kind_hint
+        )
+
         try:
             spec = await self._request_spec(
                 purpose=purpose, prompt=prompt, caption=caption, course_title=course_title,
-                memory=memory_text, kind_hint=kind_hint, pin_kind=False, block_id=block.id,
+                memory=memory_text, kind_hint=kind_hint, pin_kind=can_pin_first_call, block_id=block.id,
                 qa_feedback=repair_feedback, existing_outline=existing_outline,
                 template_audience=template_audience, template_style=template_style,
             )
