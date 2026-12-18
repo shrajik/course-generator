@@ -7,9 +7,11 @@ import type {
   TaskCreate,
   TaskDeliverToClientRequest,
   TaskDetail,
+  TaskStats,
   TaskSubmitRequest,
   TaskType,
   TaskTypeCreate,
+  TemplateAccessGrant,
 } from "@/lib/types/task";
 
 export function listTaskTypes(): Promise<TaskType[]> {
@@ -32,6 +34,10 @@ export interface TaskListOptions {
 
 export function listTasks(options: TaskListOptions = {}): Promise<Task[]> {
   return request<Task[]>("/api/tasks", { query: options });
+}
+
+export function getTaskStats(): Promise<TaskStats> {
+  return request<TaskStats>("/api/tasks/stats");
 }
 
 export function getTask(taskId: string): Promise<TaskDetail> {
@@ -72,4 +78,19 @@ export function uploadTaskEvidence(taskId: string, file: File): Promise<Uploaded
 
 export function taskEvidenceDownloadUrl(taskId: string, evidenceId: string): string {
   return apiUrl(`/api/tasks/${taskId}/evidence/${evidenceId}/download`);
+}
+
+export function listTemplateGrants(templateId: string): Promise<TemplateAccessGrant[]> {
+  return request<TemplateAccessGrant[]>(`/api/templates/${templateId}/grants`);
+}
+
+export function grantTemplateAccess(templateId: string, userId: string): Promise<TemplateAccessGrant> {
+  return request<TemplateAccessGrant>(`/api/templates/${templateId}/grants`, {
+    method: "POST",
+    body: { user_id: userId },
+  });
+}
+
+export function revokeTemplateAccess(templateId: string, userId: string): Promise<void> {
+  return request<void>(`/api/templates/${templateId}/grants/${userId}`, { method: "DELETE" });
 }

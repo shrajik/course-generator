@@ -25,11 +25,13 @@ from app.core.roles import Role
 from app.db.models import TemplateAccessGrant as TemplateAccessGrantRow
 from app.db.models import User
 from app.db.repositories.tasks import (
+    TaskAssignmentRepository,
     TaskEvidenceRepository,
     TaskRepository,
     TaskTypeRepository,
     TemplateAccessGrantRepository,
 )
+from app.db.repositories.courses import CourseRepository
 from app.db.repositories.users import UserRepository
 from app.db.session import get_session_factory
 from app.schemas.task import (
@@ -38,6 +40,9 @@ from app.schemas.task import (
     TaskCreate,
     TaskDeliverToClientRequest,
     TaskDetail,
+    TaskAssigneeWorkload,
+    TaskStageCount,
+    TaskStats,
     TaskSubmitRequest,
     TaskType,
     TaskTypeCreate,
@@ -169,6 +174,32 @@ async def list_task_types(
     return [_to_task_type(row) for row in rows]
 
 
+@router.get("/templates/{template_id}/grants", response_model=list[TemplateAccessGrant])
+async def list_template_access_grants(
+    template_id: str,
+    current_user: User = Depends(require_roles(Role.ADMIN, Role.SUPER_ADMIN)),
+) -> list[TemplateAccessGrant]:
+    async with get_session_factory()() as session:
+        repo = TemplateAccessGrantRepository(session)
+        rows = await repo.list_for_template(template_id)
+        users = UserRepository(session)
+        result = []
+        for row in rows:
+            user = await users.get_by_id(row.user_id)
+            result.append(
+                TemplateAccessGrant(
+                    id=row.id,
+                    template_id=row.template_id,
+                    user_id=row.user_id,
+                    user_email=user.email if user else None,
+                    granted_by=row.granted_by,
+                    granted_at=row.granted_at,
+                    revoked_at=row.revoked_at,
+                )
+            )
+        return result
+
+
 @router.post("/templates/{template_id}/grants", status_code=201, response_model=TemplateAccessGrant)
 async def grant_template_access(
     template_id: str,
@@ -186,10 +217,12 @@ async def grant_template_access(
                 granted_at=now,
             )
             await repo.create(row)
+            granted_user = await UserRepository(session).get_by_id(request.user_id)
     return TemplateAccessGrant(
         id=row.id,
         template_id=row.template_id,
         user_id=row.user_id,
+        user_email=granted_user.email if granted_user else None,
         granted_by=row.granted_by,
         granted_at=row.granted_at,
         revoked_at=row.revoked_at,
@@ -231,6 +264,12 @@ async def create_task(
     service: TaskService = Depends(_service),
     current_user: User = Depends(require_roles(Role.AUTHOR)),
 ) -> Task:
+    if request.course_id and not request.course_pk:
+        async with get_session_factory()() as session:
+            course = await CourseRepository(session).get_by_course_id(request.course_id)
+        if course is None:
+            raise NotFoundError("No course with that id")
+        request = request.model_copy(update={"course_pk": course.id})
     row = await service.create_task(request, owner_id=current_user.id)
     return await _to_task(row)
 
@@ -315,6 +354,54 @@ async def download_task_evidence(
             path,
             media_type=evidence.mime_type,
             filename=evidence.original_filename,
+        )
+
+
+@router.get("/tasks/stats", response_model=TaskStats)
+async def get_task_stats(
+    current_user: User = Depends(require_roles(Role.MANAGER, Role.ADMIN, Role.SUPER_ADMIN)),
+) -> TaskStats:
+    """Aggregate counts for the Tasks dashboard (design doc §6): how many
+    open tasks sit at each stage, how many are overdue, and how loaded each
+    reviewer currently is. Privileged roles only, same as `list_tasks`'s
+    unfiltered view - an individual contributor's own queue is already
+    visible via `GET /tasks`."""
+    async with get_session_factory()() as session:
+        task_repo = TaskRepository(session)
+        open_rows = await task_repo.list_filtered(limit=10_000)
+        open_rows = [row for row in open_rows if row.status not in ("completed", "cancelled")]
+
+        type_repo = TaskTypeRepository(session)
+        by_stage_counts: dict[tuple[str, str, str], int] = {}
+        for row in open_rows:
+            task_type = await type_repo.get_by_id(row.task_type_id)
+            stages = [TaskTypeStage(**stage) for stage in (task_type.stages_json if task_type else [])]
+            stage = next((s for s in stages if s.key == row.current_stage_key), None)
+            key = (
+                task_type.name if task_type else "Unknown",
+                row.current_stage_key,
+                stage.label if stage else row.current_stage_key,
+            )
+            by_stage_counts[key] = by_stage_counts.get(key, 0) + 1
+
+        workload_rows = await TaskAssignmentRepository(session).count_open_by_assignee()
+        users = UserRepository(session)
+        by_assignee = []
+        for assignee_id, count in workload_rows:
+            user = await users.get_by_id(assignee_id)
+            by_assignee.append(
+                TaskAssigneeWorkload(assignee_id=assignee_id, assignee_email=user.email if user else None, count=count)
+            )
+        by_assignee.sort(key=lambda row: row.count, reverse=True)
+
+        return TaskStats(
+            by_stage=[
+                TaskStageCount(task_type_name=name, stage_key=stage_key, stage_label=label, count=count)
+                for (name, stage_key, label), count in sorted(by_stage_counts.items(), key=lambda kv: -kv[1])
+            ],
+            by_assignee=by_assignee,
+            overdue_count=sum(1 for row in open_rows if row.status == "overdue"),
+            total_open=len(open_rows),
         )
 
 

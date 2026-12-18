@@ -7,9 +7,10 @@ import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { AdminAlert, AdminEmpty, AdminStatusBadge } from "@/components/admin/AdminUI";
 import { ApiError } from "@/lib/api/client";
-import { createTask, listTaskTypes, listTasks } from "@/lib/api/tasks";
+import { listCourses, type CourseListItem } from "@/lib/api/courses";
+import { createTask, getTaskStats, listTaskTypes, listTasks } from "@/lib/api/tasks";
 import { useAuth } from "@/lib/auth/auth-provider";
-import type { Task, TaskStatus, TaskType } from "@/lib/types/task";
+import type { Task, TaskStats, TaskStatus, TaskType } from "@/lib/types/task";
 
 const STATUS_OPTIONS: { value: "all" | TaskStatus; label: string }[] = [
   { value: "all", label: "All statuses" },
@@ -56,6 +57,7 @@ export default function TasksPage() {
   const [createOpen, setCreateOpen] = useState(false);
 
   const canCreate = user?.role === "author";
+  const canSeeStats = user?.role === "manager" || user?.role === "admin" || user?.role === "super_admin";
 
   const load = () => {
     setLoading(true);
@@ -77,6 +79,15 @@ export default function TasksPage() {
       .catch(() => undefined);
   }, [canCreate]);
 
+  const [stats, setStats] = useState<TaskStats | null>(null);
+
+  useEffect(() => {
+    if (!canSeeStats) return;
+    getTaskStats()
+      .then(setStats)
+      .catch(() => undefined);
+  }, [canSeeStats, tasks]);
+
   return (
     <div className="creator-page mx-auto w-full max-w-[1120px]">
       <div className="creator-page-heading">
@@ -95,6 +106,8 @@ export default function TasksPage() {
       </div>
 
       {error ? <AdminAlert>{error}</AdminAlert> : null}
+
+      {canSeeStats && stats ? <TaskStatsPanel stats={stats} /> : null}
 
       <section className="creator-content-panel mt-5">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
@@ -159,6 +172,53 @@ export default function TasksPage() {
   );
 }
 
+function TaskStatsPanel({ stats }: { stats: TaskStats }) {
+  return (
+    <section className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div className="creator-content-panel p-4">
+        <p className="text-[11.5px] font-medium uppercase tracking-wide text-ink-400">Open tasks</p>
+        <p className="mt-1 text-[26px] font-semibold text-ink">{stats.total_open}</p>
+      </div>
+      <div className="creator-content-panel p-4">
+        <p className="text-[11.5px] font-medium uppercase tracking-wide text-ink-400">Overdue</p>
+        <p className="mt-1 text-[26px] font-semibold text-red-600">{stats.overdue_count}</p>
+      </div>
+      <div className="creator-content-panel p-4">
+        <p className="mb-2 text-[11.5px] font-medium uppercase tracking-wide text-ink-400">By stage</p>
+        {stats.by_stage.length === 0 ? (
+          <p className="text-[12px] text-ink-400">No open tasks.</p>
+        ) : (
+          <ul className="flex flex-col gap-1.5">
+            {stats.by_stage.map((row) => (
+              <li key={`${row.task_type_name}-${row.stage_key}`} className="flex items-center justify-between gap-2 text-[12px]">
+                <span className="truncate text-ink-500">
+                  {row.task_type_name} &middot; {row.stage_label}
+                </span>
+                <span className="shrink-0 font-semibold text-ink">{row.count}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+      {stats.by_assignee.length > 0 ? (
+        <div className="creator-content-panel p-4 sm:col-span-3">
+          <p className="mb-2 text-[11.5px] font-medium uppercase tracking-wide text-ink-400">Workload by assignee</p>
+          <div className="flex flex-wrap gap-2">
+            {stats.by_assignee.map((row) => (
+              <span
+                key={row.assignee_id}
+                className="rounded-[7px] border border-line px-2.5 py-1 text-[12px] text-ink-600"
+              >
+                {row.assignee_email ?? row.assignee_id} <span className="font-semibold text-ink">{row.count}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 function TaskRow({ task }: { task: Task }) {
   return (
     <article className="creator-course-row">
@@ -197,6 +257,8 @@ function CreateTaskModal({
 }) {
   const [taskTypeId, setTaskTypeId] = useState("");
   const [title, setTitle] = useState("");
+  const [courseId, setCourseId] = useState("");
+  const [courses, setCourses] = useState<CourseListItem[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -207,8 +269,16 @@ function CreateTaskModal({
   useEffect(() => {
     if (!open) {
       setTitle("");
+      setCourseId("");
       setError(null);
     }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    listCourses()
+      .then((response) => setCourses(response.courses))
+      .catch(() => undefined);
   }, [open]);
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -217,7 +287,11 @@ function CreateTaskModal({
     setSubmitting(true);
     setError(null);
     try {
-      await createTask({ task_type_id: taskTypeId, title: title.trim() });
+      await createTask({
+        task_type_id: taskTypeId,
+        title: title.trim(),
+        course_id: courseId || undefined,
+      });
       onCreated();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "The task could not be created.");
@@ -277,6 +351,21 @@ function CreateTaskModal({
                 required
                 maxLength={300}
               />
+            </label>
+            <label className="flex flex-col gap-1.5 text-[12.5px] font-medium text-ink-500">
+              Course (optional)
+              <select
+                value={courseId}
+                onChange={(event) => setCourseId(event.target.value)}
+                className={selectClass + " h-10 w-full"}
+              >
+                <option value="">No course</option>
+                {courses.map((course) => (
+                  <option key={course.course_id} value={course.course_id}>
+                    {course.course_title}
+                  </option>
+                ))}
+              </select>
             </label>
           </>
         )}

@@ -78,6 +78,7 @@ class TemplateAccessGrant(BaseModel):
     id: uuid.UUID
     template_id: str
     user_id: uuid.UUID
+    user_email: str | None = None
     granted_by: uuid.UUID | None
     granted_at: datetime
     revoked_at: datetime | None
@@ -93,6 +94,10 @@ class TaskCreate(BaseModel):
     # Both optional and independent (confirmed: a task need not be course-
     # bound - see design doc §7 Q2).
     course_pk: uuid.UUID | None = None
+    # The public course slug (e.g. "doc_abc123"), as the frontend's course
+    # picker knows it - resolved to `course_pk` by the router, since callers
+    # outside this service never see the internal `courses.id` UUID.
+    course_id: str | None = None
     template_id: str | None = None
 
 
@@ -214,3 +219,38 @@ class TaskDeliverToClientRequest(BaseModel):
 
     client_email: str
     note: str = ""
+
+
+class TaskStageCount(BaseModel):
+    """One row of the Tasks dashboard's "by stage" widget."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_type_name: str
+    stage_key: str
+    stage_label: str
+    count: int
+
+
+class TaskAssigneeWorkload(BaseModel):
+    """One row of the Tasks dashboard's "by assignee" widget: how many
+    tasks are currently waiting on this person's action."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    assignee_id: uuid.UUID
+    assignee_email: str | None
+    count: int
+
+
+class TaskStats(BaseModel):
+    """`GET /tasks/stats` - aggregate counts for the Tasks dashboard (design
+    doc §6). Every number here is derived from the existing `tasks`/
+    `task_assignments` tables - no new concept, just a query."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    by_stage: list[TaskStageCount]
+    by_assignee: list[TaskAssigneeWorkload]
+    overdue_count: int
+    total_open: int

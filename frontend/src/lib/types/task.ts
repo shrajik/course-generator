@@ -97,6 +97,7 @@ export interface TaskCreate {
   task_type_id: string;
   title: string;
   course_pk?: string | null;
+  course_id?: string;
   template_id?: string | null;
 }
 
@@ -118,4 +119,34 @@ export interface TaskDeliverToClientRequest {
 export interface AssignableUser {
   id: string;
   email: string;
+}
+
+export interface TaskStageCount {
+  task_type_name: string;
+  stage_key: string;
+  stage_label: string;
+  count: number;
+}
+
+export interface TaskAssigneeWorkload {
+  assignee_id: string;
+  assignee_email: string | null;
+  count: number;
+}
+
+export interface TaskStats {
+  by_stage: TaskStageCount[];
+  by_assignee: TaskAssigneeWorkload[];
+  overdue_count: number;
+  total_open: number;
+}
+
+export interface TemplateAccessGrant {
+  id: string;
+  template_id: string;
+  user_id: string;
+  user_email: string | null;
+  granted_by: string | null;
+  granted_at: string;
+  revoked_at: string | null;
 }

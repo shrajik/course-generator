@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -156,6 +156,23 @@ class TaskAssignmentRepository:
             )
         )
 
+    async def count_open_by_assignee(self) -> Sequence[tuple[uuid.UUID, int]]:
+        """Each assignee's current workload: open (un-actioned) assignment
+        rows whose stage is still the task's active stage, on a task that
+        hasn't finished - the Tasks dashboard's "by assignee" widget (design
+        doc §6), no new table needed."""
+        result = await self.session.execute(
+            select(TaskAssignment.assignee_id, func.count(TaskAssignment.id))
+            .join(Task, Task.id == TaskAssignment.task_id)
+            .where(
+                TaskAssignment.action.is_(None),
+                TaskAssignment.stage_key == Task.current_stage_key,
+                Task.status.in_(["ongoing", "overdue", "on_hold", "returned"]),
+            )
+            .group_by(TaskAssignment.assignee_id)
+        )
+        return result.all()
+
 
 class TaskTransitionRepository:
     def __init__(self, session: AsyncSession) -> None:
@@ -217,5 +234,13 @@ class TemplateAccessGrantRepository:
             select(TemplateAccessGrant).where(
                 TemplateAccessGrant.user_id == user_id, TemplateAccessGrant.revoked_at.is_(None)
             )
+        )
+        return result.all()
+
+    async def list_for_template(self, template_id: str) -> Sequence[TemplateAccessGrant]:
+        result = await self.session.scalars(
+            select(TemplateAccessGrant)
+            .where(TemplateAccessGrant.template_id == template_id, TemplateAccessGrant.revoked_at.is_(None))
+            .order_by(TemplateAccessGrant.granted_at.desc())
         )
         return result.all()
