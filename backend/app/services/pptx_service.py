@@ -46,6 +46,11 @@ log = get_logger(__name__)
 
 _KATEX_DIR = STATIC_DIR / "katex"
 
+# Vertical gap, in the same pt units as Block.layout, between a section_intro
+# image and the paragraph stacked below it (see `_add_page`'s own comment on
+# why pptx stacks instead of floating).
+_SECTION_INTRO_STACK_GAP = 12.0
+
 
 def _katex_file_uri(*parts: str) -> str:
     return (_KATEX_DIR / Path(*parts)).resolve().as_uri()
@@ -810,6 +815,10 @@ html,body{{margin:0;padding:0;background:transparent;}}
             scaled.style.font_size *= scale
         return scaled
 
+    @staticmethod
+    def _is_section_intro_image(block: Block) -> bool:
+        return block.type == BlockType.IMAGE and (block.content.get("illustration_style") or "") == "section_intro"
+
     async def _add_page(
         self, prs: Presentation, document: CourseDocument, page: Page, canvas: tuple[float, float]
     ) -> None:
@@ -823,9 +832,44 @@ html,body{{margin:0;padding:0;background:transparent;}}
         # `_slide_size`) wasn't sized for - scale its own blocks down to
         # fit rather than letting them run off the slide uncropped.
         scale = min(1.0, canvas_width / page.size.width, canvas_height / page.size.height)
-        for block in page.blocks:
+        page_blocks = page.blocks
+        index = 0
+        # Running total of extra vertical space the section_intro stacking
+        # below has inserted so far on THIS page - every block after a
+        # stacked pair must be pushed down by the same amount, or it lands
+        # back where the pair's own (now taller) box used to end, overlapping
+        # it exactly the same way the pair itself used to overlap.
+        extra_shift = 0.0
+        while index < len(page_blocks):
+            block = page_blocks[index]
             try:
                 placed = self._scaled_block(block, scale) if scale < 1.0 else block
+                if extra_shift:
+                    placed = block.model_copy(deep=True) if placed is block else placed
+                    placed.layout.y += extra_shift
+                # A section_intro image and the paragraph right after it
+                # share the SAME stored x/y (see html_renderer.py's own
+                # `is_section_intro_pair` handling and
+                # app/course/document/layout.py's `_section_intro_pair_height`)
+                # because the PDF path floats the image left and lets
+                # Chromium's real CSS wrap the paragraph's text around it.
+                # A real, confirmed bug: python-pptx has no float - placing
+                # both shapes at that same position draws the image
+                # directly on top of the paragraph's text. There is no
+                # native pptx equivalent of CSS float, so instead of
+                # overlapping, the paragraph is moved to start just below
+                # the image - a vertical stack reads cleanly in a deck
+                # even though it loses the PDF's side-by-side wrap.
+                next_block = page_blocks[index + 1] if index + 1 < len(page_blocks) else None
+                if self._is_section_intro_image(placed) and next_block is not None and next_block.type == BlockType.PARAGRAPH:
+                    paragraph = self._scaled_block(next_block, scale) if scale < 1.0 else next_block.model_copy(deep=True)
+                    stack_gap = _SECTION_INTRO_STACK_GAP * scale
+                    paragraph.layout.y = placed.layout.y + placed.layout.height + stack_gap
+                    extra_shift += placed.layout.height + stack_gap
+                    await self._add_block(slide, document, placed)
+                    await self._add_block(slide, document, paragraph)
+                    index += 2
+                    continue
                 await self._add_block(slide, document, placed)
             except Exception as exc:  # noqa: BLE001 - one malformed block must
                 # never take down the whole export; every other page/block
@@ -834,6 +878,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
                     "Skipped block %s (type=%s) on page %s during PPTX export: %s",
                     block.id, block.type, page.page_number, exc,
                 )
+            index += 1
 
     async def export_pptx(self, document: CourseDocument) -> bytes:
         prs = Presentation()

@@ -15,7 +15,7 @@ import pytest
 
 from app.api.course_authorization import check_document_owner_for_pptx_export, user_can_export_pdf
 from app.schemas.blocks import BlockType
-from app.schemas.document import Block, CourseDocument, Page
+from app.schemas.document import Block, BlockLayout, CourseDocument, Page
 from app.services.pptx_service import PptxService
 from app.course.templates.registry import load_template
 from tests.test_pdf import _document_with_every_block_type
@@ -316,6 +316,97 @@ def test_an_ungenerated_image_block_renders_a_placeholder_not_a_crash():
     )
     data = _run(PptxService().export_pptx(document))
     assert len(data) > 0
+
+
+def test_section_intro_image_and_its_paragraph_do_not_overlap():
+    """Root-cause fix for a real, confirmed bug: a section_intro image and
+    the paragraph right after it share the SAME stored x/y (the PDF path
+    floats the image left and lets CSS wrap the paragraph's text around it -
+    see html_renderer.py's own `is_section_intro_pair` handling). python-pptx
+    has no float equivalent, so placing both shapes at that position drew
+    the image directly on top of the paragraph's text in the exported deck.
+    The fix stacks the paragraph below the image instead."""
+    template = load_template("technical_v1")
+    image = Block(
+        type=BlockType.IMAGE,
+        content={"illustration_style": "section_intro", "generated": False, "path": None},
+        style=template.style_for(BlockType.IMAGE),
+        layout=BlockLayout(x=64.0, y=123.45, width=210.0, height=160.5),
+    )
+    paragraph = Block(
+        type=BlockType.PARAGRAPH,
+        content={"text": "On the job, you need federated access to AWS that satisfies auditors."},
+        style=template.style_for(BlockType.PARAGRAPH),
+        layout=BlockLayout(x=64.0, y=123.45, width=666.0, height=197.88),
+    )
+    document = CourseDocument(
+        document_id="doc_pptx", course_id="crs_pptx", course_title="PPTX Test",
+        template_id="technical_v1",
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=[image, paragraph])],
+    )
+    data = _run(PptxService().export_pptx(document))
+    from pptx import Presentation
+
+    prs = Presentation(BytesIO(data))
+    shapes = list(prs.slides[0].shapes)
+    assert len(shapes) == 2
+    # Added in document order (image, then paragraph) - `slide.shapes`
+    # preserves insertion order, so this holds regardless of whether the
+    # image is a real picture or (as here) the "Image not available"
+    # placeholder - the overlap bug affected both the same way.
+    image_shape, paragraph_shape = shapes
+    assert paragraph_shape.top >= image_shape.top + image_shape.height, (
+        "the paragraph must start at or below the image's bottom edge, not overlap it"
+    )
+
+
+def test_block_after_a_section_intro_pair_is_pushed_down_too():
+    """Root-cause fix, second half: stacking the paired paragraph below its
+    image (see the test above) makes that pair taller than the ONE reserved
+    box `_section_intro_pair_height` originally sized for it (which assumed
+    the paragraph floats BESIDE the image, not below it). Without shifting
+    every later block on the page down by that same extra height, whatever
+    block the document originally positioned right after the pair's old
+    (shorter) footprint lands back on top of the now-taller pair - a second,
+    confirmed overlap this test reproduces with a real production layout
+    (block heights/positions taken from doc_146aab1ec668's own page 2)."""
+    template = load_template("technical_v1")
+    image = Block(
+        type=BlockType.IMAGE,
+        content={"illustration_style": "section_intro", "generated": False, "path": None},
+        style=template.style_for(BlockType.IMAGE),
+        layout=BlockLayout(x=64.0, y=123.45, width=210.0, height=160.5),
+    )
+    paragraph = Block(
+        type=BlockType.PARAGRAPH,
+        content={"text": "On the job, you need federated access to AWS that satisfies auditors."},
+        style=template.style_for(BlockType.PARAGRAPH),
+        layout=BlockLayout(x=64.0, y=123.45, width=666.0, height=197.88),
+    )
+    following = Block(
+        type=BlockType.PARAGRAPH,
+        content={"text": "This chapter gives you architecture-level decision tools for SAML and OIDC."},
+        style=template.style_for(BlockType.PARAGRAPH),
+        # The original document positions this right after the PAIR's old,
+        # un-stacked footprint (123.45 + 197.88 = 321.33) - exactly the
+        # production value that used to collide with the stacked paragraph.
+        layout=BlockLayout(x=64.0, y=342.33, width=666.0, height=124.12),
+    )
+    document = CourseDocument(
+        document_id="doc_pptx", course_id="crs_pptx", course_title="PPTX Test",
+        template_id="technical_v1",
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=[image, paragraph, following])],
+    )
+    data = _run(PptxService().export_pptx(document))
+    from pptx import Presentation
+
+    prs = Presentation(BytesIO(data))
+    image_shape, paragraph_shape, following_shape = list(prs.slides[0].shapes)
+    assert paragraph_shape.top >= image_shape.top + image_shape.height
+    assert following_shape.top >= paragraph_shape.top + paragraph_shape.height, (
+        "the block after a section_intro pair must land below the pair's real, "
+        "stacked height, not the shorter height the pair was originally reserved"
+    )
 
 
 def test_slide_size_follows_the_common_page_size_not_a_rare_overflow_page():
