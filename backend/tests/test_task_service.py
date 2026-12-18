@@ -19,10 +19,12 @@ from app.db.session import get_session_factory
 from app.schemas.task import (
     TaskActionRequest,
     TaskCreate,
+    TaskDeliverToClientRequest,
     TaskSubmitRequest,
     TaskTypeCreate,
     TaskTypeStage,
 )
+from app.services.notification_service import Mailer, reset_notification_service
 from app.services.task_overdue_worker import TaskOverdueWorker
 from app.services.task_service import TaskService
 
@@ -103,6 +105,47 @@ async def test_full_happy_path_sme_accept_auto_advances_to_qa_then_completes(env
     )
     assert task.status == "completed"
     assert task.completed_at is not None
+
+
+async def test_deliver_to_client_marks_the_task_complete_and_actually_emails_the_deliverable(env, monkeypatch):
+    """A real, confirmed verification gap: an earlier manual end-to-end run
+    of this flow through the editor UI confirmed the task reaches
+    `status == "completed"` after "Deliver to Client", but never verified
+    the SMTP email `deliver_to_client` also sends (see its own docstring) -
+    the local test backend used for that run had no SMTP host configured,
+    and `Mailer.enabled` (notification_service.py) silently no-ops without
+    one, so a broken email would have passed unnoticed. This mocks only the
+    socket-level `Mailer._send` (never touches a real SMTP server) to prove
+    an email is genuinely attempted, with the right recipient and content."""
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    reset_settings_cache()
+    reset_notification_service()
+    sent: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(Mailer, "_send", lambda self, to, subject, body: sent.append((to, subject, body)))
+
+    try:
+        task_type = await env.service.create_task_type(_three_stage_type(), created_by=env.author)
+        task = await env.service.create_task(
+            TaskCreate(task_type_id=task_type.id, title="Review Chapter 1"), owner_id=env.author
+        )
+
+        task = await env.service.deliver_to_client(
+            task.id,
+            TaskDeliverToClientRequest(client_email="client@example.com", note="Final cut, ready to ship."),
+            actor_id=env.author,
+            deliverable_path="exports/chapter_1.pdf",
+        )
+        assert task.status == "completed"
+        assert task.completed_at is not None
+
+        assert len(sent) == 1, "deliver_to_client must actually attempt to send exactly one email"
+        to, subject, body = sent[0]
+        assert to == "client@example.com"
+        assert "Review Chapter 1" in subject
+        assert "Final cut, ready to ship." in body
+        assert "exports/chapter_1.pdf" in body
+    finally:
+        reset_notification_service()
 
 
 async def test_return_bounces_back_to_content_creation_with_a_mandatory_comment(env):

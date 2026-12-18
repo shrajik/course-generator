@@ -36,6 +36,7 @@ from pptx.util import Emu, Pt
 
 from app.core.errors import RenderError
 from app.core.logging import get_logger
+from app.course.document.layout import text_height
 from app.render.html_renderer import STATIC_DIR, strip_citation_markers, strip_jargon
 from app.render.richtext import RichRun, parse_richtext
 from app.schemas.blocks import BlockType
@@ -379,6 +380,69 @@ class PptxService:
             finally:
                 await browser.close()
 
+    async def _rasterize_html_fragment(self, html_path: Path, width_px: float) -> tuple[bytes, float, float]:
+        """Renders a `concept_experience`/`toc` `.html` asset - a self-
+        contained fragment with its own inline `<style>` and no script or
+        external resource (see html_renderer.py's own comment on inlining
+        it straight into the PDF page's DOM rather than an `<img src=...>`,
+        which cannot render it at all) - to PNG bytes via the same headless
+        Chromium path `_rasterize_svg` already uses.
+
+        Root-cause fix for a real, confirmed bug: `_image_bytes_for` used to
+        fall through to its generic "not an SVG, read the raw bytes"
+        branch for a `.html` path too, handing python-pptx's `add_picture`
+        raw HTML markup as if it were already a raster image - `add_picture`
+        cannot identify that as any image format, so the whole call failed
+        and (caught by `_add_image_block`'s own `image is None` check, or by
+        `_image_bytes_for`'s callers further up) silently fell back to the
+        "Image not available" placeholder for a diagram that was, in fact,
+        present and correctly generated - the PDF export, which inlines the
+        same fragment's live markup, never had this problem. The fragment
+        already carries its own fixed pixel size (concept_visual_service
+        sizes it to its own box), so a generous viewport plus the rendered
+        element's own actual bounding box - not the possibly different
+        block layout box `_add_image_block` also knows about - is what gets
+        returned, exactly like a diagram SVG's own real canvas size."""
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError as exc:  # pragma: no cover
+            raise RenderError(
+                "Playwright is not installed - cannot rasterise an HTML visual for PPTX export"
+            ) from exc
+
+        fragment = html_path.read_text(encoding="utf-8")
+        html = (
+            "<!doctype html><html><head><style>"
+            "html,body{margin:0;padding:0;background:transparent;}"
+            "</style></head><body>"
+            f'<div id="content" style="display:inline-block;">{fragment}</div>'
+            "</body></html>"
+        )
+
+        launch_kwargs: dict[str, object] = {"args": ["--no-sandbox"]}
+        executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+        if executable:
+            launch_kwargs["executable_path"] = executable
+
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(**launch_kwargs)
+            try:
+                # Wide enough that the fragment's own fixed-width markup is
+                # never wrapped/clipped by the viewport itself - the real
+                # size comes from the element's own bounding box below, not
+                # this viewport, mirroring `_rasterize_math_text`'s identical
+                # "viewport is just a canvas, not the measurement" approach.
+                page = await browser.new_page(viewport={"width": max(2000, int(round(width_px))), "height": 50})
+                await page.set_content(html, wait_until="load")
+                locator = page.locator("#content")
+                box = await locator.bounding_box()
+                png = await locator.screenshot(type="png", omit_background=True)
+                width = box["width"] if box else width_px
+                height = box["height"] if box else width_px
+                return png, float(width), float(height)
+            finally:
+                await browser.close()
+
     @staticmethod
     def _escape_html(text: str) -> str:
         return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -511,9 +575,16 @@ html,body{{margin:0;padding:0;background:transparent;}}
         abs_path = self.storage.asset_abs_path(course_id, path)
         if not abs_path.exists():
             return None
-        if abs_path.suffix.lower() == ".svg":
+        suffix = abs_path.suffix.lower()
+        if suffix == ".svg":
             try:
                 return await self._rasterize_svg(abs_path, width_px, height_px)
+            except Exception as exc:  # noqa: BLE001 - never fail the whole export over one asset
+                log.warning("Could not rasterise %s for PPTX export: %s", abs_path, exc)
+                return None
+        if suffix == ".html":
+            try:
+                return await self._rasterize_html_fragment(abs_path, width_px)
             except Exception as exc:  # noqa: BLE001 - never fail the whole export over one asset
                 log.warning("Could not rasterise %s for PPTX export: %s", abs_path, exc)
                 return None
@@ -639,7 +710,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
 
     # --- per-block-type renderers --------------------------------------------
 
-    async def _add_block(self, slide, document: CourseDocument, block: Block) -> None:
+    async def _add_block(self, slide, document: CourseDocument, block: Block, scale: float = 1.0) -> None:
         # Root-cause fix for a real, confirmed bug: a `<jargon term="...">...
         # </jargon>` tag (the interactive course player's own tappable-term
         # marker - see strip_jargon's docstring) is content, so it stays in
@@ -668,7 +739,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
             await self._add_textbox(slide, block, [(content.get("text", ""), {})])
 
         elif btype == BlockType.IMAGE:
-            await self._add_image_block(slide, document, block)
+            await self._add_image_block(slide, document, block, scale)
 
         elif btype == BlockType.QUOTE:
             paras = [(content.get("text", ""), {"italic": True})]
@@ -835,7 +906,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
             run.font.italic = True
             run.font.size = Pt(11)
 
-    async def _add_image_block(self, slide, document: CourseDocument, block: Block) -> None:
+    async def _add_image_block(self, slide, document: CourseDocument, block: Block, scale: float = 1.0) -> None:
         content = block.content
         path = content.get("path")
         width_px, height_px = block.layout.width, max(block.layout.height, 20)
@@ -876,17 +947,32 @@ html,body{{margin:0;padding:0;background:transparent;}}
             # Bold "Figure N" lead-in as its own run, matching the PDF
             # export's .figure-label treatment, followed by the caption text
             # (if any) as a separate, non-bold run in the same paragraph.
+            #
+            # Root-cause fix for a real, confirmed bug: this font size used
+            # to be a flat Pt(11) regardless of `scale` - but `block.layout`
+            # above IS already scaled down on a rare overflow page (see
+            # `_add_page`'s own `scale` and `_section_intro_caption_extra`'s
+            # docstring). A narrower caption box at a FULL, un-scaled font
+            # size wraps to MORE lines, not fewer - so the caption could end
+            # up taller, not shorter, than `_section_intro_stacking_extra_height`'s
+            # pre-scan assumed when it chose that very `scale`, defeating the
+            # whole point of shrinking the page to make room. Scaling the
+            # caption's own font size by the same factor as its box keeps the
+            # number of wrapped lines - and therefore the real caption height
+            # - exactly proportional to `scale`, matching every other scaled
+            # text run on the page (see `_scaled_block`).
+            caption_font_pt = 11.0 * scale
             if figure_number:
                 label_run = cap_para.add_run()
                 label_run.text = f"Figure {figure_number}" + (": " if caption else "")
                 label_run.font.italic = True
                 label_run.font.bold = True
-                label_run.font.size = Pt(11)
+                label_run.font.size = Pt(caption_font_pt)
             if caption:
                 text_run = cap_para.add_run()
                 text_run.text = caption
                 text_run.font.italic = True
-                text_run.font.size = Pt(11)
+                text_run.font.size = Pt(caption_font_pt)
 
     # --- slide/page assembly -------------------------------------------------
 
@@ -940,6 +1026,67 @@ html,body{{margin:0;padding:0;background:transparent;}}
     def _is_section_intro_image(block: Block) -> bool:
         return block.type == BlockType.IMAGE and (block.content.get("illustration_style") or "") == "section_intro"
 
+    @staticmethod
+    def _section_intro_caption_extra(block: Block, scale: float = 1.0) -> float:
+        """How much extra height `_add_image_block`'s own caption box adds
+        below a section_intro image - estimated the same way
+        `_section_intro_pair_height` already estimates paragraph wrapping
+        for this exact image (an estimate that errs high, not real text
+        shaping - python-pptx cannot measure its own rendered text
+        either). Shared by `_add_page`'s own stacking fix and its
+        pre-scan (`_section_intro_stacking_extra_height`) below, so the
+        two can never drift apart.
+
+        `scale` must match whatever `_add_image_block` will actually use for
+        this same block's caption font size (see its own docstring) - the
+        pre-scan calls this at the default `scale=1.0` (full resolution,
+        before any scale factor is even chosen yet), while `_add_page`'s
+        real placement passes the page's final, chosen `scale`. Keeping the
+        font size and the box width scaled by the SAME factor keeps the
+        number of wrapped lines - and therefore this whole estimate -
+        exactly proportional to `scale`, which is what makes the pre-scan's
+        otherwise-unscaled estimate still a safe upper bound after the real,
+        scaled-down caption is actually drawn."""
+        caption = block.content.get("caption")
+        figure_number = block.meta.figure_number
+        if not caption and not figure_number:
+            return 0.0
+        caption_text = (f"Figure {figure_number}" + (": " if caption else "")) if figure_number else ""
+        caption_text += caption or ""
+        return 4.0 + text_height(
+            caption_text, font_size=(11.0 / 0.75) * scale, width=block.layout.width, line_height=1.3
+        )
+
+    def _section_intro_stacking_extra_height(self, page_blocks: list[Block]) -> float:
+        """Total extra vertical height every section_intro image+paragraph
+        pair on this page will need once stacked (see `_add_page`'s own
+        comment on why python-pptx cannot keep them co-positioned like the
+        PDF path's CSS float does) - computed BEFORE the page's scale
+        factor is chosen.
+
+        Root-cause fix for a real, confirmed bug: `_add_page`'s scale
+        factor used to come only from the page's own stored
+        `page.size.height`, with no allowance at all for the extra height
+        this pptx-only stacking transform inserts. On a real production
+        page that was already most of the way down its own page height,
+        that extra height alone (~230px, from converting what the PDF
+        renders as text floating BESIDE the image into a vertical stack,
+        plus the image's own caption) was enough to push a trailing CODE
+        block almost entirely off the bottom of an otherwise normally-
+        sized slide - a page.size.height comfortably inside the canvas
+        gave no hint anything needed scaling at all."""
+        total = 0.0
+        index = 0
+        while index < len(page_blocks):
+            block = page_blocks[index]
+            next_block = page_blocks[index + 1] if index + 1 < len(page_blocks) else None
+            if self._is_section_intro_image(block) and next_block is not None and next_block.type == BlockType.PARAGRAPH:
+                total += block.layout.height + self._section_intro_caption_extra(block) + _SECTION_INTRO_STACK_GAP
+                index += 2
+                continue
+            index += 1
+        return total
+
     async def _add_page(
         self, prs: Presentation, document: CourseDocument, page: Page, canvas: tuple[float, float]
     ) -> None:
@@ -951,8 +1098,20 @@ html,body{{margin:0;padding:0;background:transparent;}}
             slide.background.fill.fore_color.rgb = _hex_to_rgb(page.background, "FFFFFF")
         # This page is the rare outlier the shared canvas (see
         # `_slide_size`) wasn't sized for - scale its own blocks down to
-        # fit rather than letting them run off the slide uncropped.
-        scale = min(1.0, canvas_width / page.size.width, canvas_height / page.size.height)
+        # fit rather than letting them run off the slide uncropped. The
+        # page's OWN declared height is not the whole story here: any
+        # section_intro stacking below inserts real extra height this
+        # page's stored `page.size.height` never accounted for (see
+        # `_section_intro_stacking_extra_height`'s own docstring) - folded
+        # in up front so a page that stacking alone pushes past the canvas
+        # gets scaled down too, not just a page that was already too tall
+        # before any stacking happened.
+        stacking_extra = self._section_intro_stacking_extra_height(page.blocks)
+        scale = min(
+            1.0,
+            canvas_width / page.size.width,
+            canvas_height / (page.size.height + stacking_extra),
+        )
         page_blocks = page.blocks
         index = 0
         # Running total of extra vertical space the section_intro stacking
@@ -985,13 +1144,24 @@ html,body{{margin:0;padding:0;background:transparent;}}
                 if self._is_section_intro_image(placed) and next_block is not None and next_block.type == BlockType.PARAGRAPH:
                     paragraph = self._scaled_block(next_block, scale) if scale < 1.0 else next_block.model_copy(deep=True)
                     stack_gap = _SECTION_INTRO_STACK_GAP * scale
-                    paragraph.layout.y = placed.layout.y + placed.layout.height + stack_gap
-                    extra_shift += placed.layout.height + stack_gap
-                    await self._add_block(slide, document, placed)
-                    await self._add_block(slide, document, paragraph)
+                    # Root-cause fix for a real, confirmed bug: `_add_image_block`
+                    # inserts its own caption box right below the image whenever
+                    # the image has a caption/figure number (very common - this
+                    # section_intro image almost always does) - this stacking
+                    # fix used to push the paragraph down by only the image's
+                    # own height plus `stack_gap`, with no allowance at all for
+                    # that caption, so a wrapped (often multi-line, since the
+                    # image is narrow) caption and the paragraph below it
+                    # overlapped exactly the same way the image and paragraph
+                    # used to before this stacking fix existed.
+                    caption_extra = self._section_intro_caption_extra(placed, scale)
+                    paragraph.layout.y = placed.layout.y + placed.layout.height + caption_extra + stack_gap
+                    extra_shift += placed.layout.height + caption_extra + stack_gap
+                    await self._add_block(slide, document, placed, scale)
+                    await self._add_block(slide, document, paragraph, scale)
                     index += 2
                     continue
-                await self._add_block(slide, document, placed)
+                await self._add_block(slide, document, placed, scale)
             except Exception as exc:  # noqa: BLE001 - one malformed block must
                 # never take down the whole export; every other page/block
                 # still needs to export successfully.

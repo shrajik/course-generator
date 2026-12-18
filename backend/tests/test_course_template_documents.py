@@ -200,10 +200,16 @@ def test_invalid_template_type_is_rejected(template_client, monkeypatch):
 
 
 def test_any_authenticated_user_can_list_and_view_a_shared_template(template_client, monkeypatch):
+    # Run-unique name (see the identical fix/comment on
+    # test_a_private_template_is_hidden_from_other_users_until_shared above)
+    # - this test also uploads with visibility="shared" from the start, so
+    # a literal name would accumulate forever in the same long-lived test
+    # Postgres across past runs.
+    name = f"Listed {uuid4().hex[:8]}"
     _make_admin(template_client, monkeypatch)
     upload = template_client.post(
         "/api/course-template-documents",
-        data={"name": "Listed", "template_type": "technical", "description": "d", "visibility": "shared"},
+        data={"name": name, "template_type": "technical", "description": "d", "visibility": "shared"},
         files={"file": ("x.md", b"# Listed Template", "text/markdown")},
     )
     template_id = upload.json()["id"]
@@ -214,7 +220,7 @@ def test_any_authenticated_user_can_list_and_view_a_shared_template(template_cli
     listing = template_client.get("/api/course-template-documents")
     assert listing.status_code == 200, listing.text
     names = [item["name"] for item in listing.json()["templates"]]
-    assert "Listed" in names
+    assert name in names
 
     detail = template_client.get(f"/api/course-template-documents/{template_id}")
     assert detail.status_code == 200, detail.text
@@ -318,16 +324,27 @@ def test_upload_returns_the_processed_blueprint(template_client, monkeypatch):
 
 
 def test_a_private_template_is_hidden_from_other_users_until_shared(template_client, monkeypatch):
+    # Root-cause fix for a real, confirmed bug: this test's own template
+    # name used to be a flat literal ("Owner Private") against a long-lived
+    # test Postgres that is never dropped/recreated between past runs (see
+    # db_schema's own docstring) - and this test's OWN last step makes its
+    # template "shared" (visible to everyone, forever) before it ends. A
+    # leftover "Owner Private" row from an earlier successful run of this
+    # exact test, already shared, was confirmed directly against the DB
+    # (3 accumulated rows) to be exactly what made "not in names" fail for a
+    # brand new user - not a broken privacy filter. A run-unique name makes
+    # every row this run creates unmatchable by any other run's leftovers.
+    name = f"Owner Private {uuid4().hex[:8]}"
     _make_admin(template_client, monkeypatch)
     template_client.post("/auth/logout")
     owner_email = _email("tpl-owner")
     _register(template_client, owner_email)
-    template_id = _upload_md(template_client, name="Owner Private").json()["id"]
+    template_id = _upload_md(template_client, name=name).json()["id"]
     template_client.post("/auth/logout")
 
     _register(template_client, _email("tpl-other"))
     names = [item["name"] for item in template_client.get("/api/course-template-documents").json()["templates"]]
-    assert "Owner Private" not in names
+    assert name not in names
     assert template_client.get(f"/api/course-template-documents/{template_id}").status_code == 404
     # Someone else cannot share or delete it either.
     assert template_client.patch(
@@ -343,7 +360,7 @@ def test_a_private_template_is_hidden_from_other_users_until_shared(template_cli
 
     _register(template_client, _email("tpl-other-2"))
     listing = template_client.get("/api/course-template-documents").json()["templates"]
-    item = next(entry for entry in listing if entry["name"] == "Owner Private")
+    item = next(entry for entry in listing if entry["name"] == name)
     assert item["can_manage"] is False
     assert template_client.delete(f"/api/course-template-documents/{template_id}").status_code == 403
 

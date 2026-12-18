@@ -337,7 +337,6 @@ export function EditorToolbar({
         </Button>
 
         <Button
-          variant="outline"
           size="sm"
           className="shrink-0"
           onClick={onExportPptx}
@@ -348,7 +347,6 @@ export function EditorToolbar({
         </Button>
 
         <Button
-          variant="outline"
           size="sm"
           className="shrink-0"
           onClick={onExportDocx}

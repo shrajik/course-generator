@@ -9,6 +9,7 @@ fixtures.
 from __future__ import annotations
 
 import asyncio
+import base64
 from io import BytesIO
 
 import pytest
@@ -23,6 +24,14 @@ from tests.test_pdf import _document_with_every_block_type
 
 def _run(coro):
     return asyncio.get_event_loop().run_until_complete(coro)
+
+
+# The smallest valid 1x1 PNG - real enough for python-pptx's own image-part
+# reader to accept it (see tests/test_figure_numbering_render.py's identical
+# fixture).
+_TINY_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAAC0lEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg=="
+)
 
 
 def test_every_block_type_exports_without_error():
@@ -409,6 +418,155 @@ def test_block_after_a_section_intro_pair_is_pushed_down_too():
     )
 
 
+def test_a_captioned_section_intro_image_pushes_its_paragraph_below_the_caption_too():
+    """Root-cause fix for a real, confirmed bug: `_add_image_block` inserts
+    its own caption textbox right below a REAL (rendered) image whenever it
+    has a caption/figure number - something the two tests above never
+    exercised (their image has `generated: False, path: None`, so no
+    picture, and therefore no caption, is ever added). The section_intro
+    stacking fix above only pushed the paragraph down by the image's own
+    height plus a small fixed gap, with no allowance at all for that
+    caption - on a real production page (doc_146aab1ec668's own page 2,
+    whose narrow section_intro image carries a caption that wraps to
+    several lines in its narrow box), the caption and the paragraph
+    stacked below it overlapped exactly the way the image and paragraph
+    used to overlap before the original stacking fix existed."""
+    template = load_template("technical_v1")
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        image_path = Path(tmp_dir) / "image_001.png"
+        image_path.write_bytes(_TINY_PNG)
+        service = PptxService()
+        service.storage.asset_abs_path = lambda course_id, relative: image_path  # type: ignore[method-assign]
+
+        image = Block(
+            type=BlockType.IMAGE,
+            content={
+                "illustration_style": "section_intro",
+                "generated": True,
+                "path": "assets/image_001.png",
+                "caption": "Enterprise identities traverse a federated bridge to obtain short-lived AWS credentials.",
+            },
+            style=template.style_for(BlockType.IMAGE),
+            layout=BlockLayout(x=64.0, y=123.45, width=210.0, height=160.5),
+        )
+        paragraph = Block(
+            type=BlockType.PARAGRAPH,
+            content={"text": "On the job, you need federated access to AWS that satisfies auditors."},
+            style=template.style_for(BlockType.PARAGRAPH),
+            layout=BlockLayout(x=64.0, y=123.45, width=666.0, height=197.88),
+        )
+        document = CourseDocument(
+            document_id="doc_pptx", course_id="crs_pptx", course_title="PPTX Test",
+            template_id="technical_v1",
+            pages=[Page(id="page_1", page_number=1, kind="content", blocks=[image, paragraph])],
+        )
+        data = _run(service.export_pptx(document))
+
+    from pptx import Presentation
+
+    prs = Presentation(BytesIO(data))
+    shapes = list(prs.slides[0].shapes)
+    assert len(shapes) == 3  # picture, its caption, then the paragraph
+    picture_shape, caption_shape, paragraph_shape = shapes
+    assert paragraph_shape.top >= caption_shape.top + caption_shape.height, (
+        "the paragraph must start at or below the caption's bottom edge, not overlap it - "
+        "a caption is almost always more than one line in this narrow a box"
+    )
+
+
+def test_a_page_whose_own_declared_height_looks_normal_still_gets_scaled_down_when_stacking_would_overflow_it():
+    """Root-cause fix for a second real, confirmed bug on the SAME scale-
+    factor engine the test above covers: that fix only protects a page
+    whose own *declared* `page.size.height` is already a visible outlier
+    next to the document's other pages. But the PPTX-only section_intro
+    stacking transform (the fix two tests above, which converts the PDF
+    path's side-by-side float into a vertical stack) can, by itself, push
+    a page's real rendered content well past its own declared height -
+    which was never an outlier to begin with, since the PDF path never
+    stacks, so the stored page.size.height was sized correctly for the
+    FLOATED layout, not the stacked one. On a real production page
+    (doc_146aab1ec668's own page 19), this pushed a trailing CODE block
+    almost entirely off the bottom of an otherwise normally-sized slide.
+    The fix pre-scans the stacking-induced extra height and folds it into
+    the scale factor's denominator before any placement happens, so a
+    page like this now gets scaled down to compensate too."""
+    template = load_template("technical_v1")
+    from app.schemas.document import PageSize
+    import tempfile
+    from pathlib import Path
+
+    def normal_page(number: int) -> Page:
+        block = Block(
+            type=BlockType.PARAGRAPH, content={"text": f"Normal page {number}."},
+            style=template.style_for(BlockType.PARAGRAPH),
+            layout=BlockLayout(x=20.0, y=20.0, width=700.0, height=30.0),
+        )
+        return Page(
+            id=f"page_{number}", page_number=number, kind="content",
+            size=PageSize(width=794, height=1123), blocks=[block],
+        )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        image_path = Path(tmp_dir) / "image_001.png"
+        image_path.write_bytes(_TINY_PNG)
+        service = PptxService()
+        service.storage.asset_abs_path = lambda course_id, relative: image_path  # type: ignore[method-assign]
+
+        image = Block(
+            type=BlockType.IMAGE,
+            content={
+                "illustration_style": "section_intro", "generated": True,
+                "path": "assets/image_001.png",
+                "caption": "Trust policies govern which external identities can assume this role across every regional AWS account in the landing zone.",
+            },
+            style=template.style_for(BlockType.IMAGE),
+            layout=BlockLayout(x=64.0, y=900.0, width=210.0, height=100.0),
+        )
+        paragraph = Block(
+            type=BlockType.PARAGRAPH,
+            content={"text": "Review the trust policy before granting this role to any pipeline."},
+            style=template.style_for(BlockType.PARAGRAPH),
+            layout=BlockLayout(x=64.0, y=900.0, width=666.0, height=100.0),
+        )
+        trailing = Block(
+            type=BlockType.PARAGRAPH,
+            content={"text": "A trailing block positioned right after the pair's original, un-stacked footprint."},
+            style=template.style_for(BlockType.PARAGRAPH),
+            # The original (un-stacked) document positions this right
+            # after the pair's old, un-stacked footprint (900 + 100 =
+            # 1000) - comfortably inside this page's own declared 1123
+            # height, until stacking adds the image's real height plus
+            # its caption's own height on top of it.
+            layout=BlockLayout(x=64.0, y=1000.0, width=666.0, height=100.0),
+        )
+        overflow_page = Page(
+            id="page_overflow", page_number=4, kind="content",
+            size=PageSize(width=794, height=1123), blocks=[image, paragraph, trailing],
+        )
+        document = CourseDocument(
+            document_id="doc_pptx", course_id="crs_pptx", course_title="PPTX Test",
+            template_id="technical_v1",
+            pages=[normal_page(1), normal_page(2), normal_page(3), overflow_page],
+        )
+        data = _run(service.export_pptx(document))
+
+    from pptx import Presentation
+
+    prs = Presentation(BytesIO(data))
+    assert prs.slide_width / 9525 == 794  # the common page width - no outlier by declared size
+    assert prs.slide_height / 9525 == 1123  # the common page height - no outlier by declared size
+    trailing_shape = list(prs.slides[3].shapes)[-1]
+    assert trailing_shape.top + trailing_shape.height <= prs.slide_height + 100, (
+        "stacking a section_intro image+caption+paragraph can grow a page's real "
+        "rendered height well past its own declared page.size.height, even when "
+        "that declared size was never an outlier among the document's other pages - "
+        "the scale factor must account for this BEFORE placement, not after"
+    )
+
+
 def test_slide_size_follows_the_common_page_size_not_a_rare_overflow_page():
     """Root-cause fix for a real, confirmed bug: the canvas previously took
     the MAX width/height used by ANY page, reasoning that a shorter page
@@ -523,6 +681,88 @@ def test_rasterised_svg_is_scaled_to_fit_its_box_not_clipped_to_it():
     with Image.open(BytesIO(png_bytes)) as rendered:
         assert abs(rendered.width - actual_w) <= 1
         assert abs(rendered.height - actual_h) <= 1
+
+
+def test_rasterised_html_fragment_returns_its_own_rendered_size():
+    """Unit coverage for `_rasterize_html_fragment`: a `concept_experience`/
+    `toc` `.html` asset is a self-contained fragment with its own inline
+    `<style>` (see html_renderer.py's own comment on inlining it straight
+    into the PDF page's DOM rather than an `<img src=...>`, which cannot
+    render it at all) - it must come back as real PNG bytes sized to the
+    fragment's own actual rendered box, not the caller's (possibly
+    different) layout box."""
+    import tempfile
+    from pathlib import Path
+
+    from PIL import Image
+
+    fragment = (
+        '<div style="width:300px;height:150px;background:#eef;'
+        'display:flex;align-items:center;justify-content:center;'
+        'font-family:sans-serif;font-size:14px;">Federation flow</div>'
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        html_path = Path(tmp_dir) / "image_001.html"
+        html_path.write_text(fragment, encoding="utf-8")
+        png_bytes, actual_w, actual_h = _run(PptxService()._rasterize_html_fragment(html_path, 300.0))
+
+    assert abs(actual_w - 300.0) <= 2
+    assert abs(actual_h - 150.0) <= 2
+    with Image.open(BytesIO(png_bytes)) as rendered:
+        assert abs(rendered.width - actual_w) <= 1
+        assert abs(rendered.height - actual_h) <= 1
+
+
+def test_an_html_based_concept_experience_image_renders_a_real_picture_not_the_placeholder():
+    """Root-cause regression for a real, confirmed bug: a `concept_experience`
+    visual's `path` ends in `.html`, not `.svg` - `_image_bytes_for` used to
+    fall through to its generic "not an SVG, read the raw bytes" branch for
+    ANY other suffix, handing python-pptx's `add_picture` raw HTML markup as
+    if it were already a raster image. `add_picture` cannot identify that as
+    any image format, so the call failed and silently fell back to the
+    "Image not available" placeholder for a diagram that was, in fact,
+    present and correctly generated - confirmed on a real production export
+    (doc_146aab1ec668: an entire page's only content was this placeholder,
+    rendering as a visually blank slide). The PDF export never had this
+    problem (it inlines the same fragment's live markup directly)."""
+    import tempfile
+    from pathlib import Path
+
+    template = load_template("technical_v1")
+    fragment = (
+        '<div style="width:400px;height:200px;background:#fef;'
+        'font-family:sans-serif;font-size:16px;">Federation data flow</div>'
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        html_path = Path(tmp_dir) / "image_001.html"
+        html_path.write_text(fragment, encoding="utf-8")
+        service = PptxService()
+        service.storage.asset_abs_path = lambda course_id, relative: html_path  # type: ignore[method-assign]
+
+        block = Block(
+            type=BlockType.IMAGE,
+            content={"kind": "concept_experience", "path": "assets/image_001.html", "generated": True},
+            style=template.style_for(BlockType.IMAGE),
+            layout=BlockLayout(x=64.0, y=72.0, width=400.0, height=200.0),
+        )
+        document = CourseDocument(
+            document_id="doc_pptx", course_id="crs_pptx", course_title="PPTX Test",
+            template_id="technical_v1",
+            pages=[Page(id="page_1", page_number=1, kind="content", blocks=[block])],
+        )
+        data = _run(service.export_pptx(document))
+
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    prs = Presentation(BytesIO(data))
+    shapes = list(prs.slides[0].shapes)
+    assert any(shp.shape_type == MSO_SHAPE_TYPE.PICTURE for shp in shapes), (
+        "an html-based concept_experience visual must render as a real picture"
+    )
+    assert not any(
+        shp.has_text_frame and "Image not available" in shp.text_frame.text for shp in shapes
+    ), "must not fall back to the placeholder when the html asset is present and valid"
 
 
 def test_style_font_size_is_converted_from_css_px_to_real_points():

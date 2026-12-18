@@ -327,6 +327,49 @@ class DocxService:
             finally:
                 await browser.close()
 
+    async def _rasterize_html_fragment(self, html_path: Path, width_px: float) -> tuple[bytes, float, float]:
+        """Root-cause fix mirrored from pptx_service.py's identical bug -
+        see that method's own docstring for the full story. `_image_bytes_for`
+        used to read a `.html` concept_experience asset's raw markup as if
+        it were already a raster image, which python-docx's `add_picture`
+        cannot identify as any image format - the call failed and silently
+        fell back to "[Image not available]" for a diagram that was, in
+        fact, present and correctly generated."""
+        try:
+            from playwright.async_api import async_playwright
+        except ImportError as exc:  # pragma: no cover
+            raise RenderError(
+                "Playwright is not installed - cannot rasterise an HTML visual for DOCX export"
+            ) from exc
+
+        fragment = html_path.read_text(encoding="utf-8")
+        html = (
+            "<!doctype html><html><head><style>"
+            "html,body{margin:0;padding:0;background:transparent;}"
+            "</style></head><body>"
+            f'<div id="content" style="display:inline-block;">{fragment}</div>'
+            "</body></html>"
+        )
+
+        launch_kwargs: dict[str, object] = {"args": ["--no-sandbox"]}
+        executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+        if executable:
+            launch_kwargs["executable_path"] = executable
+
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(**launch_kwargs)
+            try:
+                page = await browser.new_page(viewport={"width": max(2000, int(round(width_px))), "height": 50})
+                await page.set_content(html, wait_until="load")
+                locator = page.locator("#content")
+                box = await locator.bounding_box()
+                png = await locator.screenshot(type="png", omit_background=True)
+                width = box["width"] if box else width_px
+                height = box["height"] if box else width_px
+                return png, float(width), float(height)
+            finally:
+                await browser.close()
+
     @staticmethod
     def _escape_html(text: str) -> str:
         return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
@@ -435,9 +478,17 @@ html,body{{margin:0;padding:0;background:transparent;}}
         abs_path = self.storage.asset_abs_path(course_id, path)
         if not abs_path.exists():
             return None
-        if abs_path.suffix.lower() == ".svg":
+        suffix = abs_path.suffix.lower()
+        if suffix == ".svg":
             try:
                 png, _actual_w, _actual_h = await self._rasterize_svg(abs_path, width_px, height_px)
+                return png
+            except Exception as exc:  # noqa: BLE001 - never fail the whole export over one asset
+                log.warning("Could not rasterise %s for DOCX export: %s", abs_path, exc)
+                return None
+        if suffix == ".html":
+            try:
+                png, _actual_w, _actual_h = await self._rasterize_html_fragment(abs_path, width_px)
                 return png
             except Exception as exc:  # noqa: BLE001 - never fail the whole export over one asset
                 log.warning("Could not rasterise %s for DOCX export: %s", abs_path, exc)

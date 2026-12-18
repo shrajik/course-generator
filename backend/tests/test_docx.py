@@ -381,6 +381,82 @@ def test_rasterised_svg_is_scaled_to_fit_its_box_not_clipped_to_it():
         assert abs(rendered.height - actual_h) <= 1
 
 
+def test_rasterised_html_fragment_returns_its_own_rendered_size():
+    """Unit coverage mirrored from test_pptx.py's identical fix: a
+    `concept_experience`/`toc` `.html` asset is a self-contained fragment
+    with its own inline `<style>` - it must come back as real PNG bytes
+    sized to the fragment's own actual rendered box."""
+    import tempfile
+    from pathlib import Path
+
+    from PIL import Image
+
+    fragment = (
+        '<div style="width:300px;height:150px;background:#eef;'
+        'display:flex;align-items:center;justify-content:center;'
+        'font-family:sans-serif;font-size:14px;">Federation flow</div>'
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        html_path = Path(tmp_dir) / "image_001.html"
+        html_path.write_text(fragment, encoding="utf-8")
+        png_bytes, actual_w, actual_h = _run(DocxService()._rasterize_html_fragment(html_path, 300.0))
+
+    assert abs(actual_w - 300.0) <= 2
+    assert abs(actual_h - 150.0) <= 2
+    with Image.open(BytesIO(png_bytes)) as rendered:
+        assert abs(rendered.width - actual_w) <= 1
+        assert abs(rendered.height - actual_h) <= 1
+
+
+def test_an_html_based_concept_experience_image_renders_a_real_picture_not_the_placeholder():
+    """Root-cause regression mirrored from test_pptx.py's identical bug: a
+    `concept_experience` visual's `path` ends in `.html`, not `.svg` -
+    `_image_bytes_for` used to fall through to its generic "not an SVG,
+    read the raw bytes" branch for ANY other suffix, handing python-docx's
+    `add_picture` raw HTML markup as if it were already a raster image,
+    which it cannot identify as any image format - the call failed and
+    silently fell back to "[Image not available]" for a diagram that was,
+    in fact, present and correctly generated."""
+    import tempfile
+    from pathlib import Path
+
+    template = load_template("technical_v1")
+    fragment = (
+        '<div style="width:400px;height:200px;background:#fef;'
+        'font-family:sans-serif;font-size:16px;">Federation data flow</div>'
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        html_path = Path(tmp_dir) / "image_001.html"
+        html_path.write_text(fragment, encoding="utf-8")
+        service = DocxService()
+        service.storage.asset_abs_path = lambda course_id, relative: html_path  # type: ignore[method-assign]
+
+        block = Block(
+            type=BlockType.IMAGE,
+            content={"kind": "concept_experience", "path": "assets/image_001.html", "generated": True},
+            style=template.style_for(BlockType.IMAGE),
+            layout=BlockLayout(x=64.0, y=72.0, width=400.0, height=200.0),
+        )
+        document = CourseDocument(
+            document_id="doc_docx", course_id="crs_docx", course_title="DOCX Test",
+            template_id="technical_v1",
+            pages=[Page(id="page_1", page_number=1, kind="content", blocks=[block])],
+        )
+        data = _run(service.export_docx(document))
+
+    from docx import Document
+
+    doc = Document(BytesIO(data))
+    all_text = "\n".join(p.text for p in doc.paragraphs)
+    assert "Image not available" not in all_text
+    has_picture = any(
+        run._element.findall(".//{http://schemas.openxmlformats.org/drawingml/2006/main}blip")
+        for para in doc.paragraphs
+        for run in para.runs
+    )
+    assert has_picture, "an html-based concept_experience visual must render as a real picture"
+
+
 def test_section_intro_image_and_its_paragraph_can_never_overlap():
     """Root-cause difference from pptx_service.py's own fix: a
     section_intro image and the paragraph right after it share the SAME

@@ -156,18 +156,47 @@ def test_activity_is_created_after_save(activity_client):
     assert _actions(response) == ["updated", "created"]
 
 
-def test_activity_is_created_after_export(activity_client):
-    _register(activity_client, _email("act-export"))
+def test_activity_is_created_after_export(activity_client, monkeypatch):
+    # Root-cause fix for a real, confirmed bug: this test used to export
+    # right after creating/saving the course, as its own newly-registered
+    # (default-role AUTHOR) user. That has never actually been allowed in
+    # this app: `user_can_export_pdf` (app/api/course_authorization.py)
+    # only lets an author export a PDF once the course has passed final SME
+    # approval - exporting pre-approval has always 403'd for this role, this
+    # test simply never ran against a real database before to catch it. The
+    # same submit -> request-changes -> resubmit -> approve workflow
+    # test_activity_records_submit_request_changes_and_approve already
+    # drives for real is reused here, so the export actually happens in the
+    # one state production ever allows it in.
+    admin_email, reviewer_email = _make_admin_and_reviewer(activity_client, monkeypatch)
+
+    author_email = _email("act-export")
+    _register(activity_client, author_email)
     course = _create_course(activity_client)
     activity_client.put(
         f"/api/documents/{course['document_id']}", json=_document_payload(course)
     )
+    submit = activity_client.post(f"/api/courses/{course['course_id']}/submit-for-review")
+    assert submit.status_code == 200, submit.text
+    activity_client.post("/auth/logout")
 
+    _login(activity_client, reviewer_email)
+    approve = activity_client.post(f"/api/courses/{course['course_id']}/approve")
+    assert approve.status_code == 200, approve.text
+    activity_client.post("/auth/logout")
+
+    _login(activity_client, author_email)
     export = activity_client.post(f"/api/documents/{course['document_id']}/export/pdf")
     assert export.status_code == 200, export.text
 
     response = activity_client.get(f"/api/courses/{course['course_id']}/activity")
-    assert _actions(response) == ["exported", "updated", "created"]
+    assert _actions(response) == [
+        "exported",
+        "approved",
+        "submitted_for_review",
+        "updated",
+        "created",
+    ]
 
 
 def test_activity_records_submit_request_changes_and_approve(activity_client, monkeypatch):
