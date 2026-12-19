@@ -539,6 +539,21 @@ Rules:
   add, remove, rename, reorder, split or merge, plus a concrete reason.
 - Be conservative: propose changes that measurably improve learning progression,
   not cosmetic rewording.
+- This is a SINGLE PASS: there will be no follow-up review of this same table
+  of contents, so be exhaustive right now. Before answering, check every one
+  of: missing foundational concepts, duplicate or overlapping chapters/
+  sections, poor ordering, connectivity gaps (see below), and whether the
+  structure matches the required TOC LEVEL depth. Surface every genuine issue
+  you find in this one pass - do not hold any back, and do not pad a thin
+  review with trivial rewording just to have more to report.
+- If, after that exhaustive check, the table of contents already has no
+  genuine issue left (already requested changes are reflected, no missing
+  concepts, no duplicates, correct ordering, full connectivity, correct TOC
+  LEVEL depth, and any USER REQUEST below is already satisfied), do NOT
+  invent a change. Return `suggested_toc` identical to the current table of
+  contents, leave `changes` empty, and say plainly in `reasoning` that it is
+  already sound and why - never fabricate a cosmetic rename or reorder just
+  to appear to have found something.
 - Every chapter must connect logically to the chapters immediately before and
   after it: it should build on concepts already introduced earlier in the
   course and set up what the next chapter covers. Never propose a chapter that
@@ -553,6 +568,11 @@ Rules:
   chapter) - never assume knowledge nothing before it has actually taught.
   Forward-referencing unintroduced material is exactly as much a
   connectivity break as an unrelated disconnected topic.
+- If a USER REQUEST is given below, it is this review's primary goal:
+  satisfy it exactly (e.g. add the chapter it asks for, merge the chapters
+  it names, shift the level it describes), then fit the result back into a
+  connected, properly-leveled table of contents. Do not ignore it or
+  substitute your own general critique for it.
 """
 
 _TOC_LEVEL_NAMES = {1: "Chapter", 2: "Section", 3: "Subsection", 4: "Topic"}
@@ -593,6 +613,23 @@ section must have at least one subsection{" ; every subsection must have at leas
 Never exceed level {level} - a node at the deepest allowed level
 ({_TOC_LEVEL_NAMES[level]}) must have NO children of its own.
 """
+    user_instruction = request.user_instruction.strip()
+    user_instruction_block = (
+        f"\nUSER REQUEST (this review's primary goal - satisfy it exactly, then fit "
+        f"the result back into a connected, properly-leveled table of contents):\n"
+        f"{user_instruction}\n"
+        if user_instruction
+        else ""
+    )
+    review_focus = (
+        "Carry out the USER REQUEST above precisely."
+        if user_instruction
+        else (
+            "Review the table of contents for: missing foundational concepts, "
+            "duplicate or overlapping chapters, poor ordering, and gaps in the "
+            "learning progression."
+        )
+    )
     return f"""\
 COURSE TITLE: {request.course_title}
 TARGET AUDIENCE: {request.audience or "(not specified)"}
@@ -607,14 +644,13 @@ DO'S:
 
 DON'TS:
 {_bullets(request.donts)}
-
-Review the table of contents for: missing foundational concepts, duplicate or
-overlapping chapters, poor ordering, and gaps in the learning progression.
-Every chapter must connect logically to the ones immediately before and after
-it, forming one continuous learning progression - not a set of disconnected
-topics. The same applies one level down between sections, between
-subsections, and (at 4-Level depth) between topics - never assume a learner
-already knows something nothing earlier in the TOC has actually taught.
+{user_instruction_block}
+{review_focus} Every chapter must connect logically to the ones immediately
+before and after it, forming one continuous learning progression - not a set
+of disconnected topics. The same applies one level down between sections,
+between subsections, and (at 4-Level depth) between topics - never assume a
+learner already knows something nothing earlier in the TOC has actually
+taught.
 Then return the improved table of contents, matching the exact TOC LEVEL
 depth above, the list of changes and your reasoning.
 """

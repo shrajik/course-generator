@@ -443,6 +443,10 @@ export interface ImproveTocRequest {
   chapter_count?: number | null;
   /** How many levels deep the TOC should nest. Omitted = backend default (3). */
   toc_level?: TocLevel;
+  /** A one-off, free-text nudge for this particular review call (e.g. "add
+   * a chapter on deployment"). Empty/omitted = the AI runs its own general
+   * critique only. */
+  user_instruction?: string;
 }
 
 export interface TocChange {

@@ -40,6 +40,13 @@ _CHAPTER_COUNT_RE = re.compile(r"TARGET CHAPTER COUNT: the learner wants exactly
 # f-string (app.agents.prompts) wraps this phrase onto two lines, so a
 # literal space here would never match the real rendered prompt at all.
 _TOC_LEVEL_DIRECTIVE_RE = re.compile(r"must nest exactly (\d+) levels\s+deep")
+# `toc_user`'s own f-string (app.agents.prompts) renders this block only
+# when ImproveTocRequest.user_instruction is non-empty - DOTALL so the
+# instruction's own text (which may itself span multiple lines) is captured
+# whole, stopping at the blank line toc_user always leaves after it.
+_USER_INSTRUCTION_RE = re.compile(
+    r"USER REQUEST \(this review's primary goal[^)]*\):\n(.+?)\n\n", re.DOTALL
+)
 _BLOCK_ID_RE = re.compile(r"block_[0-9a-f]{6,}")
 
 _LOREM = (
@@ -305,6 +312,8 @@ def _build_nested_sections(
 
 
 def _improve_toc(user: str) -> dict[str, Any]:
+    instruction_match = _USER_INSTRUCTION_RE.search(user)
+    instruction = instruction_match.group(1).strip() if instruction_match else ""
     titles = _TOC_TOP_LEVEL_RE.findall(user) or ["Introduction"]
     level_match = _TOC_LEVEL_DIRECTIVE_RE.search(user)
     toc_level = int(level_match.group(1)) if level_match else None
@@ -317,26 +326,33 @@ def _improve_toc(user: str) -> dict[str, Any]:
             "notes": "",
         }
 
+    # A prior Apply Changes may have already added the capstone this mock
+    # proposes below - re-proposing (and duplicating) it on every later
+    # review would be exactly the "keeps suggesting what's already fixed"
+    # bug reported against this feature, so check first.
+    has_capstone = any(t.strip().lower() == "putting it all together" for t in titles)
     suggested = [_chapter_entry(t) for t in titles]
-    suggested.append(
-        {
-            "title": "Putting It All Together",
-            "sections": (
-                _build_nested_sections("Putting It All Together", nesting_levels)
-                if nesting_levels
-                else ["Capstone walkthrough"]
-            ),
-            "notes": "Added by the mock planner",
-        }
-    )
-    changes = [
-        {
-            "action": "add",
-            "target": "",
-            "proposed": "Putting It All Together",
-            "reason": "The course ends without a chapter that integrates the material.",
-        }
-    ]
+    changes: list[dict[str, Any]] = []
+    if not has_capstone:
+        suggested.append(
+            {
+                "title": "Putting It All Together",
+                "sections": (
+                    _build_nested_sections("Putting It All Together", nesting_levels)
+                    if nesting_levels
+                    else ["Capstone walkthrough"]
+                ),
+                "notes": "Added by the mock planner",
+            }
+        )
+        changes.append(
+            {
+                "action": "add",
+                "target": "",
+                "proposed": "Putting It All Together",
+                "reason": "The course ends without a chapter that integrates the material.",
+            }
+        )
     count_match = _CHAPTER_COUNT_RE.search(user)
     if count_match:
         target_count = int(count_match.group(1))
@@ -367,14 +383,19 @@ def _improve_toc(user: str) -> dict[str, Any]:
                     "reason": "Trimming to the learner's requested chapter count.",
                 }
             )
+    if instruction:
+        reasoning = f"Following your request: {instruction} "
+    elif not changes:
+        reasoning = "Already sound: no missing concepts, duplicates or ordering issues found."
+    else:
+        reasoning = "The existing order is sound. "
+    if not instruction and changes:
+        reasoning += "One integrative closing chapter would consolidate the learning."
     return {
         "suggested_toc": suggested,
         "changes": changes,
-        "reasoning": (
-            "The existing order is sound. One integrative closing chapter would "
-            "consolidate the learning."
-        ),
-        "missing_concepts": ["An integrative capstone"],
+        "reasoning": reasoning,
+        "missing_concepts": [] if has_capstone else ["An integrative capstone"],
         "duplicate_topics": [],
     }
 

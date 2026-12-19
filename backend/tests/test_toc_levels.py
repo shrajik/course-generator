@@ -22,7 +22,14 @@ from app.course.blocks.normalizer import build_block
 from app.course.templates.registry import load_template
 from app.schemas.blocks import BlockType
 from app.schemas.blueprint import BlueprintChapter, ChapterSection, CourseBlueprint
-from app.schemas.course import CourseInput, GenerateRequest, ImproveTocRequest, TocItem, TocSection
+from app.schemas.course import (
+    CourseInput,
+    GenerateRequest,
+    ImproveTocRequest,
+    ImproveTocResponse,
+    TocItem,
+    TocSection,
+)
 from app.schemas.document import Block, BlockLayout, BlockMeta, BlockStyle
 from app.schemas.draft import DraftBlock
 from app.services.docx_service import DocxService
@@ -162,6 +169,37 @@ def test_toc_system_demands_connectivity_below_chapter_level_too():
     assert "forward" in prompts.TOC_SYSTEM.lower() or "assume" in prompts.TOC_SYSTEM.lower()
 
 
+def test_toc_system_prioritizes_an_explicit_user_request():
+    assert "user request" in prompts.TOC_SYSTEM.lower()
+
+
+def test_toc_system_demands_an_exhaustive_single_pass():
+    assert "single pass" in prompts.TOC_SYSTEM.lower()
+
+
+def test_toc_system_forbids_inventing_changes_when_none_are_needed():
+    lowered = prompts.TOC_SYSTEM.lower()
+    assert "invent a change" in lowered
+    assert "leave `changes` empty" in lowered
+
+
+def test_toc_user_omits_user_request_block_when_not_given():
+    request = ImproveTocRequest(course_title="X", template="technical")
+    rendered = toc_user(request, load_template("technical"))
+    assert "USER REQUEST" not in rendered
+
+
+def test_toc_user_renders_an_explicit_user_request_verbatim():
+    request = ImproveTocRequest(
+        course_title="X",
+        template="technical",
+        user_instruction="Add a chapter on deployment and CI/CD.",
+    )
+    rendered = toc_user(request, load_template("technical"))
+    assert "USER REQUEST" in rendered
+    assert "Add a chapter on deployment and CI/CD." in rendered
+
+
 # --- end-to-end through the mock AI client -----------------------------------
 
 
@@ -186,6 +224,61 @@ async def test_improve_toc_level_4_produces_exactly_three_levels_of_nesting(serv
     subsection = section.sections[0]
     topic = subsection.sections[0]
     assert topic.sections == []  # the deepest allowed level has no children
+
+
+async def test_improve_toc_honors_an_explicit_user_instruction(service):
+    response = await service.improve_toc(
+        ImproveTocRequest(
+            course_title="Intro to Networking",
+            toc=[TocItem(title="Chapter One")],
+            template="technical",
+            user_instruction="Add a chapter on deployment and CI/CD.",
+        )
+    )
+    assert "Add a chapter on deployment and CI/CD." in response.reasoning
+
+
+async def test_improve_toc_does_not_repeat_a_suggestion_already_applied(service):
+    """Regression for: re-opening Improve with AI after Apply Changes kept
+    re-suggesting (and duplicating) the same capstone chapter it had just
+    added on the previous pass."""
+    first = await service.improve_toc(
+        ImproveTocRequest(
+            course_title="Intro to Networking",
+            toc=[TocItem(title="Chapter One")],
+            template="technical",
+        )
+    )
+    assert any(c.action == "add" for c in first.changes)
+
+    applied_toc = [
+        TocItem(title=item.title, sections=item.sections, notes=item.notes)
+        for item in first.suggested_toc
+    ]
+    second = await service.improve_toc(
+        ImproveTocRequest(course_title="Intro to Networking", toc=applied_toc, template="technical")
+    )
+
+    titles = [item.title for item in second.suggested_toc]
+    assert titles.count("Putting It All Together") == 1
+    assert second.changes == []
+    assert "already sound" in second.reasoning.lower()
+
+
+def test_improve_toc_response_rejects_duplicate_top_level_chapter_titles():
+    """A structurally broken suggestion (two chapters with the same title)
+    must never be constructible at all - not just rejected later by some
+    separate 'apply' check - so it can never reach Apply Changes."""
+    with pytest.raises(ValueError, match="Duplicate section title"):
+        ImproveTocResponse(
+            suggested_toc=[TocItem(title="Fundamentals"), TocItem(title="fundamentals")]
+        )
+
+
+def test_improve_toc_response_accepts_a_structurally_sound_suggestion():
+    ImproveTocResponse(
+        suggested_toc=[TocItem(title="Fundamentals"), TocItem(title="Advanced Topics")]
+    )
 
 
 # --- recursive planner reconciliation ----------------------------------------

@@ -1,8 +1,8 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, ArrowRight, Plus, Sparkles } from "lucide-react";
+import { ArrowLeft, ArrowRight, CheckCircle2, Plus, Sparkles, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { StepHeader } from "@/components/ui/StepHeader";
 import { ChapterItem, type DragState } from "./ChapterItem";
@@ -19,6 +19,7 @@ import {
   moveWithinParent,
   removeAtPath,
   setAtPath,
+  validateTocStructure,
 } from "@/lib/utils/toc";
 
 function move<T>(items: T[], from: number, to: number): T[] {
@@ -44,6 +45,17 @@ export function TocEditor() {
   const [suggestion, setSuggestion] = useState<ImproveTocResponse | null>(null);
   const [improving, setImproving] = useState(false);
   const [improveError, setImproveError] = useState<string | null>(null);
+  const [instruction, setInstruction] = useState("");
+  const [applyFeedback, setApplyFeedback] = useState<
+    { kind: "success" | "error"; message: string } | null
+  >(null);
+  const applyFeedbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showApplyFeedback = (feedback: { kind: "success" | "error"; message: string }) => {
+    if (applyFeedbackTimer.current) clearTimeout(applyFeedbackTimer.current);
+    setApplyFeedback(feedback);
+    applyFeedbackTimer.current = setTimeout(() => setApplyFeedback(null), 5000);
+  };
 
   const toc = draft.toc;
   const estimate = useMemo(() => estimateFromToc(toc), [toc]);
@@ -143,6 +155,7 @@ export function TocEditor() {
         donts: draft.donts,
         chapter_count: draft.chapterCount,
         toc_level: draft.tocLevel,
+        user_instruction: instruction.trim(),
       });
       setSuggestion(response);
     } catch (caught) {
@@ -156,15 +169,29 @@ export function TocEditor() {
 
   const applySuggestion = () => {
     if (!suggestion) return;
-    setToc(
-      suggestion.suggested_toc.map((item) => ({
-        title: item.title,
-        sections: item.sections ?? [],
-        notes: item.notes ?? "",
-      })),
-    );
+    const nextToc = suggestion.suggested_toc.map((item) => ({
+      title: item.title,
+      sections: item.sections ?? [],
+      notes: item.notes ?? "",
+    }));
+    // The backend already guarantees suggested_toc has no duplicate/blank
+    // titles or over-deep nesting (ImproveTocResponse's own validator) -
+    // this re-check is defense-in-depth on the exact object about to be
+    // committed, so a broken outline can never silently replace the user's
+    // real one and get reported as a success.
+    const problems = validateTocStructure(nextToc);
+    if (problems.length > 0) {
+      showApplyFeedback({
+        kind: "error",
+        message: `Could not apply these suggestions: ${problems.join(" ")}`,
+      });
+      return;
+    }
+    setToc(nextToc);
     setDialogOpen(false);
     setSuggestion(null);
+    setInstruction("");
+    showApplyFeedback({ kind: "success", message: "Changes applied successfully!" });
   };
 
   // --- Continue to Review & Generate ---------------------------------------
@@ -197,6 +224,24 @@ export function TocEditor() {
           Add Chapter
         </Button>
       </StepHeader>
+
+      {applyFeedback ? (
+        <div
+          className={
+            "mt-4 flex items-center gap-2 rounded-[10px] border px-3.5 py-2.5 text-[12.5px] " +
+            (applyFeedback.kind === "success"
+              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+              : "border-red-200 bg-red-50 text-red-800")
+          }
+        >
+          {applyFeedback.kind === "success" ? (
+            <CheckCircle2 size={15} className="shrink-0" />
+          ) : (
+            <XCircle size={15} className="shrink-0" />
+          )}
+          {applyFeedback.message}
+        </div>
+      ) : null}
 
       <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_212px]">
         <div>
@@ -268,10 +313,14 @@ export function TocEditor() {
         error={improveError}
         suggestion={suggestion}
         currentToc={toc}
+        instruction={instruction}
+        onInstructionChange={setInstruction}
+        onRegenerate={handleImprove}
         onApply={applySuggestion}
         onCancel={() => {
           setDialogOpen(false);
           setSuggestion(null);
+          setInstruction("");
         }}
       />
     </section>

@@ -13,6 +13,9 @@ interface ImproveTocDialogProps {
   error: string | null;
   suggestion: ImproveTocResponse | null;
   currentToc: TocItem[];
+  instruction: string;
+  onInstructionChange: (value: string) => void;
+  onRegenerate: () => void;
   onApply: () => void;
   onCancel: () => void;
 }
@@ -36,6 +39,9 @@ export function ImproveTocDialog({
   error,
   suggestion,
   currentToc,
+  instruction,
+  onInstructionChange,
+  onRegenerate,
   onApply,
   onCancel,
 }: ImproveTocDialogProps) {
@@ -63,6 +69,30 @@ export function ImproveTocDialog({
         </>
       }
     >
+      <div className="mb-4 rounded-[10px] border border-line bg-canvas p-3">
+        <label htmlFor="toc-improve-instruction" className="mb-1.5 block text-[12px] font-semibold uppercase tracking-wide text-ink-500">
+          Tell the AI what to change (optional)
+        </label>
+        <textarea
+          id="toc-improve-instruction"
+          value={instruction}
+          onChange={(event) => onInstructionChange(event.target.value)}
+          disabled={loading}
+          rows={2}
+          placeholder={
+            'e.g. "Add a chapter on deployment and CI/CD", "Merge chapters 2 and 3", ' +
+            '"Make this more beginner-friendly"'
+          }
+          className="w-full resize-none rounded-[8px] border border-line bg-white px-3 py-2 text-[12.5px] text-ink outline-none placeholder:text-ink-400 transition-colors focus:border-brand-500 disabled:opacity-60"
+        />
+        <div className="mt-2 flex justify-end">
+          <Button size="sm" variant="outline" onClick={onRegenerate} disabled={loading}>
+            <RefreshCw size={13} className={loading ? "animate-spin" : undefined} />
+            {suggestion ? "Regenerate with this" : "Generate suggestions"}
+          </Button>
+        </div>
+      </div>
+
       {loading ? (
         <div className="flex items-center gap-3 py-10 text-[13px] text-ink-500">
           <RefreshCw size={16} className="animate-spin text-brand-600" />

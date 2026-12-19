@@ -11,7 +11,7 @@
  * it always has.
  */
 
-import type { TocSection } from "@/lib/types/course";
+import type { TocItem, TocSection } from "@/lib/types/course";
 
 /** How deep a TOC may nest below the chapter - 2 for 3-Level (Section,
  * Subsection), 3 for 4-Level (+ Topic). Mirrors MAX_TOC_DEPTH - 2 in
@@ -140,4 +140,48 @@ export function flattenDescendantTitles(sections: TocSection[]): string {
  * `.length` read in estimate.ts once sections can nest. */
 export function countAllNodes(sections: TocSection[]): number {
   return sections.reduce((total, s) => total + 1 + countAllNodes(s.sections), 0);
+}
+
+function duplicateSiblingTitles(titles: string[]): string[] {
+  const seen = new Set<string>();
+  const duplicates: string[] = [];
+  for (const title of titles) {
+    const key = title.trim().toLowerCase();
+    if (seen.has(key)) duplicates.push(title);
+    else seen.add(key);
+  }
+  return duplicates;
+}
+
+function walkSectionProblems(sections: TocSection[], problems: string[]): void {
+  for (const duplicate of duplicateSiblingTitles(sections.map((s) => s.title))) {
+    problems.push(`Duplicate section "${duplicate}" under the same parent.`);
+  }
+  for (const section of sections) {
+    if (!section.title.trim()) problems.push("A section has no title.");
+    walkSectionProblems(section.sections, problems);
+  }
+}
+
+/** Defense-in-depth structural check run right before Apply Changes commits
+ * an AI suggestion - the backend's own schema validator (see
+ * app.schemas.course.ImproveTocResponse) already guarantees any suggestion
+ * that reaches here has no duplicate/blank titles or over-deep nesting, but
+ * this re-checks on the exact object about to be applied so a broken TOC can
+ * never silently land in the user's course, whatever produced it. Returns a
+ * list of human-readable problems - empty means it's safe to apply. */
+export function validateTocStructure(toc: TocItem[]): string[] {
+  const problems: string[] = [];
+  if (toc.length === 0) {
+    problems.push("The table of contents has no chapters.");
+    return problems;
+  }
+  for (const duplicate of duplicateSiblingTitles(toc.map((item) => item.title))) {
+    problems.push(`Duplicate chapter "${duplicate}".`);
+  }
+  for (const chapter of toc) {
+    if (!chapter.title.trim()) problems.push("A chapter has no title.");
+    walkSectionProblems(chapter.sections, problems);
+  }
+  return problems;
 }

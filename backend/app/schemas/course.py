@@ -526,6 +526,12 @@ class ImproveTocRequest(BaseModel):
     # only these two options exposed - never 1, 2 or 5 - so this is a
     # closed set, not a bare ge/le range.
     toc_level: int = Field(default=3)
+    # A one-off, free-text nudge for THIS particular review call (e.g. "add
+    # a chapter on deployment", "merge chapters 2 and 3", "make it more
+    # beginner-friendly") - distinct from dos/donts, which are fixed,
+    # course-wide preferences set once at creation. Empty = the AI runs its
+    # own general critique only, same as before this field existed.
+    user_instruction: str = Field(default="", max_length=2000)
 
     @field_validator("toc", mode="before")
     @classmethod
@@ -559,6 +565,19 @@ class ImproveTocResponse(BaseModel):
     reasoning: str = ""
     missing_concepts: list[str] = Field(default_factory=list)
     duplicate_topics: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_suggested_toc_structure(self) -> "ImproveTocResponse":
+        # Each TocItem already validates its OWN descendants (sections,
+        # subsections, topics) via its own model_validator - this call adds
+        # the one check nothing else does: duplicate chapter titles and a
+        # too-deep tree across the suggested_toc's TOP level itself. A
+        # structurally broken suggestion (e.g. two chapters with the same
+        # title) must never reach "Apply Changes" - for a real AI call this
+        # raises ValidationError, which AzureOpenAIClient.structured's one
+        # repair pass catches and asks the model to fix before giving up.
+        validate_section_tree(self.suggested_toc, level=1)
+        return self
 
 
 class GenerateRequest(BaseModel):

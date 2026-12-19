@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -105,6 +105,20 @@ export function EditorToolbar({
   const [menuOpen, setMenuOpen] = useState(false);
   const [chapterOpen, setChapterOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const exportBox = useRef<HTMLDivElement>(null);
+  const anyExporting = exporting || exportingPptx || exportingDocx;
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const close = (event: MouseEvent) => {
+      if (exportBox.current && !exportBox.current.contains(event.target as Node)) {
+        setExportOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [exportOpen]);
 
   // --- review/approval workflow --------------------------------------------
   const isOwner = Boolean(review?.owner_id && review.owner_id === currentUserId);
@@ -326,35 +340,58 @@ export function EditorToolbar({
           Preview
         </Button>
 
-        <Button
-          size="sm"
-          className="shrink-0"
-          onClick={onExport}
-          disabled={exporting || exportingPptx || exportingDocx || saving}
-        >
-          {exporting ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
-          Export PDF
-        </Button>
-
-        <Button
-          size="sm"
-          className="shrink-0"
-          onClick={onExportPptx}
-          disabled={exporting || exportingPptx || exportingDocx || saving}
-        >
-          {exportingPptx ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
-          Export PPTX
-        </Button>
-
-        <Button
-          size="sm"
-          className="shrink-0"
-          onClick={onExportDocx}
-          disabled={exporting || exportingPptx || exportingDocx || saving}
-        >
-          {exportingDocx ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
-          Export Word
-        </Button>
+        <div className="relative shrink-0" ref={exportBox}>
+          <Button
+            size="sm"
+            className="shrink-0"
+            onClick={() => setExportOpen((open) => !open)}
+            disabled={anyExporting || saving}
+          >
+            {anyExporting ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+            Export
+            <ChevronDown size={13} />
+          </Button>
+          {exportOpen ? (
+            <div className="absolute right-0 top-9 z-30 w-40 overflow-hidden rounded-[10px] border border-line bg-white py-1 shadow-pop">
+              <button
+                type="button"
+                onClick={() => {
+                  setExportOpen(false);
+                  onExport();
+                }}
+                disabled={anyExporting || saving}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] text-ink hover:bg-canvas disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {exporting ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                Export PDF
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExportOpen(false);
+                  onExportPptx();
+                }}
+                disabled={anyExporting || saving}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] text-ink hover:bg-canvas disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {exportingPptx ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                Export PPTX
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExportOpen(false);
+                  onExportDocx();
+                }}
+                disabled={anyExporting || saving}
+                className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] text-ink hover:bg-canvas disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {exportingDocx ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                Export Word
+              </button>
+            </div>
+          ) : null}
+        </div>
 
         {activity ? (
           <div className="relative shrink-0">
