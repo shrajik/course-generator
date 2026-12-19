@@ -77,6 +77,12 @@ class AuditReport(BaseModel):
     document_id: str
     generated_at: str
     source_count: int
+    # "sources" = checked against the creator's own uploaded documents, the
+    # normal and strongest case. "research" = no source documents were
+    # uploaded, so this report instead used the Research agent's own facts
+    # for this course - a materially weaker basis a reviewer should know
+    # about (see `app.course.research_evidence`).
+    evidence_basis: Literal["sources", "research"] = "sources"
     ai_used: bool = False
     sentences_checked: int = 0
     cited_sentences: int = 0

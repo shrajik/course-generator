@@ -1897,8 +1897,12 @@ class CourseService:
                     document, self.storage.load_all_chapters(record.course_id), template, storage=self.storage
                 )
                 await self._save_document(document)
-            # The finished course is checked against the creator's own documents.
-            if record.input.source_ids and self.settings.enable_fact_check:
+            # The finished course is checked against the creator's own
+            # documents - or, with none uploaded, against its own research
+            # notes instead (see AuditService.run/research_evidence_library):
+            # either way, never skipped outright just because it was never
+            # given a source document.
+            if self.settings.enable_fact_check:
                 with metrics_phase("fact_check"):
                     warnings.extend(await self._audit_after_generation(record, document))
 

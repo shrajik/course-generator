@@ -444,11 +444,28 @@ def test_generating_a_course_with_sources_audits_it_automatically(client):
     assert set(report["summary"]) >= {"findings", "open", "by_kind", "by_severity", "supported_percent"}
 
 
-def test_a_course_without_sources_is_not_audited_and_the_endpoint_says_why(client):
+def test_a_course_without_sources_falls_back_to_its_own_research_notes(client):
+    """Industry-research gap P1-3: a from-scratch course (no uploaded source
+    documents) is no longer skipped entirely - it is checked against the
+    Research agent's own facts for that course instead, a weaker but real
+    basis, and the report says so."""
     course = client.post("/api/courses", json={
         "course_title": "T", "toc": [{"title": "One"}], "target_audience": "A", "template": "technical", "run_planner": False,
     }).json()
     client.post(f"/api/courses/{course['course_id']}/generate", json={"mode": "sync"})
+    report = client.get(f"/api/courses/{course['course_id']}/audit").json()
+    assert report["evidence_basis"] == "research" and report["source_count"] == 0
+    assert any("no uploaded source documents" in w for w in report["warnings"])
+
+    rerun = client.post(f"/api/courses/{course['course_id']}/audit").json()
+    assert rerun["evidence_basis"] == "research"
+
+
+def test_a_course_with_no_sources_and_no_research_still_refuses(client):
+    course = client.post("/api/courses", json={
+        "course_title": "T", "toc": [{"title": "One"}], "target_audience": "A", "template": "technical", "run_planner": False,
+    }).json()
+    client.post(f"/api/courses/{course['course_id']}/generate", json={"mode": "sync", "skip_research": True})
     assert client.get(f"/api/courses/{course['course_id']}/audit").status_code == 404
     rerun = client.post(f"/api/courses/{course['course_id']}/audit")
     assert rerun.status_code == 409 and "no source documents" in rerun.json()["error"]["message"]

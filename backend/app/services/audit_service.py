@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Literal
 
 from app.agents.auditor import AuditorAgent
 from app.core.config import Settings, get_settings
@@ -23,6 +24,7 @@ from app.course.fact_check import (
     extract_refs,
     verification_candidates,
 )
+from app.course.research_evidence import research_evidence_library
 from app.schemas.audit import AuditFinding, AuditReport, ClaimVerdict, FindingStatus
 from app.schemas.document import CourseDocument
 from app.services.knowledge_service import get_knowledge_service
@@ -83,15 +85,28 @@ class AuditService:
         use_ai: bool | None = None,
     ) -> AuditReport:
         """Audit the document against its sources and save the report."""
-        if not source_ids:
-            raise ConflictError("This course has no source documents to check it against.")
-        library = self.sources.load_library(owner_key, source_ids)
-        if not library.passages:
-            raise ConflictError("None of the course's source documents is available and ready.")
-
+        evidence_basis: Literal["sources", "research"] = "sources"
         warnings: list[str] = []
-        if len(library.passages) and len({r.source_id for r, _ in library.passages.values()}) < len(set(source_ids)):
-            warnings.append("Some source documents were unavailable and could not be checked against.")
+        if not source_ids:
+            # No uploaded sources: fall back to the course's own Research-agent
+            # facts, rather than skipping fact-checking entirely. Materially
+            # weaker than a real source document, so callers are told via
+            # `evidence_basis` and a warning, never silently.
+            library = research_evidence_library(self.storage, document.course_id)
+            if not library.passages:
+                raise ConflictError("This course has no source documents to check it against.")
+            evidence_basis = "research"
+            warnings.append(
+                "This course has no uploaded source documents, so this fact check used the "
+                "AI research notes gathered while writing it - a weaker basis than checking "
+                "against the creator's own documents."
+            )
+        else:
+            library = self.sources.load_library(owner_key, source_ids)
+            if not library.passages:
+                raise ConflictError("None of the course's source documents is available and ready.")
+            if len({r.source_id for r, _ in library.passages.values()}) < len(set(source_ids)):
+                warnings.append("Some source documents were unavailable and could not be checked against.")
 
         # A claim the global library supports is supported, and a [G2.5] citation
         # is real if that passage exists.
@@ -124,6 +139,7 @@ class AuditService:
             document_id=document.document_id,
             generated_at=utc_now_iso(),
             source_count=len(set(source_ids)),
+            evidence_basis=evidence_basis,
             ai_used=ai_used,
             sentences_checked=result.sentences_checked,
             cited_sentences=result.cited_sentences,

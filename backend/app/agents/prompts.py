@@ -1905,6 +1905,18 @@ concept" (these fit in front of any diagram on any topic and teach nothing)
 and not merely the image's own caption. Flag a visual with no real intro at
 all, or one whose intro is this kind of content-free filler, as an issue.
 
+Also check every `case_study`/`story` block's own internal consistency: its
+stated outcome (and, for a case_study, its `lessons`) must plausibly follow
+from the actions/decisions it describes, given the context/challenge it set
+up - not a contradiction, a non-sequitur, or an outcome bigger than what the
+described actions could plausibly cause. Report a real inconsistency as an
+issue with category "consistency", `block_index` set to that case_study/
+story block's own index, and a `suggestion` describing what the outcome or
+actions need to say instead so they genuinely fit together. Do not flag a
+case_study/story merely for being brief, optimistic, or for lacking
+numbers - only an outcome that does not actually follow from what came
+before it.
+
 Set `technical_correctness` for technical courses (also judging code quality) and
 `practical_relevance` for non-technical courses. Leave the other one null.
 

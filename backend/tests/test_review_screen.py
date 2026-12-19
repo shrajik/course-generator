@@ -405,9 +405,12 @@ def test_the_review_brief_endpoint_reports_blockers_for_a_course_with_sources(cl
 
 
 def test_the_review_brief_for_a_course_without_sources_is_ready(client):
+    """Approval is never gated by the research-based fact check (P1-3's
+    weaker fallback, same as `has_sources=False` always did) - but the
+    brief does now show `fact_checked: True`, since one genuinely ran."""
     course = _generated_course(client, [])
     brief = client.get(f"/api/courses/{course['course_id']}/review-brief").json()
-    assert brief["ready_to_approve"] is True and brief["stats"]["fact_checked"] is False
+    assert brief["ready_to_approve"] is True and brief["stats"]["fact_checked"] is True
 
 
 def test_an_unknown_course_is_a_404_on_every_reviewer_endpoint(client):
