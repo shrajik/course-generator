@@ -208,6 +208,18 @@ function useEditorContext(): EditorContextValue {
   return context;
 }
 
+/** Like `useEditorContext`, but for a component that may render either
+ * inside the real editor (`EditorProvider`) or in a read-only view that
+ * never mounts one (e.g. `OutputWorkspace.tsx`) - returns `null` instead of
+ * throwing when there is no provider, so such a component can fall back to
+ * its own props (see `PhaseApprovalButton`'s `courseId` override) rather
+ * than crashing the whole page. Real editor consumers should keep using
+ * `useEditor()`/`useEditorContext()`, which still throw - this exists only
+ * for the few components deliberately built to work both ways. */
+export function useEditorContextOptional(): EditorContextValue | null {
+  return useContext(EditorContext);
+}
+
 export interface EditorApi extends EditorState {
   canUndo: boolean;
   canRedo: boolean;

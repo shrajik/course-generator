@@ -5,7 +5,7 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { ApiError } from "@/lib/api/client";
 import { approvePhase, getCourse } from "@/lib/api/courses";
-import { useEditor } from "@/lib/editor/store";
+import { useEditorContextOptional } from "@/lib/editor/store";
 import type { CoursePhase, CoursePhases, PhaseStatus } from "@/lib/types/course";
 
 /**
@@ -30,8 +30,8 @@ const PHASE_LABELS: Record<CoursePhase, string> = {
 const PHASE_ORDER: CoursePhase[] = ["analysis_design", "development", "implementation_evaluation"];
 
 export function PhaseApprovalButton({ courseId: overrideCourseId }: { courseId?: string } = {}) {
-  const editor = useEditor();
-  const courseId = overrideCourseId ?? editor.document?.course_id ?? null;
+  const editorContext = useEditorContextOptional();
+  const courseId = overrideCourseId ?? editorContext?.state.document?.course_id ?? null;
   const [phases, setPhases] = useState<CoursePhases | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
