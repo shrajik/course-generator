@@ -339,7 +339,20 @@ export function EditorToolbar({
           <Eye size={13} />
           Preview
         </Button>
+      </div>
 
+      {/* Deliberately OUTSIDE the scrollable row above: that row's
+          `overflow-x-auto` forces its computed `overflow-y` to `auto` too
+          (a browser can't leave one axis `visible` while the other
+          scrolls), which silently clipped every dropdown panel anchored
+          inside it - a real, confirmed bug where clicking Export (and
+          Activity/More, the same pattern) looked like it did nothing, since
+          the open panel rendered but was cropped to invisible. Keeping
+          these three outside the scroll container, instead of trying to
+          fight the clip with z-index or position tricks, is also better UX
+          on narrow screens: Export especially should never be one scroll
+          away from reach. */}
+      <div className="flex shrink-0 items-center gap-2">
         <div className="relative shrink-0" ref={exportBox}>
           <Button
             size="sm"
