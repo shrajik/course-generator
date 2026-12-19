@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _LEADING_ORDINAL_RE = re.compile(r"^\s*\d{1,3}[.)]\s+")
 
@@ -13,6 +13,7 @@ from app.schemas.learner import LearnerProfile
 from app.schemas.design import DesignModels
 from app.schemas.standards import AccessibilitySettings, MetadataSettings, PackagingSettings
 from app.schemas.style import StyleGuide
+from app.schemas.toc_validation import validate_section_tree
 
 # Content Studio Phase 1 - companion deliverables a course can request
 # alongside the course itself (schema only for now: selecting one of these
@@ -45,13 +46,53 @@ LearningApproach = Literal[
 ]
 
 
+def _coerce_section_list(value: object) -> object:
+    """A bare string list (every TOC persisted before nested sections
+    existed) becomes a list of `{"title": ...}` dicts, which pydantic then
+    parses as `TocSection`/`ChapterSection` normally - so every
+    already-saved `course.json`/`blueprint.json` keeps loading unchanged."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [{"title": value}]
+    if isinstance(value, list):
+        return [{"title": item} if isinstance(item, str) else item for item in value]
+    return value
+
+
+class TocSection(BaseModel):
+    """One node of a TOC's nested structure below the chapter - a Section,
+    a Subsection, or - at 4-Level depth - a Topic. See `MAX_TOC_DEPTH`
+    (app.schemas.toc_validation) for how deep this may nest."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=300)
+    sections: list["TocSection"] = Field(default_factory=list)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _strip_leading_ordinal(cls, value: object) -> object:
+        if isinstance(value, str):
+            return _LEADING_ORDINAL_RE.sub("", value, count=1)
+        return value
+
+    @field_validator("sections", mode="before")
+    @classmethod
+    def _coerce_sections(cls, value: object) -> object:
+        return _coerce_section_list(value)
+
+
+TocSection.model_rebuild()
+
+
 class TocItem(BaseModel):
     """One chapter of the table of contents."""
 
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(min_length=1, max_length=300)
-    sections: list[str] = Field(default_factory=list)
+    sections: list[TocSection] = Field(default_factory=list)
     notes: str = ""
 
     @field_validator("title", mode="before")
@@ -72,11 +113,12 @@ class TocItem(BaseModel):
     @field_validator("sections", mode="before")
     @classmethod
     def _coerce_sections(cls, value: object) -> object:
-        if value is None:
-            return []
-        if isinstance(value, str):
-            return [value]
-        return value
+        return _coerce_section_list(value)
+
+    @model_validator(mode="after")
+    def _validate_toc_structure(self) -> "TocItem":
+        validate_section_tree(self.sections)
+        return self
 
 
 class CourseInput(BaseModel):
@@ -476,12 +518,27 @@ class ImproveTocRequest(BaseModel):
     template: TemplateKind = "technical"
     dos: list[str] = Field(default_factory=list)
     donts: list[str] = Field(default_factory=list)
+    # User's preferred chapter count for the drafted/improved TOC. None means
+    # the AI picks a sensible count itself.
+    chapter_count: int | None = Field(default=None, ge=1, le=40)
+    # How many levels deep the TOC should nest: 3 = Chapter > Section >
+    # Subsection (the default), 4 = + Topic. The client explicitly wants
+    # only these two options exposed - never 1, 2 or 5 - so this is a
+    # closed set, not a bare ge/le range.
+    toc_level: int = Field(default=3)
 
     @field_validator("toc", mode="before")
     @classmethod
     def _coerce_toc(cls, value: object) -> object:
         if isinstance(value, list):
             return [{"title": item} if isinstance(item, str) else item for item in value]
+        return value
+
+    @field_validator("toc_level")
+    @classmethod
+    def _validate_toc_level(cls, value: int) -> int:
+        if value not in (3, 4):
+            raise ValueError("toc_level must be 3 or 4")
         return value
 
 

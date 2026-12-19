@@ -505,6 +505,7 @@ html,body{{margin:0;padding:0;background:transparent;}}
         *,
         default_size: float = 12.0,
         default_bold: bool = False,
+        heading_level: int | None = None,
     ) -> None:
         """`paragraphs` is a list of (text, overrides) pairs - the exact
         same shape pptx_service.py's own `_add_textbox` takes; overrides may
@@ -515,7 +516,14 @@ html,body{{margin:0;padding:0;background:transparent;}}
         here contains LaTeX math, the whole group is rasterised via
         `_rasterize_math_text` instead of becoming native docx runs - a
         .docx has no equation-object API either, so the raw `$...$` source
-        would otherwise reach the page as literal, unrendered text."""
+        would otherwise reach the page as literal, unrendered text.
+
+        `heading_level`, when given (1-4), applies python-docx's real
+        built-in "Heading N" paragraph style - this is what makes a
+        heading show up in Word's Navigation Pane and in a native TOC
+        field. It is applied before the explicit run-level font/size/
+        bold/color below, which still win, so the visual result is
+        unchanged - only the semantic outline level is new."""
         if block.type not in (BlockType.CODE, BlockType.CODE_CELL) and any(
             _contains_math(text) for text, _ in paragraphs
         ):
@@ -533,6 +541,8 @@ html,body{{margin:0;padding:0;background:transparent;}}
 
         for text, overrides in paragraphs:
             para = doc.add_paragraph()
+            if heading_level is not None:
+                para.style = doc.styles[f"Heading {heading_level}"]
             para.alignment = overrides.get("align", align)
             if style.line_height:
                 para.paragraph_format.line_spacing = style.line_height
@@ -615,7 +625,14 @@ html,body{{margin:0;padding:0;background:transparent;}}
         if btype == BlockType.HEADING:
             level = int(content.get("level") or 2)
             size = {1: 22.0, 2: 18.0, 3: 15.0, 4: 13.0}.get(level, 15.0)
-            await self._add_paragraphs(doc, block, [(content.get("text", ""), {})], default_size=size, default_bold=True)
+            await self._add_paragraphs(
+                doc,
+                block,
+                [(content.get("text", ""), {})],
+                default_size=size,
+                default_bold=True,
+                heading_level=max(1, min(level, 4)),
+            )
 
         elif btype == BlockType.PARAGRAPH:
             await self._add_paragraphs(doc, block, [(content.get("text", ""), {})])

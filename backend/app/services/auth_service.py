@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.errors import ConflictError, UnauthorizedError
+from app.core.request_context import RequestContext
 from app.core.roles import DEFAULT_ROLE, Role
 from app.core.security import (
     create_access_token,
@@ -32,7 +33,15 @@ from app.schemas.auth import (
     ResetPasswordRequest,
     UserResponse,
 )
+from app.services.audit_log_service import record_audit_event
 from app.services.notification_service import Mailer
+from app.services.role_service import ensure_user_has_role_slug
+
+
+def _context_fields(context: RequestContext | None) -> dict:
+    if context is None:
+        return {}
+    return {"ip_address": context.ip_address, "user_agent": context.user_agent}
 
 # A short cooldown, not a security control - account enumeration is already
 # prevented by `request_password_reset` always returning the same outcome
@@ -54,7 +63,9 @@ class AuthService:
         self.session = session
         self.users = UserRepository(session)
 
-    async def register_user(self, request: RegisterRequest) -> AuthResult:
+    async def register_user(
+        self, request: RegisterRequest, *, context: RequestContext | None = None
+    ) -> AuthResult:
         email = normalize_email(request.email)
         if await self.users.get_by_email(email):
             raise ConflictError("A user with this email already exists")
@@ -73,14 +84,42 @@ class AuthService:
             updated_at=now,
         )
         user = await self.users.create(user)
+        # Gives the new user a real `user_roles` row from day one, so the
+        # multi-role system has something to build on rather than relying
+        # solely on the `User.role` fallback in `get_user_role_slugs`.
+        await ensure_user_has_role_slug(self.session, user.id, user.role, assigned_by=None)
         return await self._authenticated_response(user)
 
-    async def login_user(self, request: LoginRequest) -> AuthResult:
+    async def login_user(
+        self, request: LoginRequest, *, context: RequestContext | None = None
+    ) -> AuthResult:
         user = await self.users.get_by_email(request.email)
         if user is None or not verify_password(request.password, user.password_hash):
+            await record_audit_event(
+                category="security",
+                action="login_failed",
+                actor_email=request.email,
+                detail={"reason": "invalid_credentials"},
+                **_context_fields(context),
+            )
             raise UnauthorizedError("Invalid email or password")
         if not user.is_active:
+            await record_audit_event(
+                category="security",
+                action="login_failed",
+                actor_id=user.id,
+                actor_email=user.email,
+                detail={"reason": "inactive_account"},
+                **_context_fields(context),
+            )
             raise UnauthorizedError("User account is inactive")
+        await record_audit_event(
+            category="security",
+            action="login_success",
+            actor_id=user.id,
+            actor_email=user.email,
+            **_context_fields(context),
+        )
         return await self._authenticated_response(user)
 
     async def refresh_user_session(self, refresh_token: str | None) -> AuthResult:
@@ -112,7 +151,9 @@ class AuthService:
         await self.users.revoke_auth_session(auth_session)
         return await self._authenticated_response(user)
 
-    async def logout_user(self, refresh_token: str | None) -> None:
+    async def logout_user(
+        self, refresh_token: str | None, *, context: RequestContext | None = None
+    ) -> None:
         if not refresh_token:
             return
 
@@ -128,6 +169,14 @@ class AuthService:
         auth_session = await self._find_active_refresh_session(user_id, refresh_token)
         if auth_session is not None:
             await self.users.revoke_auth_session(auth_session)
+            user = await self.users.get_by_id(user_id)
+            await record_audit_event(
+                category="security",
+                action="logout",
+                actor_id=user_id,
+                actor_email=user.email if user else None,
+                **_context_fields(context),
+            )
 
     async def request_password_reset(self, request: ForgotPasswordRequest) -> None:
         """Always completes the same way regardless of whether the email

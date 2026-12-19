@@ -1,4 +1,5 @@
 import type { CourseBlueprint, TocItem } from "@/lib/types/course";
+import { countAllNodes } from "@/lib/utils/toc";
 
 export interface CourseEstimate {
   chapters: number;
@@ -22,7 +23,7 @@ function hours(pages: number): { hoursLow: number; hoursHigh: number } {
 /** Derived from the TOC the user is editing (no blueprint exists yet). */
 export function estimateFromToc(toc: TocItem[]): CourseEstimate {
   const chapters = toc.length;
-  const sections = toc.reduce((total, item) => total + item.sections.length, 0);
+  const sections = toc.reduce((total, item) => total + countAllNodes(item.sections), 0);
   const pages = chapters * PAGES_PER_CHAPTER + sections * PAGES_PER_SECTION;
   return { chapters, sections, pages, ...hours(pages), source: "toc" };
 }
@@ -31,7 +32,7 @@ export function estimateFromToc(toc: TocItem[]): CourseEstimate {
 export function estimateFromBlueprint(blueprint: CourseBlueprint): CourseEstimate {
   const chapters = blueprint.chapters.length;
   const sections = blueprint.chapters.reduce(
-    (total, chapter) => total + chapter.sections.length,
+    (total, chapter) => total + countAllNodes(chapter.sections),
     0,
   );
   const words = blueprint.chapters.reduce(

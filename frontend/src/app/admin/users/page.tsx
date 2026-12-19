@@ -14,12 +14,15 @@ import {
   UserX,
 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
+import { Modal } from "@/components/ui/Modal";
 import { ApiError } from "@/lib/api/client";
 import {
   getAdminUser,
+  listAdminRoles,
   listAdminUsers,
-  updateAdminUserRole,
+  updateAdminUserRoles,
   updateAdminUserStatus,
+  type AdminRole,
   type AdminUser,
   type AdminUserListOptions,
   type AdminUserListResponse,
@@ -71,9 +74,26 @@ function formatDate(value: string): string {
   }).format(new Date(value));
 }
 
-function RoleBadge({ role }: { role: Role }) {
-  const tone = role === "admin" || role === "super_admin" ? "warning" : role === "sme" || role === "qa" ? "success" : "neutral";
-  return <AdminStatusBadge tone={tone}>{ROLE_LABELS[role] ?? role}</AdminStatusBadge>;
+function roleTone(slug: string): "warning" | "success" | "neutral" {
+  if (slug === "admin" || slug === "super_admin") return "warning";
+  if (slug === "sme" || slug === "qa") return "success";
+  return "neutral";
+}
+
+/** A user's full `roles` set (many-to-many) - falls back to the single
+ * `role` field for a user object the backend hasn't attached `roles` to. */
+function RoleBadges({ user, catalog }: { user: AdminUser; catalog: AdminRole[] }) {
+  const slugs = user.roles && user.roles.length > 0 ? user.roles : [user.role];
+  const nameFor = (slug: string) => ROLE_LABELS[slug as Role] ?? catalog.find((r) => r.slug === slug)?.name ?? slug;
+  return (
+    <div className="flex flex-wrap gap-1">
+      {slugs.map((slug) => (
+        <AdminStatusBadge key={slug} tone={roleTone(slug)}>
+          {nameFor(slug)}
+        </AdminStatusBadge>
+      ))}
+    </div>
+  );
 }
 
 function StateBadge({ active, activeLabel, inactiveLabel }: {
@@ -108,6 +128,20 @@ export default function AdminUsersPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [loadingDetailsId, setLoadingDetailsId] = useState<string | null>(null);
   const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
+  const [rolesCatalog, setRolesCatalog] = useState<AdminRole[]>([]);
+  const [rolesEditorTarget, setRolesEditorTarget] = useState<AdminUser | null>(null);
+  const [pendingRoleIds, setPendingRoleIds] = useState<Set<string>>(new Set());
+  const [rolesEditorError, setRolesEditorError] = useState<string | null>(null);
+  const [savingRoles, setSavingRoles] = useState(false);
+  const isSuperAdmin = currentUser?.role === "super_admin";
+
+  useEffect(() => {
+    listAdminRoles()
+      .then(setRolesCatalog)
+      .catch(() => {
+        // Non-fatal: the roles editor just has nothing to offer if this fails.
+      });
+  }, []);
 
   const queryOptions = useCallback((): AdminUserListOptions => {
     const trimmedSearch = search.trim();
@@ -169,17 +203,42 @@ export default function AdminUsersPage() {
     setSelectedUser((current) => (current?.id === updated.id ? updated : current));
   };
 
-  const changeRole = async (target: AdminUser, roleValue: Role) => {
-    if (target.role === roleValue) return;
-    setUpdatingUserId(target.id);
+  const openRolesEditor = (target: AdminUser) => {
+    const currentSlugs = new Set(target.roles && target.roles.length > 0 ? target.roles : [target.role]);
+    const currentIds = new Set(
+      rolesCatalog.filter((role) => currentSlugs.has(role.slug)).map((role) => role.id),
+    );
+    setRolesEditorError(null);
+    setPendingRoleIds(currentIds);
+    setRolesEditorTarget(target);
+  };
+
+  const toggleRole = (roleId: string) => {
+    setPendingRoleIds((current) => {
+      const next = new Set(current);
+      if (next.has(roleId)) next.delete(roleId);
+      else next.add(roleId);
+      return next;
+    });
+  };
+
+  const saveRoles = async () => {
+    if (!rolesEditorTarget) return;
+    if (pendingRoleIds.size === 0) {
+      setRolesEditorError("Select at least one role.");
+      return;
+    }
+    setSavingRoles(true);
+    setRolesEditorError(null);
     try {
-      const updated = await updateAdminUserRole(target.id, roleValue);
+      const updated = await updateAdminUserRoles(rolesEditorTarget.id, Array.from(pendingRoleIds));
       updateRow(updated);
       setError(null);
+      setRolesEditorTarget(null);
     } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : "Role could not be updated.");
+      setRolesEditorError(caught instanceof ApiError ? caught.message : "Roles could not be updated.");
     } finally {
-      setUpdatingUserId(null);
+      setSavingRoles(false);
     }
   };
 
@@ -361,7 +420,7 @@ export default function AdminUsersPage() {
                     <tr key={item.id} className="text-ink">
                       <td className="px-4 py-3 font-medium text-ink" title={`User ID ${item.id}`}>{item.email}</td>
                       <td className="px-4 py-3">
-                        <RoleBadge role={item.role} />
+                        <RoleBadges user={item} catalog={rolesCatalog} />
                       </td>
                       <td className="px-4 py-3">
                         <StateBadge active={item.is_active} activeLabel="Active" inactiveLabel="Inactive" />
@@ -392,20 +451,22 @@ export default function AdminUsersPage() {
                               <Eye size={14} />
                             )}
                           </Button>
-                          <select
-                            value={item.role}
-                            disabled={isSelf || busy}
-                            onChange={(event) => changeRole(item, event.target.value as Role)}
-                            className="h-8 rounded-[8px] border border-line bg-canvas px-2 text-[12px] text-ink outline-none disabled:cursor-not-allowed disabled:opacity-50"
-                            aria-label={`Role for ${item.email}`}
-                            title={isSelf ? "Your own role cannot be changed here" : "Change role"}
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={isSelf || busy || !isSuperAdmin}
+                            onClick={() => openRolesEditor(item)}
+                            title={
+                              isSelf
+                                ? "Your own roles cannot be changed here"
+                                : !isSuperAdmin
+                                  ? "Only a Super Admin can change roles"
+                                  : "Manage roles"
+                            }
                           >
-                            {ROLE_OPTIONS.map((option) => (
-                              <option key={option} value={option}>
-                                {ROLE_LABELS[option]}
-                              </option>
-                            ))}
-                          </select>
+                            Manage roles
+                          </Button>
                           <Button
                             type="button"
                             variant="outline"
@@ -463,7 +524,7 @@ export default function AdminUsersPage() {
           <dl className="mt-4">
             <DetailRow label="User ID" value={<span className="font-mono text-[12px]">{selectedUser.id}</span>} />
             <DetailRow label="Email" value={selectedUser.email} />
-            <DetailRow label="Role" value={<RoleBadge role={selectedUser.role} />} />
+            <DetailRow label="Roles" value={<RoleBadges user={selectedUser} catalog={rolesCatalog} />} />
             <DetailRow
               label="Active status"
               value={
@@ -489,6 +550,58 @@ export default function AdminUsersPage() {
           </dl>
         </AdminPanel>
       ) : null}
+
+      <Modal
+        open={rolesEditorTarget !== null}
+        title="Manage roles"
+        subtitle={rolesEditorTarget ? rolesEditorTarget.email : undefined}
+        onClose={() => setRolesEditorTarget(null)}
+        footer={
+          <>
+            <Button type="button" variant="outline" size="sm" onClick={() => setRolesEditorTarget(null)}>
+              Cancel
+            </Button>
+            <Button type="button" size="sm" onClick={saveRoles} disabled={savingRoles}>
+              {savingRoles ? <Loader2 size={14} className="animate-spin" /> : null}
+              Save roles
+            </Button>
+          </>
+        }
+      >
+        {rolesEditorError ? (
+          <div className="mb-3 flex items-center gap-2 rounded-[8px] border border-brand-200 bg-surface-clay p-3 text-sm text-ink-500">
+            <AlertCircle size={16} />
+            {rolesEditorError}
+          </div>
+        ) : null}
+        {rolesCatalog.length === 0 ? (
+          <p className="text-[13px] text-ink-500">No roles found.</p>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {rolesCatalog
+              .filter((roleOption) => roleOption.is_active)
+              .map((roleOption) => (
+                <label
+                  key={roleOption.id}
+                  className="flex items-start gap-2 rounded-[8px] border border-line px-3 py-2 text-[13px] text-ink"
+                >
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={pendingRoleIds.has(roleOption.id)}
+                    onChange={() => toggleRole(roleOption.id)}
+                  />
+                  <span>
+                    <span className="font-medium">{roleOption.name}</span>
+                    {roleOption.description ? (
+                      <span className="block text-[12px] text-ink-400">{roleOption.description}</span>
+                    ) : null}
+                  </span>
+                </label>
+              ))}
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

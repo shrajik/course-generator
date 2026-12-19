@@ -96,6 +96,54 @@ FLUX_RATE_USD_PER_MEGAPIXEL = 0.05
 # live per-call fact.
 MAI_IMAGE_ESTIMATED_USD_PER_IMAGE = 0.18532540010320114
 
+# GPT-Image-2.5-Sunburst on Azure OpenAI (see app.services.openai_service.
+# OpenAIClient._image_azure_openai, model string "gpt-image-2.5-sunburst")
+# - this app's default image generator for `textbook_image_provider`
+# (settings.textbook_image_provider), which is itself the DEFAULT
+# illustration_style for every pre-existing caller (see ImageService's own
+# `style` docstring), so this is very likely this app's highest-traffic
+# image path, not an edge case.
+#
+# Root-cause fix for a real, confirmed gap: this model was not priced here
+# at all before - `estimate_call_cost_usd` silently returned None for it
+# (point 3 above), so every one of these calls was invisible in the
+# admin-only model-usage cost dashboard's totals, undercounting the real
+# bill by whatever share of calls actually go through this path.
+#
+# UNLIKE MAI_IMAGE_ESTIMATED_USD_PER_IMAGE above, this is NOT a real
+# measurement against this app's own Azure invoice (azure_cost_
+# reconciliation.py only queries MAI-Image-2.6's own Product dimension
+# today - it could be extended to also query this model's Product/Meter
+# the same way, which would replace this estimate with a real one, same
+# as MAI's history). This is a published-rate x published-token-count
+# estimate instead, from these sources (verify against Azure's own
+# pricing page / Cost Management before trusting it for a real budget
+# decision, same caveat as every other rate in this file):
+#   - Azure bills GPT-Image-2.5 Flare/Sunburst by TOKEN, same 3-meter shape
+#     as MAI-Image-2.6: text input $5, image input $8, image output $30,
+#     all per 1,000,000 tokens (two independent third-party pricing pages
+#     agree on these three figures as of Dec 2026).
+#   - This app's own `_image_azure_openai` call never sets `quality`
+#     explicitly (see that method), so the API's own default applies -
+#     OpenAI's gpt-image family defaults to "auto", which the model itself
+#     picks per request, so the real output-token count (and therefore
+#     cost) varies call to call. Published output-token counts at
+#     1024x1024 for the 2.5-generation models: ~196 tokens (low), ~439
+#     (medium), ~1,756 (high) - a single source, not independently
+#     corroborated like the per-token rate above.
+#   - This estimate uses the HIGH-quality figure (1,756 output tokens),
+#     the conservative (higher, not lower) end - this app's own images are
+#     dense, labelled technical diagrams (the reason this path was chosen
+#     over FLUX.2-flex/MAI-Image-2.6 in the first place, see
+#     textbook_image_provider's docstring), which is exactly the kind of
+#     content "auto" quality tends to render at its highest tier anyway.
+#   - 1,756 output tokens x ($30 / 1,000,000) = $0.05268, plus a small,
+#     deliberately-rough allowance for the prompt's own text-input tokens
+#     (~$0.003 at $5/1,000,000 for a few hundred tokens) = $0.05568/image.
+# A real low-quality call would cost roughly 9x less (~$0.0059 + text) -
+# this estimate is a ceiling for budgeting, not a floor.
+GPT_IMAGE_SUNBURST_ESTIMATED_USD_PER_IMAGE = 0.05568
+
 
 @dataclass
 class CallCost:
@@ -129,6 +177,8 @@ def estimate_call_cost_usd(
             return CallCost(usd=megapixels * FLUX_RATE_USD_PER_MEGAPIXEL)
         if model == "MAI-Image-2.6":
             return CallCost(usd=MAI_IMAGE_ESTIMATED_USD_PER_IMAGE, estimated=True)
+        if model == "gpt-image-2.5-sunburst":
+            return CallCost(usd=GPT_IMAGE_SUNBURST_ESTIMATED_USD_PER_IMAGE, estimated=True)
         return None
     if kind == "embedding":
         rate = EMBEDDING_RATES_USD_PER_1M.get(model)

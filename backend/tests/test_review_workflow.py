@@ -14,11 +14,14 @@ exists once Postgres-backed user identity/roles do.
 
 from __future__ import annotations
 
+import asyncio
 import os
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import reset_settings_cache
 
@@ -86,6 +89,36 @@ def _create_course(client, title: str = "Review Workflow Test Course"):
     return response.json()
 
 
+def _promote_to_super_admin(user_id: str) -> None:
+    """Role reassignment is SUPER_ADMIN only, but registration never
+    creates one directly - see app.services.auth_service.register_user.
+    Promotes a test account out-of-band via a self-contained engine/loop
+    (never the app's own cached one - see conftest.py's `_dispose_db_
+    engine_after_test` docstring on why reusing one across loops breaks)."""
+
+    async def _do() -> None:
+        engine = create_async_engine(DATABASE_URL, future=True)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("UPDATE users SET role = 'super_admin' WHERE id = :id"),
+                    {"id": UUID(user_id)},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_do())
+
+
+def _role_id_for_slug(client, slug: str) -> str:
+    response = client.get("/admin/roles")
+    assert response.status_code == 200, response.text
+    for role in response.json():
+        if role["slug"] == slug:
+            return role["id"]
+    raise AssertionError(f"No role with slug {slug!r} in /admin/roles")
+
+
 def _make_admin_and_reviewer(client, monkeypatch):
     """Registers an admin (via INITIAL_ADMIN_EMAIL) and a second user promoted
     to editor_reviewer. Returns (admin_user, reviewer_user, reviewer_email)."""
@@ -95,14 +128,16 @@ def _make_admin_and_reviewer(client, monkeypatch):
 
     admin_user = _register(client, admin_email)
     client.post("/auth/logout")
+    _promote_to_super_admin(admin_user["id"])
 
     reviewer_email = _email("wf-reviewer")
     reviewer_user = _register(client, reviewer_email)
     client.post("/auth/logout")
 
     _login(client, admin_email)
+    role_id = _role_id_for_slug(client, "editor_reviewer")
     role_update = client.patch(
-        f"/admin/users/{reviewer_user['id']}/role", json={"role": "editor_reviewer"}
+        f"/admin/users/{reviewer_user['id']}/roles", json={"role_ids": [role_id]}
     )
     assert role_update.status_code == 200, role_update.text
     client.post("/auth/logout")

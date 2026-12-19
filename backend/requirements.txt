@@ -24,3 +24,9 @@ pypdf>=4.3,<7.0
 numpy>=1.26
 pytesseract>=0.3,<1.0
 python-pptx>=1.0,<2.0
+# Optional: best-effort IP geolocation for the task-completion audit trail
+# (app/core/request_context.py). The app runs identically without it -
+# geo_city/geo_country just stay null. Also needs a GeoLite2-City.mmdb file
+# (free MaxMind account + license key, not something this repo can provide)
+# set via GEOIP_DATABASE_PATH.
+geoip2>=4.8,<5.0

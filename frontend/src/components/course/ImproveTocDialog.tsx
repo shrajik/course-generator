@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import type { ImproveTocResponse, TocItem } from "@/lib/types/course";
 import { cn } from "@/lib/utils/cn";
+import { flattenDescendantTitles } from "@/lib/utils/toc";
 
 interface ImproveTocDialogProps {
   open: boolean;
@@ -148,7 +149,7 @@ export function ImproveTocDialog({
                         ) : null}
                       </p>
                       {item.sections.length > 0 ? (
-                        <p className="mt-0.5 text-ink-500">{item.sections.join(" · ")}</p>
+                        <p className="mt-0.5 text-ink-500">{flattenDescendantTitles(item.sections)}</p>
                       ) : null}
                     </div>
                   </li>

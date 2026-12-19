@@ -7,24 +7,32 @@ import { cn } from "@/lib/utils/cn";
 import type { TocItem } from "@/lib/types/course";
 import { SectionItem } from "./SectionItem";
 
-export interface DragState {
-  kind: "chapter" | "section";
-  chapterIndex: number;
-  index: number;
+/** A node being dragged/hovered within one chapter's own section tree -
+ * `path` addresses it the same way lib/utils/toc.ts's helpers do. */
+export interface SectionDragState {
+  path: number[];
 }
+
+export type DragState =
+  | { kind: "chapter"; index: number }
+  | { kind: "section"; chapterIndex: number; path: number[] };
 
 interface ChapterItemProps {
   chapter: TocItem;
   index: number;
   expanded: boolean;
+  /** How many more levels of children a top-level section may still gain -
+   * `maxSectionDepth(tocLevel) - 1` (0 at 3-Level, so sections can have
+   * subsections but no topics). */
+  sectionRemainingDepth: number;
   drag: DragState | null;
   dropTarget: DragState | null;
   onToggle: () => void;
   onRename: (title: string) => void;
   onDelete: () => void;
-  onAddSection: () => void;
-  onRenameSection: (sectionIndex: number, title: string) => void;
-  onDeleteSection: (sectionIndex: number) => void;
+  onAddSectionChild: (path: number[]) => void;
+  onRenameSection: (path: number[], title: string) => void;
+  onDeleteSection: (path: number[]) => void;
   onDragStart: (state: DragState) => void;
   onDragOver: (state: DragState) => void;
   onDrop: () => void;
@@ -35,12 +43,13 @@ export function ChapterItem({
   chapter,
   index,
   expanded,
+  sectionRemainingDepth,
   drag,
   dropTarget,
   onToggle,
   onRename,
   onDelete,
-  onAddSection,
+  onAddSectionChild,
   onRenameSection,
   onDeleteSection,
   onDragStart,
@@ -68,6 +77,30 @@ export function ChapterItem({
   const isChapterDropTarget =
     dropTarget?.kind === "chapter" && dropTarget.index === index && !isDragging;
 
+  // Section-level drag state is scoped to THIS chapter only - a drag that
+  // started in a different chapter must never show as "dragging"/"drop
+  // here" inside this one.
+  const sectionDrag: SectionDragState | null =
+    drag?.kind === "section" && drag.chapterIndex === index ? { path: drag.path } : null;
+  const sectionDropTarget: SectionDragState | null =
+    dropTarget?.kind === "section" && dropTarget.chapterIndex === index
+      ? { path: dropTarget.path }
+      : null;
+
+  const samePath = (a: number[], b: number[]) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+  const handleSectionDragOver = (state: SectionDragState) => {
+    // Restricted to reordering siblings under the SAME parent path only -
+    // a drop target whose parent differs from the dragged node's own
+    // parent is silently ignored, never accepted as a re-parent.
+    if (!sectionDrag) return;
+    const dragParent = sectionDrag.path.slice(0, -1);
+    const targetParent = state.path.slice(0, -1);
+    if (samePath(dragParent, targetParent)) {
+      onDragOver({ kind: "section", chapterIndex: index, path: state.path });
+    }
+  };
+
   return (
     <div
       className={cn(
@@ -77,7 +110,7 @@ export function ChapterItem({
       )}
       onDragOver={(event) => {
         event.preventDefault();
-        if (drag?.kind === "chapter") onDragOver({ kind: "chapter", chapterIndex: index, index });
+        if (drag?.kind === "chapter") onDragOver({ kind: "chapter", index });
       }}
       onDrop={(event) => {
         event.preventDefault();
@@ -88,7 +121,7 @@ export function ChapterItem({
         draggable={!editing}
         onDragStart={(event) => {
           event.dataTransfer.effectAllowed = "move";
-          onDragStart({ kind: "chapter", chapterIndex: index, index });
+          onDragStart({ kind: "chapter", index });
         }}
         onDragEnd={onDragEnd}
         className="flex items-center gap-2.5 px-2.5 py-2.5"
@@ -162,30 +195,20 @@ export function ChapterItem({
         <div>
           {chapter.sections.map((section, sectionIndex) => (
             <SectionItem
-              key={`${sectionIndex}-${section}`}
+              key={sectionIndex}
+              section={section}
+              path={[sectionIndex]}
               label={`${index + 1}.${sectionIndex + 1}`}
-              title={section}
-              dragging={
-                drag?.kind === "section" &&
-                drag.chapterIndex === index &&
-                drag.index === sectionIndex
-              }
-              dropBefore={
-                dropTarget?.kind === "section" &&
-                dropTarget.chapterIndex === index &&
-                dropTarget.index === sectionIndex
-              }
-              onRename={(title) => onRenameSection(sectionIndex, title)}
-              onDelete={() => onDeleteSection(sectionIndex)}
-              onDragStart={() =>
-                onDragStart({ kind: "section", chapterIndex: index, index: sectionIndex })
-              }
-              onDragOver={(event) => {
-                event.preventDefault();
+              remainingDepth={sectionRemainingDepth}
+              drag={sectionDrag}
+              dropTarget={sectionDropTarget}
+              onRename={onRenameSection}
+              onDelete={onDeleteSection}
+              onAddChild={onAddSectionChild}
+              onDragStart={(state) => onDragStart({ kind: "section", chapterIndex: index, path: state.path })}
+              onDragOver={(state, event) => {
                 event.stopPropagation();
-                if (drag?.kind === "section" && drag.chapterIndex === index) {
-                  onDragOver({ kind: "section", chapterIndex: index, index: sectionIndex });
-                }
+                handleSectionDragOver(state);
               }}
               onDrop={onDrop}
               onDragEnd={onDragEnd}
@@ -194,7 +217,7 @@ export function ChapterItem({
 
           <button
             type="button"
-            onClick={onAddSection}
+            onClick={() => onAddSectionChild([])}
             className="flex w-full items-center gap-1.5 border-t border-line px-2.5 py-2 pl-9 text-[12px] font-medium text-brand-600 transition-colors hover:bg-brand-50"
           >
             <Plus size={12} />

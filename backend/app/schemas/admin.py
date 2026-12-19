@@ -31,7 +31,11 @@ class AdminDashboardResponse(BaseModel):
 class AdminUserResponse(BaseModel):
     id: UUID
     email: str
+    # Denormalized "primary role" cache - see User.role's own docstring in
+    # app.db.models. Kept for backward compatibility; `roles` below is the
+    # real, possibly-multi-valued source of truth from the `user_roles` table.
     role: str
+    roles: list[str] = Field(default_factory=list)
     is_active: bool
     is_verified: bool
     created_at: datetime
@@ -43,10 +47,6 @@ class AdminUserListResponse(BaseModel):
     total: int
     limit: int
     offset: int
-
-
-class UpdateUserRoleRequest(BaseModel):
-    role: UserRole = Field(description="The role to assign to the user.")
 
 
 class UpdateUserStatusRequest(BaseModel):

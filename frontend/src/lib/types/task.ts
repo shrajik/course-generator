@@ -10,6 +10,10 @@ export interface TaskTypeStage {
   sla_hours: number | null;
   allow_multiple_assignees: boolean;
   require_all_assignees: boolean;
+  /** Checklist of what "done" means for this stage - every item must be
+   * acknowledged (see TaskActionRequest.acknowledged_criteria) before an
+   * `accept` action on it is allowed. Empty = no checklist required. */
+  acceptance_criteria: string[];
 }
 
 export interface TaskType {
@@ -73,6 +77,15 @@ export interface TaskTransition {
   actor_email: string | null;
   comment: string | null;
   created_at: string;
+  /** Best-effort completion/action audit metadata - any of these can be
+   * null (no Request context, lookup failure, or a pre-feature row).
+   * `geo_city`/`geo_country` are IP-based geolocation: approximate, not a
+   * precise or legal record - always label them "(approximate)" in UI. */
+  ip_address: string | null;
+  user_agent: string | null;
+  device_label: string | null;
+  geo_city: string | null;
+  geo_country: string | null;
 }
 
 export interface TaskEvidence {
@@ -109,6 +122,10 @@ export interface TaskSubmitRequest {
 export interface TaskActionRequest {
   action: ActionKind;
   comment?: string;
+  /** Required (and must cover every item of the current stage's
+   * `acceptance_criteria`) when `action` is "accept" and that list is
+   * non-empty - otherwise the backend rejects with 422. */
+  acknowledged_criteria?: string[];
 }
 
 export interface TaskDeliverToClientRequest {

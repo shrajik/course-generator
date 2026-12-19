@@ -1,4 +1,4 @@
-import { BarChart3, BookOpen, CheckSquare, Images, KeyRound, LayoutDashboard, Layers3, Library, Settings, Users } from "lucide-react";
+import { BarChart3, BookOpen, CheckSquare, FileClock, Images, KeyRound, LayoutDashboard, Layers3, Library, Settings, ShieldCheck, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 
 export interface AdminNavigationItem {
@@ -10,12 +10,14 @@ export interface AdminNavigationItem {
 export const ADMIN_NAVIGATION: AdminNavigationItem[] = [
   { label: "Dashboard", href: "/admin", icon: LayoutDashboard },
   { label: "Users", href: "/admin/users", icon: Users },
+  { label: "Roles", href: "/admin/roles", icon: ShieldCheck },
   { label: "Courses", href: "/admin/courses", icon: BookOpen },
   { label: "Templates", href: "/admin/templates", icon: Layers3 },
   { label: "Task Types", href: "/admin/task-types", icon: CheckSquare },
   { label: "Template Access", href: "/admin/template-grants", icon: KeyRound },
   { label: "Knowledge library", href: "/admin/knowledge", icon: Library },
   { label: "Visual & content library", href: "/admin/visuals", icon: Images },
+  { label: "Audit log", href: "/admin/audit", icon: FileClock },
 ];
 
 export const ADMIN_SECONDARY_NAVIGATION: AdminNavigationItem[] = [

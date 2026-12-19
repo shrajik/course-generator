@@ -29,7 +29,7 @@ import {
   uploadTaskEvidence,
 } from "@/lib/api/tasks";
 import { useAuth } from "@/lib/auth/auth-provider";
-import type { ActionKind, AssignableUser, TaskDetail, TaskStatus } from "@/lib/types/task";
+import type { ActionKind, AssignableUser, TaskDetail, TaskStatus, TaskTypeStage } from "@/lib/types/task";
 
 function statusTone(status: TaskStatus): "neutral" | "success" | "warning" | "danger" {
   if (status === "completed") return "success";
@@ -214,7 +214,17 @@ export default function TaskDetailPage() {
                     {transition.actor_email ? ` by ${transition.actor_email}` : ""}
                   </p>
                   {transition.comment ? <p className="mt-1 text-[12.5px] text-ink-500">&ldquo;{transition.comment}&rdquo;</p> : null}
-                  <p className="mt-1 text-[11px] text-ink-400">{formatDate(transition.created_at)}</p>
+                  <p className="mt-1 text-[11px] text-ink-400">
+                    {formatDate(transition.created_at)}
+                    {transition.geo_city || transition.geo_country ? (
+                      <>
+                        {" · "}
+                        {[transition.geo_city, transition.geo_country].filter(Boolean).join(", ")} (approximate)
+                      </>
+                    ) : null}
+                    {transition.ip_address ? ` · ${transition.ip_address}` : ""}
+                    {transition.device_label ? ` · ${transition.device_label}` : ""}
+                  </p>
                 </div>
               </li>
             ))}
@@ -261,6 +271,7 @@ export default function TaskDetailPage() {
         action={actionOpen}
         onClose={() => setActionOpen(null)}
         taskId={task.id}
+        stage={task.current_stage}
         onDone={() => {
           setActionOpen(null);
           load();
@@ -395,25 +406,40 @@ function ActionModal({
   action,
   onClose,
   taskId,
+  stage,
   onDone,
 }: {
   action: ActionKind | null;
   onClose: () => void;
   taskId: string;
+  stage: TaskTypeStage;
   onDone: () => void;
 }) {
   const [comment, setComment] = useState("");
+  const [acknowledged, setAcknowledged] = useState<Set<string>>(new Set());
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     setComment("");
+    setAcknowledged(new Set());
     setError(null);
   }, [action]);
 
   if (!action) return null;
   const requiresComment = action !== "accept";
   const Icon = ACTION_ICONS[action];
+  const criteria = action === "accept" ? stage.acceptance_criteria : [];
+  const allAcknowledged = criteria.every((item) => acknowledged.has(item));
+
+  const toggleCriterion = (item: string) => {
+    setAcknowledged((current) => {
+      const next = new Set(current);
+      if (next.has(item)) next.delete(item);
+      else next.add(item);
+      return next;
+    });
+  };
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -421,10 +447,18 @@ function ActionModal({
       setError("A reason is required to return or hold a task.");
       return;
     }
+    if (criteria.length > 0 && !allAcknowledged) {
+      setError("Every acceptance criterion must be checked before accepting.");
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
-      await actOnTask(taskId, { action, comment: comment.trim() || undefined });
+      await actOnTask(taskId, {
+        action,
+        comment: comment.trim() || undefined,
+        acknowledged_criteria: criteria.length > 0 ? Array.from(acknowledged) : undefined,
+      });
       onDone();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : "This action could not be completed.");
@@ -443,7 +477,11 @@ function ActionModal({
           <Button type="button" variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" form="task-action-form" disabled={submitting}>
+          <Button
+            type="submit"
+            form="task-action-form"
+            disabled={submitting || (criteria.length > 0 && !allAcknowledged)}
+          >
             {submitting ? <Loader2 size={14} className="animate-spin" /> : <Icon size={14} />}
             {ACTION_LABELS[action]}
           </Button>
@@ -452,6 +490,26 @@ function ActionModal({
     >
       <form id="task-action-form" onSubmit={submit} className="flex flex-col gap-4">
         {error ? <AdminAlert>{error}</AdminAlert> : null}
+        {criteria.length > 0 ? (
+          <div>
+            <p className="mb-1.5 text-[12.5px] font-medium text-ink-500">Acceptance criteria</p>
+            <ul className="flex flex-col gap-1.5 rounded-[8px] border border-line p-2">
+              {criteria.map((item) => (
+                <li key={item}>
+                  <label className="flex items-start gap-2 rounded-[6px] px-2 py-1.5 text-[12.5px] text-ink hover:bg-canvas">
+                    <input
+                      type="checkbox"
+                      checked={acknowledged.has(item)}
+                      onChange={() => toggleCriterion(item)}
+                      className="mt-0.5 accent-brand-600"
+                    />
+                    {item}
+                  </label>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
         <label className="flex flex-col gap-1.5 text-[12.5px] font-medium text-ink-500">
           {requiresComment ? "Reason (required)" : "Comment (optional)"}
           <textarea value={comment} onChange={(event) => setComment(event.target.value)} className={textareaClass} rows={3} autoFocus />

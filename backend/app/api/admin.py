@@ -8,12 +8,14 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.dependencies import get_current_admin
+from app.api.dependencies import get_current_admin, get_current_super_admin
 from app.core.config import get_settings
 from app.core.errors import ForbiddenError, NotFoundError
 from app.core.pricing import MAI_IMAGE_ESTIMATED_USD_PER_IMAGE, USD_TO_INR_RATE, estimate_call_cost_usd, summarize_cost
 from app.db.models import Course, User
+from app.db.repositories.audit_logs import AuditLogRepository
 from app.db.repositories.courses import CourseRepository
+from app.db.repositories.roles import PermissionRepository, RolePermissionRepository, RoleRepository
 from app.db.repositories.users import UserRepository
 from app.db.session import get_session_factory
 from app.schemas.admin import (
@@ -26,12 +28,15 @@ from app.schemas.admin import (
     MaiImageCostReconciliation,
     ModelUsageRecord,
     UpdateUserStatusRequest,
-    UpdateUserRoleRequest,
     UserRole,
 )
+from app.schemas.audit_trail import AuditLogEntryOut, AuditLogListResponse
 from app.schemas.course import CourseStatus
-from app.services import azure_cost_reconciliation
+from app.schemas.roles import PermissionOut, RoleCreate, RoleOut, RoleUpdateRequest, UpdateUserRolesRequest
+from app.services import azure_cost_reconciliation, role_service
+from app.services.audit_log_service import record_audit_event
 from app.services.course_service import CourseService, get_course_service
+from app.services.role_service import get_user_role_slugs, role_task_stage_counts
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -75,7 +80,7 @@ async def admin_users(
         }
         user_rows = await users.list(limit=limit, offset=offset, **filters)
         return AdminUserListResponse(
-            users=[_to_admin_user_response(user) for user in user_rows],
+            users=[await _to_admin_user_response(session, user) for user in user_rows],
             total=await users.count(**filters),
             limit=limit,
             offset=offset,
@@ -91,16 +96,21 @@ async def admin_user_detail(
         user = await UserRepository(session).get_by_id(user_id)
         if user is None:
             raise NotFoundError("User not found")
-        return _to_admin_user_response(user)
+        return await _to_admin_user_response(session, user)
 
 
-@router.patch("/users/{user_id}/role", response_model=AdminUserResponse)
-async def update_admin_user_role(
+@router.patch("/users/{user_id}/roles", response_model=AdminUserResponse)
+async def update_admin_user_roles(
     user_id: UUID,
-    request: UpdateUserRoleRequest,
-    current_admin: User = Depends(get_current_admin),
+    request: UpdateUserRolesRequest,
+    current_super_admin: User = Depends(get_current_super_admin),
 ) -> AdminUserResponse:
-    if user_id == current_admin.id:
+    """One person, many roles - replaces the old singular `/role` endpoint.
+    SUPER_ADMIN only (tightened from ADMIN+SUPER_ADMIN): the client asked
+    specifically that only a super admin can change any person's role.
+    Records who did it both per-row (`user_roles.assigned_by`) and in the
+    unified audit trail (see `role_service.set_user_roles`)."""
+    if user_id == current_super_admin.id:
         raise ForbiddenError("Admins cannot change their own role")
 
     async with get_session_factory()() as session:
@@ -109,10 +119,11 @@ async def update_admin_user_role(
             user = await users.get_by_id(user_id)
             if user is None:
                 raise NotFoundError("User not found")
-            user.role = request.role
-            user.updated_at = datetime.now(timezone.utc)
-            updated = await users.update(user)
-            return _to_admin_user_response(updated)
+            updated = await role_service.set_user_roles(
+                session, user, request.role_ids,
+                actor_id=current_super_admin.id, actor_email=current_super_admin.email,
+            )
+            return await _to_admin_user_response(session, updated)
 
 
 @router.patch("/users/{user_id}/status", response_model=AdminUserResponse)
@@ -133,7 +144,160 @@ async def update_admin_user_status(
             user.is_active = request.is_active
             user.updated_at = datetime.now(timezone.utc)
             updated = await users.update(user)
-            return _to_admin_user_response(updated)
+            await record_audit_event(
+                category="admin",
+                action="user_activated" if request.is_active else "user_deactivated",
+                actor_id=current_admin.id,
+                actor_email=current_admin.email,
+                target_type="user",
+                target_id=str(user_id),
+                session=session,
+            )
+            return await _to_admin_user_response(session, updated)
+
+
+# --- Dynamic roles/permissions (data-driven RBAC) -----------------------------
+# Roles and their permissions are admin-editable from the frontend instead of
+# needing a backend redeploy for every change - see app.services.role_service
+# and docs/TASK_MANAGEMENT_DESIGN.md. Reading the catalog is ADMIN+; creating
+# or editing a role (which changes what every user holding it can do) is
+# SUPER_ADMIN only, same tier as changing a single user's roles.
+
+
+@router.get("/roles", response_model=list[RoleOut])
+async def list_roles(current_admin: User = Depends(get_current_admin)) -> list[RoleOut]:
+    async with get_session_factory()() as session:
+        roles = await RoleRepository(session).list_all()
+        stage_counts = await role_task_stage_counts(session)
+        result: list[RoleOut] = []
+        for role in roles:
+            permissions = await RolePermissionRepository(session).list_permission_slugs_for_role(role.id)
+            result.append(
+                RoleOut(
+                    id=role.id,
+                    slug=role.slug,
+                    name=role.name,
+                    description=role.description,
+                    is_system=role.is_system,
+                    is_active=role.is_active,
+                    permissions=sorted(permissions),
+                    task_stage_count=stage_counts.get(role.slug, 0),
+                    created_at=role.created_at,
+                    updated_at=role.updated_at,
+                )
+            )
+        return result
+
+
+@router.get("/permissions", response_model=list[PermissionOut])
+async def list_permissions(current_admin: User = Depends(get_current_admin)) -> list[PermissionOut]:
+    async with get_session_factory()() as session:
+        permissions = await PermissionRepository(session).list_all()
+        return [
+            PermissionOut(id=p.id, slug=p.slug, name=p.name, description=p.description)
+            for p in permissions
+        ]
+
+
+@router.post("/roles", response_model=RoleOut)
+async def create_role(
+    request: RoleCreate,
+    current_super_admin: User = Depends(get_current_super_admin),
+) -> RoleOut:
+    async with get_session_factory()() as session:
+        async with session.begin():
+            role = await role_service.create_role(
+                session,
+                slug=request.slug,
+                name=request.name,
+                description=request.description,
+                permission_slugs=request.permission_slugs,
+                created_by=current_super_admin.id,
+                created_by_email=current_super_admin.email,
+            )
+            return RoleOut(
+                id=role.id,
+                slug=role.slug,
+                name=role.name,
+                description=role.description,
+                is_system=role.is_system,
+                is_active=role.is_active,
+                permissions=sorted(request.permission_slugs),
+                task_stage_count=0,
+                created_at=role.created_at,
+                updated_at=role.updated_at,
+            )
+
+
+@router.patch("/roles/{role_id}", response_model=RoleOut)
+async def update_role(
+    role_id: UUID,
+    request: RoleUpdateRequest,
+    current_super_admin: User = Depends(get_current_super_admin),
+) -> RoleOut:
+    async with get_session_factory()() as session:
+        async with session.begin():
+            role = await role_service.update_role(
+                session,
+                role_id,
+                name=request.name,
+                description=request.description,
+                is_active=request.is_active,
+                permission_slugs=request.permission_slugs,
+                actor_id=current_super_admin.id,
+                actor_email=current_super_admin.email,
+            )
+            permissions = await RolePermissionRepository(session).list_permission_slugs_for_role(role.id)
+            stage_counts = await role_task_stage_counts(session)
+            return RoleOut(
+                id=role.id,
+                slug=role.slug,
+                name=role.name,
+                description=role.description,
+                is_system=role.is_system,
+                is_active=role.is_active,
+                permissions=sorted(permissions),
+                task_stage_count=stage_counts.get(role.slug, 0),
+                created_at=role.created_at,
+                updated_at=role.updated_at,
+            )
+
+
+# --- Unified audit trail --------------------------------------------------
+# Admin / Event / Access-security categories - see app.services.audit_log_
+# service and app.db.models.AuditLogEntry for the full design rationale.
+# Viewing is ADMIN+ (transparency/accountability, not itself a mutation).
+
+
+@router.get("/audit", response_model=AuditLogListResponse)
+async def list_audit_log(
+    category: str | None = Query(default=None, pattern="^(admin|event|security)$"),
+    action: str | None = Query(default=None, max_length=100),
+    actor_id: UUID | None = Query(default=None),
+    actor_email: str | None = Query(default=None, max_length=320),
+    target_type: str | None = Query(default=None, max_length=50),
+    target_id: str | None = Query(default=None, max_length=100),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    current_admin: User = Depends(get_current_admin),
+) -> AuditLogListResponse:
+    async with get_session_factory()() as session:
+        repo = AuditLogRepository(session)
+        filters = {
+            "category": category,
+            "action": action,
+            "actor_id": actor_id,
+            "actor_email": actor_email,
+            "target_type": target_type,
+            "target_id": target_id,
+        }
+        rows = await repo.list(limit=limit, offset=offset, **filters)
+        return AuditLogListResponse(
+            entries=[AuditLogEntryOut.model_validate(row, from_attributes=True) for row in rows],
+            total=await repo.count(**filters),
+            limit=limit,
+            offset=offset,
+        )
 
 
 @router.get("/courses", response_model=AdminCourseListResponse)
@@ -280,11 +444,13 @@ async def admin_mai_image_cost_reconciliation(
     )
 
 
-def _to_admin_user_response(user: User) -> AdminUserResponse:
+async def _to_admin_user_response(session, user: User) -> AdminUserResponse:
+    roles = sorted(await get_user_role_slugs(session, user))
     return AdminUserResponse(
         id=user.id,
         email=user.email,
         role=user.role,
+        roles=roles,
         is_active=user.is_active,
         is_verified=user.is_verified,
         created_at=user.created_at,

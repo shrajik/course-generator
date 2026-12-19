@@ -23,11 +23,23 @@ export interface ChapterStreamEvent {
   sequence: number;
 }
 
+/** One node below a chapter in a 3/4-Level TOC: a Section, a Subsection, or
+ * (at 4-Level depth) a Topic - see MAX_TOC_DEPTH in
+ * backend/app/schemas/toc_validation.py for how deep this may nest. */
+export interface TocSection {
+  title: string;
+  sections: TocSection[];
+}
+
 export interface TocItem {
   title: string;
-  sections: string[];
+  sections: TocSection[];
   notes: string;
 }
+
+/** The two depths the client exposes - never 1, 2 or 5 (backend/app/schemas/
+ * course.py's ImproveTocRequest.toc_level is a closed {3,4} set, not a range). */
+export type TocLevel = 3 | 4;
 
 /** Sent as `target_audience` - a short descriptive sentence rather than a
  * bare word, so the planner/writer prompts keep enough context to work
@@ -427,6 +439,10 @@ export interface ImproveTocRequest {
   template: TemplateKind;
   dos: string[];
   donts: string[];
+  /** The learner's preferred chapter count. null/omitted = let the AI decide. */
+  chapter_count?: number | null;
+  /** How many levels deep the TOC should nest. Omitted = backend default (3). */
+  toc_level?: TocLevel;
 }
 
 export interface TocChange {
@@ -450,6 +466,7 @@ export interface ChapterSection {
   title: string;
   summary: string;
   key_points: string[];
+  sections: ChapterSection[];
 }
 
 export interface BlueprintChapter {

@@ -15,6 +15,7 @@ from sqlalchemy import text
 
 from app.core.config import get_settings, reset_settings_cache
 from app.core.errors import ConflictError, ValidationFailedError
+from app.core.request_context import RequestContext
 from app.db.session import get_session_factory
 from app.schemas.task import (
     TaskActionRequest,
@@ -282,3 +283,96 @@ async def test_overdue_worker_flags_only_tasks_past_their_own_due_at(env):
         )
     assert overdue_status == "overdue"
     assert not_yet_status == "ongoing", "a task not yet past its own due_at must be left alone"
+
+
+async def test_accept_is_blocked_until_every_acceptance_criterion_is_acknowledged(env):
+    task_type = await env.service.create_task_type(
+        TaskTypeCreate(
+            slug=f"criteria-{uuid.uuid4().hex[:8]}",
+            name="Course Review Pipeline",
+            stages=[
+                TaskTypeStage(
+                    key="content_creation", label="Create", responsible_role="author", sla_hours=48,
+                ),
+                TaskTypeStage(
+                    key="sme_review", label="SME review", responsible_role="sme", sla_hours=24,
+                    acceptance_criteria=["Facts verified", "No plagiarism", "Tone matches brief"],
+                ),
+                TaskTypeStage(key="qa_review", label="QA validation", responsible_role="qa", sla_hours=24),
+            ],
+        ),
+        created_by=env.author,
+    )
+    task = await env.service.create_task(
+        TaskCreate(task_type_id=task_type.id, title="Needs acceptance checklist"), owner_id=env.author
+    )
+    task = await env.service.submit_task(
+        task.id, TaskSubmitRequest(assignee_ids=[env.sme]), actor_id=env.author
+    )
+    assert task.current_stage_key == "sme_review"
+
+    with pytest.raises(ValidationFailedError):
+        await env.service.apply_action(
+            task.id,
+            TaskActionRequest(action="accept", acknowledged_criteria=["Facts verified"]),
+            actor_id=env.sme,
+        )
+
+    task = await env.service.apply_action(
+        task.id,
+        TaskActionRequest(
+            action="accept",
+            acknowledged_criteria=["Facts verified", "No plagiarism", "Tone matches brief"],
+        ),
+        actor_id=env.sme,
+    )
+    assert task.current_stage_key == "qa_review"
+
+
+async def test_completion_audit_metadata_is_captured_and_safely_null_without_it(env):
+    """The client's explicit "who/how/where/device/IP" completion-audit
+    requirement - captured when a RequestContext is supplied, and never an
+    error (just all-None fields) when it isn't, e.g. a script/worker call
+    with no real HTTP request behind it."""
+    task_type = await env.service.create_task_type(_three_stage_type(), created_by=env.author)
+    task = await env.service.create_task(
+        TaskCreate(task_type_id=task_type.id, title="Audited completion"), owner_id=env.author
+    )
+
+    context = RequestContext(
+        ip_address="203.0.113.7",
+        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0 Safari/537.36",
+        device_label="Chrome on Windows",
+        geo_city="Mumbai",
+        geo_country="India",
+    )
+    task = await env.service.submit_task(
+        task.id, TaskSubmitRequest(assignee_ids=[env.sme]), actor_id=env.author, context=context
+    )
+
+    async with get_session_factory()() as session:
+        row = await session.execute(
+            text(
+                "SELECT ip_address, user_agent, device_label, geo_city, geo_country "
+                "FROM task_transitions WHERE task_id = :id AND action = 'submitted'"
+            ),
+            {"id": task.id},
+        )
+        ip_address, user_agent, device_label, geo_city, geo_country = row.one()
+    assert ip_address == "203.0.113.7"
+    assert device_label == "Chrome on Windows"
+    assert geo_city == "Mumbai"
+    assert geo_country == "India"
+
+    # No context at all (the create_task call above never passed one) -
+    # every field stays safely None, never an error.
+    async with get_session_factory()() as session:
+        row = await session.execute(
+            text(
+                "SELECT ip_address, user_agent, device_label, geo_city, geo_country "
+                "FROM task_transitions WHERE task_id = :id AND action = 'created'"
+            ),
+            {"id": task.id},
+        )
+        fields = row.one()
+    assert all(field is None for field in fields)

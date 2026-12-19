@@ -15,6 +15,17 @@ from app.schemas.template import CourseTemplate
 
 log = get_logger(__name__)
 
+# Every built-in template (technical_v1.json/non_technical_v1.json) defines
+# exactly ONE flat "heading" style (font_size 26) applied to every HEADING
+# block regardless of level - `CourseTemplate.style_for` has no notion of
+# "per level" at all, so a level-3 subsection heading has always rendered
+# at the identical 26px size as the level-1 chapter title. This map gives
+# each level its own real size, always overriding whatever flat size the
+# template's shared "heading" style carries; level 1 keeps 26.0 exactly
+# (the template's own existing value), so chapter titles are pixel-
+# identical to every course generated before this fix.
+_HEADING_FONT_SIZE: dict[int, float] = {1: 26.0, 2: 21.0, 3: 18.0, 4: 15.5}
+
 # Defense-in-depth (real, confirmed production case): a course generated
 # against an uploaded "Kids Course Template" shipped "SME VERIFICATION"
 # callouts carrying bracket tags like "[G2.1]" scattered through learner-
@@ -382,11 +393,14 @@ def build_block(
         return None
     if is_empty_content(draft.type, content):
         return None
+    style = BlockStyle.model_validate(template.style_for(draft.type))
+    if draft.type is BlockType.HEADING:
+        style.font_size = _HEADING_FONT_SIZE.get(int(content.get("level") or 2), 21.0)
     return Block(
         id=new_block_id(),
         type=draft.type,
         content=content,
-        style=BlockStyle.model_validate(template.style_for(draft.type)),
+        style=style,
         layout=BlockLayout(),
         meta=BlockMeta(
             chapter_id=chapter_id,

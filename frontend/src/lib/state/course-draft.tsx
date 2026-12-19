@@ -28,6 +28,7 @@ import {
   type StyleGuide,
   type TemplateKind,
   type TocItem,
+  type TocLevel,
 } from "@/lib/types/course";
 import type { CourseTemplateType } from "@/lib/api/course-templates";
 
@@ -63,6 +64,12 @@ export interface TocDraftedFor {
   /** Serialized learner profile: changing the archetype changes the
    * instructional model, so the drafted outline is no longer current. */
   learnerProfile: string;
+  /** The chapter-count preference the outline was drafted for - changing it
+   * must re-draft, the same as changing the title or audience. */
+  chapterCount: number | null;
+  /** The TOC depth the outline was drafted for - changing it must re-draft,
+   * same as chapterCount above. */
+  tocLevel: TocLevel;
 }
 
 export interface CourseDraft {
@@ -104,6 +111,11 @@ export interface CourseDraft {
   /** Content Studio Phase 1/4 - companion deliverables requested alongside
    * the course (schema only - does not yet generate the document). */
   companions: CompanionDeliverable[];
+  /** User's preferred chapter count for the TOC. Null = let the AI decide. */
+  chapterCount: number | null;
+  /** Table of Contents depth: 3-Level (Chapter > Section > Subsection, the
+   * default) or 4-Level (+ Topic). Never 1, 2 or 5 - see TocLevel. */
+  tocLevel: TocLevel;
   toc: TocItem[];
   /** Null means `toc` was never AI-drafted (e.g. built by hand, or stale from
    * a previous course) - see CreateCourseForm's regeneration check. */
@@ -146,6 +158,8 @@ export const EMPTY_DRAFT: CourseDraft = {
   businessGoal: "",
   performanceGap: "",
   companions: [],
+  chapterCount: null,
+  tocLevel: 3,
   toc: [],
   tocDraftedFor: null,
   courseId: null,

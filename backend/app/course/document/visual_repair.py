@@ -199,6 +199,38 @@ def _insertion_index(page_blocks: list[Block]) -> int:
     return last_text_index + 1 if last_text_index >= 0 else len(page_blocks)
 
 
+def _heading_scoped_text(page_blocks: list[Block], insertion_index: int) -> str:
+    """The text of the ONE heading-delimited section the repaired visual
+    will actually land in - from the heading immediately before
+    `insertion_index` through to `insertion_index` itself - not the whole
+    page's text from its first heading on.
+
+    Real, confirmed bug this fixes: a page can carry more than one
+    heading (always possible for a template's own adjacent sections, and
+    routine now that nested TOCs put Section/Subsection/Topic headings a
+    few short paragraphs apart - see app.schemas.course.TocSection). The
+    old `_page_text(page_blocks)` call handed the planner EVERY heading on
+    the page concatenated together, so its one purpose/prompt/caption
+    described whichever heading happened to read as the page's overall
+    topic (almost always the first) - never necessarily the heading the
+    new image actually ends up sitting next to. Two images repaired onto
+    two different multi-heading pages could then end up captioned
+    identically, each describing the wrong (shared, first) heading rather
+    than its own.
+
+    Falls back to the whole page (`page_blocks[:insertion_index]`) when no
+    heading precedes the insertion point - a page with only one heading,
+    which is what every page already was before nested TOCs existed, so
+    that case is completely unaffected: the "scoped" text and the old
+    whole-page text are the same text."""
+    heading_start = 0
+    for index in range(insertion_index - 1, -1, -1):
+        if page_blocks[index].type is BlockType.HEADING:
+            heading_start = index
+            break
+    return _page_text(page_blocks[heading_start:insertion_index])
+
+
 class RepairReport(BaseModel):
     passes_run: int = 0
     repaired: list[dict] = Field(default_factory=list)
@@ -235,13 +267,18 @@ async def _plan_and_generate_one_page(
     that needs a lock: each task only ever touches its OWN page's
     not-yet-inserted candidate block, never another task's.
     """
+    insertion_index = _insertion_index(page.blocks)
+    # Scoped to the one heading the new visual will actually land under -
+    # see _heading_scoped_text's own docstring for the real, confirmed bug
+    # (mismatched/duplicate captions on a multi-heading page) this avoids.
+    scoped_text = _heading_scoped_text(page.blocks, insertion_index)[:4000]
     try:
         plan = await ai.structured(
             schema=PageVisualPlan,
             system=REPAIR_PLANNER_SYSTEM,
             user=(
                 f"COURSE TITLE: {document.course_title}\n\nPAGE {page.page_number} TEXT:\n"
-                f"{_page_text(page.blocks)[:4000]}"
+                f"{scoped_text}"
             ),
             model=images.settings.diagram_model,
             purpose=f"visual_repair:{document.document_id}:p{page.page_number}",
@@ -268,14 +305,15 @@ async def _plan_and_generate_one_page(
         chapter_title=chapter_title,
         section_title=section_title,
         key_concept=key_concept,
-        # This page's own real text, already fetched above for the planner
-        # itself - more directly relevant for a repair-inserted visual than
-        # `chapter_section_context`'s section-wide lookup (that reference
-        # block may be mid-section; this page's own text is exactly what the
-        # new visual is meant to illustrate). Same source-grounding
-        # verification path every other visual goes through (see
-        # ImageService.generate_for_block's own `source_excerpt` param).
-        source_excerpt=_page_text(page.blocks)[:4000],
+        # The same heading-scoped text already fetched above for the
+        # planner itself - more directly relevant for a repair-inserted
+        # visual than `chapter_section_context`'s section-wide lookup
+        # (that reference block may be mid-section; this heading's own
+        # text is exactly what the new visual is meant to illustrate).
+        # Same source-grounding verification path every other visual goes
+        # through (see ImageService.generate_for_block's own
+        # `source_excerpt` param).
+        source_excerpt=scoped_text,
     )
     if not ok:
         return page, None, {

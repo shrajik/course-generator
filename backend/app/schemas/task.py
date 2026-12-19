@@ -33,6 +33,15 @@ class TaskTypeStage(BaseModel):
     # first (confirmed default: first accept closes the stage).
     allow_multiple_assignees: bool = False
     require_all_assignees: bool = False
+    # A plain checklist of what must be true before this stage's work can
+    # genuinely be accepted - e.g. ["All facts cited", "No placeholder
+    # images remain"]. Enforced (not just displayed) in
+    # `TaskService.apply_action`: an `accept` must acknowledge every item
+    # here via `TaskActionRequest.acknowledged_criteria` before it is
+    # allowed. Purely additive (a JSONB key inside `stages_json`, not a
+    # migration) - an empty list (the default, and every stage created
+    # before this field existed) means "no extra criteria," never blocks.
+    acceptance_criteria: list[str] = Field(default_factory=list)
 
 
 class TaskTypeCreate(BaseModel):
@@ -129,6 +138,12 @@ class TaskActionRequest(BaseModel):
 
     action: ActionKind
     comment: str = ""
+    # For `action="accept"` on a stage whose `TaskTypeStage.acceptance_
+    # criteria` is non-empty: every one of those items must appear here
+    # (exact string match) or the accept is rejected - see
+    # `TaskService.apply_action`. Ignored for return/hold and for a stage
+    # with no criteria defined.
+    acknowledged_criteria: list[str] = Field(default_factory=list)
 
 
 class TaskAssignment(BaseModel):
@@ -156,6 +171,14 @@ class TaskTransition(BaseModel):
     actor_id: uuid.UUID | None
     actor_email: str | None
     comment: str | None
+    # Completion/action audit metadata - see app.core.request_context.
+    # geo_city/geo_country are an IP-based GUESS: render them as
+    # "(approximate)", never as a precise or legal location record.
+    ip_address: str | None = None
+    user_agent: str | None = None
+    device_label: str | None = None
+    geo_city: str | None = None
+    geo_country: str | None = None
     created_at: datetime
 
 

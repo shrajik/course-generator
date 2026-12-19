@@ -127,6 +127,60 @@ def test_page_text_only_includes_heading_and_textual_blocks():
 
 
 # ---------------------------------------------------------------------------
+# _heading_scoped_text - real, confirmed bug: a page with more than one
+# heading (routine with nested TOCs - Section/Subsection/Topic headings a
+# few short paragraphs apart) used to hand the planner the WHOLE page's text,
+# so its one caption/purpose described whichever heading read as the page's
+# overall topic (almost always the first), never necessarily the heading the
+# new visual actually lands next to.
+# ---------------------------------------------------------------------------
+
+
+def test_heading_scoped_text_uses_the_nearest_preceding_heading_not_the_page_first():
+    from app.course.document.visual_repair import _heading_scoped_text
+
+    page = [
+        _heading("Section A"),
+        _paragraph(20, text="section a body text"),
+        _heading("Subsection A.1"),
+        _paragraph(20, text="subsection a1 body text"),
+    ]
+    insertion_index = _insertion_index(page)  # right after the last paragraph
+
+    scoped = _heading_scoped_text(page, insertion_index)
+
+    assert "Subsection A.1" in scoped
+    assert "subsection a1 body text" in scoped
+    assert "Section A" not in scoped  # the earlier, unrelated heading must not leak in
+    assert "section a body text" not in scoped
+
+
+def test_heading_scoped_text_falls_back_to_the_whole_page_with_only_one_heading():
+    """A page with exactly one heading - every page before nested TOCs
+    existed - must be completely unaffected: the scoped text and the old
+    whole-page text are the same text."""
+    from app.course.document.visual_repair import _heading_scoped_text
+
+    page = [_heading("Topic"), _paragraph(20, text="topic body text")]
+    insertion_index = _insertion_index(page)
+
+    scoped = _heading_scoped_text(page, insertion_index)
+
+    assert scoped == _page_text(page)
+
+
+def test_heading_scoped_text_falls_back_to_the_page_start_with_no_heading_at_all():
+    from app.course.document.visual_repair import _heading_scoped_text
+
+    page = [_paragraph(20, text="orphan body text with no heading")]
+    insertion_index = _insertion_index(page)
+
+    scoped = _heading_scoped_text(page, insertion_index)
+
+    assert "orphan body text with no heading" in scoped
+
+
+# ---------------------------------------------------------------------------
 # end-to-end through DocumentService (mocked AI, real pagination/reflow)
 # ---------------------------------------------------------------------------
 
@@ -176,6 +230,63 @@ async def test_repair_visual_coverage_inserts_a_visual_into_a_thin_page(service,
     assert image_blocks[0].content.get("path")  # actually generated, not just planned
     assert image_blocks[0].meta.origin == "inserted"
     assert image_blocks[0].meta.chapter_id == "ch1"  # inherited from the page's own blocks
+
+
+async def _seeded_thin_document_with_two_headings(service, documents, technical_input):
+    """One page carrying TWO headings (routine for a template's own
+    adjacent sections, and now routine with nested TOCs too - Section/
+    Subsection/Topic headings a few short paragraphs apart) - enough real
+    text under each that the page as a whole is still deficient, and the
+    insertion point (right after the last paragraph) sits right after the
+    SECOND heading, not the first."""
+    record = await service.create_course(technical_input, run_planner=False)
+    blocks = [
+        Block(id="heading_a", type=BlockType.HEADING, content={"text": "Section A", "level": 2}),
+        Block(
+            id="para_a", type=BlockType.PARAGRAPH,
+            content={"text": " ".join(["alpha protocol overview text"] * 10)},
+            meta=BlockMeta(chapter_id="ch1", chapter_number=1),
+        ),
+        Block(id="heading_b", type=BlockType.HEADING, content={"text": "Subsection A.1", "level": 3}),
+        Block(
+            id="para_b", type=BlockType.PARAGRAPH,
+            content={"text": " ".join(["iterator protocol next stopiteration"] * 16)},
+            meta=BlockMeta(chapter_id="ch1", chapter_number=1),
+        ),
+    ]
+    document = CourseDocument(
+        document_id=record.document_id,
+        course_id=record.course_id,
+        course_title=technical_input.course_title,
+        template_id="technical_v1",
+        meta=DocumentMeta(),
+        pages=[Page(id="page_1", page_number=1, kind="content", blocks=blocks)],
+    )
+    saved = await documents.save(record.document_id, document)
+    return record, saved
+
+
+async def test_repair_visual_coverage_captions_the_pages_last_heading_not_its_first(
+    service, documents, technical_input
+):
+    """Real, confirmed bug: a page with more than one heading used to get
+    its repaired visual's purpose/prompt/caption derived from the page's
+    FIRST heading (`_page_text` concatenated every heading on the page
+    together into one blob), even though the visual lands right after the
+    page's LAST, most specific heading. Fixed by scoping the planner's
+    text to the one heading-delimited section the visual actually lands
+    in - see `_heading_scoped_text`."""
+    record, document = await _seeded_thin_document_with_two_headings(service, documents, technical_input)
+
+    response = await documents.repair_visual_coverage(record.document_id)
+
+    assert len(response.repaired) == 1
+    updated = await documents.load(record.document_id)
+    image_blocks = [b for p in updated.pages for b in p.blocks if b.type is BlockType.IMAGE]
+    assert len(image_blocks) == 1
+    caption = str(image_blocks[0].content.get("caption", ""))
+    assert "Subsection A.1" in caption
+    assert "Section A" not in caption  # the earlier, unrelated heading must not leak in
 
 
 async def test_repair_visual_coverage_is_a_no_op_on_an_already_balanced_document(

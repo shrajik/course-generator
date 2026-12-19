@@ -26,7 +26,9 @@ import {
   type ContentLevel,
   type LearningApproach,
   type TocItem,
+  type TocLevel,
 } from "@/lib/types/course";
+import { countNodesAtDepth, maxSectionDepth, pruneBeyondDepth } from "@/lib/utils/toc";
 
 const CONTENT_LEVELS: ContentLevel[] = [1, 2, 3];
 
@@ -36,6 +38,41 @@ export function CreateCourseForm() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  // Lowering tocLevel (4 -> 3) while deeper (Topic-level) data already
+  // exists must not silently discard it - the switch is held here until
+  // the user explicitly confirms the prune (see handleTocLevelChange).
+  const [pendingTocLevel, setPendingTocLevel] = useState<{ level: TocLevel; prunedCount: number } | null>(
+    null,
+  );
+
+  const handleTocLevelChange = (level: TocLevel) => {
+    if (level >= draft.tocLevel) {
+      update({ tocLevel: level });
+      setPendingTocLevel(null);
+      return;
+    }
+    const newMaxDepth = maxSectionDepth(level);
+    const prunedCount = draft.toc.reduce(
+      (total, item) => total + countNodesAtDepth(item.sections, newMaxDepth),
+      0,
+    );
+    if (prunedCount === 0) {
+      update({ tocLevel: level });
+      setPendingTocLevel(null);
+      return;
+    }
+    setPendingTocLevel({ level, prunedCount });
+  };
+
+  const confirmTocLevelChange = () => {
+    if (!pendingTocLevel) return;
+    const newMaxDepth = maxSectionDepth(pendingTocLevel.level);
+    update({
+      tocLevel: pendingTocLevel.level,
+      toc: draft.toc.map((item) => ({ ...item, sections: pruneBeyondDepth(item.sections, newMaxDepth) })),
+    });
+    setPendingTocLevel(null);
+  };
 
   useEffect(() => {
     if (!saved) return;
@@ -106,7 +143,9 @@ export function CreateCourseForm() {
       draft.tocDraftedFor.courseTitle !== courseTitle ||
       draft.tocDraftedFor.targetAudience !== targetAudience ||
       draft.tocDraftedFor.template !== template ||
-      draft.tocDraftedFor.learnerProfile !== learnerProfile;
+      draft.tocDraftedFor.learnerProfile !== learnerProfile ||
+      draft.tocDraftedFor.chapterCount !== draft.chapterCount ||
+      draft.tocDraftedFor.tocLevel !== draft.tocLevel;
     try {
       let toc: TocItem[] = draft.toc;
       if (staleOrMissing) {
@@ -117,13 +156,25 @@ export function CreateCourseForm() {
           template,
           dos: draft.dos,
           donts: draft.donts,
+          chapter_count: draft.chapterCount,
+          toc_level: draft.tocLevel,
         });
         toc = suggestion.suggested_toc.map((item) => ({
           title: item.title,
           sections: item.sections ?? [],
           notes: item.notes ?? "",
         }));
-        update({ toc, tocDraftedFor: { courseTitle, targetAudience, template, learnerProfile } });
+        update({
+          toc,
+          tocDraftedFor: {
+            courseTitle,
+            targetAudience,
+            template,
+            learnerProfile,
+            chapterCount: draft.chapterCount,
+            tocLevel: draft.tocLevel,
+          },
+        });
       }
       router.push("/toc");
     } catch (caught) {
@@ -230,6 +281,81 @@ export function CreateCourseForm() {
                 </button>
               ))}
             </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="chapter-count"
+              className="mb-1.5 block text-[12.5px] font-medium text-ink-700"
+            >
+              Number of Chapters
+              <span className="ml-2 font-normal text-ink-400">
+                Optional — leave blank to let the AI choose a sensible count
+              </span>
+            </label>
+            <input
+              id="chapter-count"
+              type="number"
+              min={1}
+              max={40}
+              className="field max-w-[160px]"
+              value={draft.chapterCount ?? ""}
+              onChange={(event) => {
+                const raw = event.target.value;
+                update({ chapterCount: raw === "" ? null : Math.max(1, Math.min(40, Number(raw))) });
+              }}
+              placeholder="e.g. 3"
+            />
+            <p className="mt-1.5 text-[11.5px] leading-snug text-ink-400">
+              The table of contents will be drafted to this exact chapter count,
+              with every chapter still connected to the ones around it.
+            </p>
+          </div>
+
+          <div>
+            <p className="mb-1.5 text-[12.5px] font-medium text-ink-700">Table of Contents Depth</p>
+            <div className="grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Table of Contents Depth">
+              {(
+                [
+                  { value: 3 as const, label: "3-Level", help: "Chapter > Section > Subsection" },
+                  { value: 4 as const, label: "4-Level", help: "Chapter > Section > Subsection > Topic" },
+                ]
+              ).map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={draft.tocLevel === option.value}
+                  onClick={() => handleTocLevelChange(option.value)}
+                  className={
+                    "rounded-card border px-3.5 py-3 text-left transition " +
+                    (draft.tocLevel === option.value
+                      ? "border-brand-400 bg-brand-50"
+                      : "border-line bg-white hover:border-brand-200")
+                  }
+                >
+                  <p className="text-[12.5px] font-semibold text-ink-800">{option.label}</p>
+                  <p className="mt-1 text-[11.5px] leading-snug text-ink-400">{option.help}</p>
+                </button>
+              ))}
+            </div>
+            {pendingTocLevel ? (
+              <div className="mt-2.5 rounded-card border border-amber-200 bg-amber-50 px-3.5 py-3">
+                <p className="text-[12px] font-medium text-amber-800">
+                  {pendingTocLevel.prunedCount} Topic-level item
+                  {pendingTocLevel.prunedCount === 1 ? "" : "s"} will be removed if you switch to{" "}
+                  {pendingTocLevel.level}-Level.
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <Button size="sm" variant="outline" onClick={confirmTocLevelChange}>
+                    Switch and remove
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setPendingTocLevel(null)}>
+                    Cancel
+                  </Button>
+                </div>
+              </div>
+            ) : null}
           </div>
 
           <div>

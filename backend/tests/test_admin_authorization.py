@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from datetime import datetime, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import reset_settings_cache
 
@@ -59,6 +62,27 @@ def _login(client, email: str, password: str = "CourseTest123!"):
     response = client.post("/auth/login", json={"email": email, "password": password})
     assert response.status_code == 200, response.text
     return response
+
+
+def _promote_to_super_admin(user_id: str) -> None:
+    """Role reassignment is SUPER_ADMIN only, but registration never
+    creates one directly - see app.services.auth_service.register_user.
+    Promotes a test account out-of-band via a self-contained engine/loop
+    (never the app's own cached one - see conftest.py's `_dispose_db_
+    engine_after_test` docstring on why reusing one across loops breaks)."""
+
+    async def _do() -> None:
+        engine = create_async_engine(DATABASE_URL, future=True)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("UPDATE users SET role = 'super_admin' WHERE id = :id"),
+                    {"id": UUID(user_id)},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_do())
 
 
 def _create_course(client, title: str):
@@ -211,7 +235,10 @@ def test_admin_step3_endpoints_reject_normal_user(admin_client):
     assert admin_client.get("/admin/courses").status_code == 403
     assert admin_client.get(f"/admin/courses/{uuid4()}").status_code == 403
     assert admin_client.get(f"/admin/users/{normal['id']}").status_code == 403
-    assert admin_client.patch(f"/admin/users/{normal['id']}/role", json={"role": "admin"}).status_code == 403
+    assert (
+        admin_client.patch(f"/admin/users/{normal['id']}/roles", json={"role_ids": [str(uuid4())]}).status_code
+        == 403
+    )
     assert (
         admin_client.patch(f"/admin/users/{normal['id']}/status", json={"is_active": False}).status_code
         == 403
@@ -245,16 +272,19 @@ def test_admin_dashboard_users_courses_and_role_update(admin_client, monkeypatch
     assert any(user["email"] == target_email for user in listed_users)
     assert all("password_hash" not in user for user in listed_users)
 
+    # Role reassignment is now SUPER_ADMIN only (tightened from ADMIN) - a
+    # plain ADMIN like this one is rejected outright, for anyone including
+    # themselves. See test_role_authorization.py for SUPER_ADMIN-level
+    # coverage of the endpoint actually succeeding.
     role_update = admin_client.patch(
-        f"/admin/users/{target_user['id']}/role",
-        json={"role": "admin"},
+        f"/admin/users/{target_user['id']}/roles",
+        json={"role_ids": [str(uuid4())]},
     )
-    assert role_update.status_code == 200, role_update.text
-    assert role_update.json()["role"] == "admin"
+    assert role_update.status_code == 403, role_update.text
 
     self_update = admin_client.patch(
-        f"/admin/users/{admin_user['id']}/role",
-        json={"role": "author"},
+        f"/admin/users/{admin_user['id']}/roles",
+        json={"role_ids": [str(uuid4())]},
     )
     assert self_update.status_code == 403
 
@@ -349,15 +379,19 @@ def test_admin_user_self_protection_and_validation(admin_client, monkeypatch):
     )
     assert self_status.status_code == 403
 
+    # Rejected outright (SUPER_ADMIN only now) - this actor is plain ADMIN.
     self_role = admin_client.patch(
-        f"/admin/users/{admin_user['id']}/role",
-        json={"role": "author"},
+        f"/admin/users/{admin_user['id']}/roles",
+        json={"role_ids": [str(uuid4())]},
     )
     assert self_role.status_code == 403
 
+    # A malformed role id must be rejected on its own grounds - promote to
+    # SUPER_ADMIN first so this doesn't get masked by the 403 above.
+    _promote_to_super_admin(admin_user["id"])
     invalid_role = admin_client.patch(
-        f"/admin/users/{target_user['id']}/role",
-        json={"role": "owner"},
+        f"/admin/users/{target_user['id']}/roles",
+        json={"role_ids": ["owner"]},
     )
     assert invalid_role.status_code == 422
 

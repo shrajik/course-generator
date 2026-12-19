@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.core.errors import ConflictError, NotFoundError, ValidationFailedError
 from app.core.logging import get_logger
+from app.core.request_context import RequestContext
 from app.db.models import Task, TaskAssignment, TaskEvidence, TaskTransition, TaskType
 from app.db.repositories.tasks import (
     TaskAssignmentRepository,
@@ -36,13 +37,55 @@ from app.schemas.task import (
     TaskTypeStage,
     TaskUpdate,
 )
+from app.services.audit_log_service import record_audit_event
 from app.services.notification_service import Mailer, Recipient, get_notification_service
+from app.services.role_service import get_user_role_slugs
 
 log = get_logger(__name__)
 
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _context_fields(context: RequestContext | None) -> dict:
+    """The completion/action audit columns every `TaskTransition` gets -
+    see app.core.request_context. All `None` (not an error) when `context`
+    is absent, e.g. a test or a script calling this service directly with
+    no HTTP request in scope."""
+    if context is None:
+        return {}
+    return {
+        "ip_address": context.ip_address,
+        "user_agent": context.user_agent,
+        "device_label": context.device_label,
+        "geo_city": context.geo_city,
+        "geo_country": context.geo_country,
+    }
+
+
+async def _mirror_transition_to_audit_log(session, transition: TaskTransition, *, actor_email: str | None) -> None:
+    """Every `task_transitions` row ALSO becomes one `audit_logs` row
+    (category='event') - no new instrumentation, just a second write
+    alongside the existing one, so the "Event Audit Trail" is queryable
+    from the same place as the Admin/Security categories, without
+    duplicating the state machine itself."""
+    await record_audit_event(
+        category="event",
+        action=f"task_{transition.action}",
+        actor_id=transition.actor_id,
+        actor_email=actor_email,
+        target_type="task",
+        target_id=str(transition.task_id),
+        detail={
+            "from_stage": transition.from_stage_key,
+            "to_stage": transition.to_stage_key,
+            "comment": transition.comment,
+        },
+        ip_address=transition.ip_address,
+        user_agent=transition.user_agent,
+        session=session,
+    )
 
 
 def _stage_list(task_type: TaskType) -> list[TaskTypeStage]:
@@ -67,8 +110,8 @@ class TaskService:
         self, request: TaskTypeCreate, *, created_by: uuid.UUID | None = None
     ) -> TaskType:
         """Create or version a Task Master Table row - the caller (the API
-        layer) has already confirmed the actor is SUPER_ADMIN; this mirrors
-        `TemplateService.create`/`.update`'s own "new version, flip
+        layer) has already confirmed the actor is ADMIN or SUPER_ADMIN; this
+        mirrors `TemplateService.create`/`.update`'s own "new version, flip
         is_current" discipline so an in-flight Task never sees its own
         TaskType's stage list change under it."""
         async with get_session_factory()() as session:
@@ -100,7 +143,9 @@ class TaskService:
             repo = TaskTypeRepository(session)
             return list(await repo.list_active())
 
-    async def create_task(self, request: TaskCreate, *, owner_id: uuid.UUID) -> Task:
+    async def create_task(
+        self, request: TaskCreate, *, owner_id: uuid.UUID, context: RequestContext | None = None
+    ) -> Task:
         async with get_session_factory()() as session:
             async with session.begin():
                 type_repo = TaskTypeRepository(session)
@@ -126,15 +171,21 @@ class TaskService:
                 task_repo = TaskRepository(session)
                 await task_repo.create(task)
                 transition_repo = TaskTransitionRepository(session)
-                await transition_repo.create(
+                owner = await UserRepository(session).get_by_id(owner_id)
+                transition = await transition_repo.create(
                     TaskTransition(
                         task_id=task.id,
                         from_stage_key=None,
                         to_stage_key=first_stage.key,
                         action="created",
                         actor_id=owner_id,
+                        actor_email=owner.email if owner else None,
                         created_at=now,
+                        **_context_fields(context),
                     )
+                )
+                await _mirror_transition_to_audit_log(
+                    session, transition, actor_email=owner.email if owner else None
                 )
         log.info("Created task %s (type=%s, owner=%s)", task.id, task_type.slug, owner_id)
         return task
@@ -165,7 +216,12 @@ class TaskService:
         return task
 
     async def submit_task(
-        self, task_id: uuid.UUID, request: TaskSubmitRequest, *, actor_id: uuid.UUID
+        self,
+        task_id: uuid.UUID,
+        request: TaskSubmitRequest,
+        *,
+        actor_id: uuid.UUID,
+        context: RequestContext | None = None,
     ) -> Task:
         """"Verify" - advance out of the first stage, selecting the next
         stage's assignee(s). One `TaskAssignment` row per selected assignee
@@ -210,20 +266,26 @@ class TaskService:
                         )
                     )
 
+                user_repo = UserRepository(session)
+                actor = await user_repo.get_by_id(actor_id)
                 transition_repo = TaskTransitionRepository(session)
-                await transition_repo.create(
+                transition = await transition_repo.create(
                     TaskTransition(
                         task_id=task.id,
                         from_stage_key=first_stage.key,
                         to_stage_key=next_stage.key,
                         action="submitted",
                         actor_id=actor_id,
+                        actor_email=actor.email if actor else None,
                         comment=request.comment or None,
                         created_at=now,
+                        **_context_fields(context),
                     )
                 )
+                await _mirror_transition_to_audit_log(
+                    session, transition, actor_email=actor.email if actor else None
+                )
 
-                user_repo = UserRepository(session)
                 recipients = []
                 for assignee_id in request.assignee_ids:
                     user = await user_repo.get_by_id(assignee_id)
@@ -240,7 +302,12 @@ class TaskService:
         return task
 
     async def apply_action(
-        self, task_id: uuid.UUID, request: TaskActionRequest, *, actor_id: uuid.UUID
+        self,
+        task_id: uuid.UUID,
+        request: TaskActionRequest,
+        *,
+        actor_id: uuid.UUID,
+        context: RequestContext | None = None,
     ) -> Task:
         """Accept / Return / Hold - the single endpoint for every stage.
         Return/Hold always bounce the task back to its own owner (the
@@ -269,6 +336,18 @@ class TaskService:
                 stages = _stage_list(task_type)
                 current_stage = _stage_by_key(stages, task.current_stage_key)
                 user_repo = UserRepository(session)
+                actor_user = await user_repo.get_by_id(actor_id)
+
+                if request.action == "accept" and current_stage.acceptance_criteria:
+                    acknowledged = set(request.acknowledged_criteria)
+                    unacknowledged = [
+                        item for item in current_stage.acceptance_criteria if item not in acknowledged
+                    ]
+                    if unacknowledged:
+                        raise ValidationFailedError(
+                            "Every acceptance criterion must be acknowledged before accepting: "
+                            + "; ".join(unacknowledged)
+                        )
 
                 assignment_repo = TaskAssignmentRepository(session)
                 assignment = await assignment_repo.get_pending_for_assignee(
@@ -288,8 +367,10 @@ class TaskService:
                     existing_for_stage = await assignment_repo.list_for_stage(
                         task_id, task.current_stage_key
                     )
-                    actor = await user_repo.get_by_id(actor_id)
-                    role_matches = actor is not None and actor.role == current_stage.responsible_role
+                    actor_role_slugs = (
+                        await get_user_role_slugs(session, actor_user) if actor_user is not None else set()
+                    )
+                    role_matches = current_stage.responsible_role in actor_role_slugs
                     if existing_for_stage or not role_matches:
                         raise ConflictError(
                             "You are not a pending assignee for this task's current stage"
@@ -323,16 +404,21 @@ class TaskService:
                     )
                     task.updated_at = now
                     await task_repo.update(task)
-                    await transition_repo.create(
+                    transition = await transition_repo.create(
                         TaskTransition(
                             task_id=task.id,
                             from_stage_key=from_stage,
                             to_stage_key=first_stage.key,
                             action=request.action,
                             actor_id=actor_id,
+                            actor_email=actor_user.email if actor_user else None,
                             comment=request.comment,
                             created_at=now,
+                            **_context_fields(context),
                         )
+                    )
+                    await _mirror_transition_to_audit_log(
+                        session, transition, actor_email=actor_user.email if actor_user else None
                     )
                     if owner is not None:
                         notify_recipients = [Recipient(str(owner.id), owner.email)]
@@ -371,16 +457,21 @@ class TaskService:
                             notify_title = f'Stage accepted: "{task.title}"'
                         task.updated_at = now
                         await task_repo.update(task)
-                        await transition_repo.create(
+                        transition = await transition_repo.create(
                             TaskTransition(
                                 task_id=task.id,
                                 from_stage_key=from_stage,
                                 to_stage_key=task.current_stage_key,
                                 action="accepted",
                                 actor_id=actor_id,
+                                actor_email=actor_user.email if actor_user else None,
                                 comment=request.comment or None,
                                 created_at=now,
+                                **_context_fields(context),
                             )
+                        )
+                        await _mirror_transition_to_audit_log(
+                            session, transition, actor_email=actor_user.email if actor_user else None
                         )
                         if owner is not None:
                             notify_recipients = [Recipient(str(owner.id), owner.email)]
@@ -430,6 +521,7 @@ class TaskService:
         *,
         actor_id: uuid.UUID,
         deliverable_path: str | None = None,
+        context: RequestContext | None = None,
     ) -> Task:
         """Final stage close-out. No client login (confirmed - see design
         doc §7 Q3): this is just a terminal status plus a plain email via
@@ -449,17 +541,23 @@ class TaskService:
                 task.completed_at = task.completed_at or now
                 task.updated_at = now
                 await task_repo.update(task)
+                actor_user = await UserRepository(session).get_by_id(actor_id)
                 transition_repo = TaskTransitionRepository(session)
-                await transition_repo.create(
+                transition = await transition_repo.create(
                     TaskTransition(
                         task_id=task.id,
                         from_stage_key=task.current_stage_key,
                         to_stage_key=task.current_stage_key,
                         action="completed",
                         actor_id=actor_id,
+                        actor_email=actor_user.email if actor_user else None,
                         comment=request.note or None,
                         created_at=now,
+                        **_context_fields(context),
                     )
+                )
+                await _mirror_transition_to_audit_log(
+                    session, transition, actor_email=actor_user.email if actor_user else None
                 )
                 result_task = task
 

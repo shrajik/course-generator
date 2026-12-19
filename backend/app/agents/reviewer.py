@@ -28,7 +28,7 @@ from app.course.pedagogy import BANNED_OBJECTIVE_VERBS, BLOOM_VERBS
 from app.course.style_guide import style_issues
 from app.course.templates.blueprint.checks import blueprint_review
 from app.schemas.blocks import TEXTUAL_BLOCK_TYPES, VISUAL_BLOCK_TYPES, BlockType
-from app.schemas.blueprint import BlueprintChapter, CourseBlueprint
+from app.schemas.blueprint import BlueprintChapter, ChapterSection, CourseBlueprint
 from app.schemas.course import CourseInput
 from app.schemas.design import DesignModels
 from app.schemas.document import Block
@@ -171,7 +171,7 @@ class ReviewerAgent:
             apply_section_checks(review, blocks)
             review.issues.extend(_duplicate_text_issues(blocks))
         structural_findings = self._apply_structural_checks(
-            review, template, blocks, course_input.learner_profile, course_input
+            review, template, blocks, course_input.learner_profile, course_input, chapter
         )
         # Sandboxed code-cell execution (separate from _apply_structural_checks,
         # which must stay synchronous/backward-compatible - see its own
@@ -252,6 +252,7 @@ class ReviewerAgent:
         blocks: list[Block],
         profile: LearnerProfile | None = None,
         course_input: CourseInput | None = None,
+        chapter: BlueprintChapter | None = None,
     ) -> list[StructuralFinding]:
         """Mutates `review` exactly as before (unchanged contract: every
         deterministic gap still lands in `review.missing_required_blocks`,
@@ -333,6 +334,9 @@ class ReviewerAgent:
             deterministic.append(
                 StructuralFinding(check="section_completeness", description=text, dimension="completeness")
             )
+        for finding in _nested_heading_structure_findings(blocks, chapter):
+            missing.append(finding.description)
+            deterministic.append(finding)
         # Deduplicate while preserving order.
         review.missing_required_blocks = list(dict.fromkeys(missing))
 
@@ -1463,6 +1467,111 @@ _PLACEHOLDER_HEADING_TEXT = {
     "heading",
     "title",
 }
+
+
+_MIN_NESTED_SECTION_WORDS = 8
+
+
+def _flatten_expected_headings(
+    sections: list[ChapterSection], *, level: int
+) -> list[tuple[int, str]]:
+    """Walk a chapter's nested TOC structure (Section/Subsection/Topic) into
+    a flat, ordered list of (expected_level, title) pairs."""
+    expected: list[tuple[int, str]] = []
+    for section in sections:
+        expected.append((level, section.title))
+        expected.extend(_flatten_expected_headings(section.sections, level=level + 1))
+    return expected
+
+
+def _heading_positions(blocks: list[Block]) -> list[tuple[int, int, str]]:
+    """(block_index, level, normalized title) for every HEADING block."""
+    return [
+        (index, int(block.content.get("level") or 0), str(block.content.get("text") or "").strip())
+        for index, block in enumerate(blocks)
+        if block.type is BlockType.HEADING
+    ]
+
+
+def _nested_section_word_count(blocks: list[Block], heading_index: int, heading_level: int) -> int:
+    """Real content between a heading and the next heading of equal or
+    shallower level (or the end of the chapter) - a non-HEADING block with
+    no `text` field (an image, table, exercise, etc.) still counts as real
+    content, it just isn't text to word-count."""
+    total = 0
+    for block in blocks[heading_index + 1 :]:
+        if block.type is BlockType.HEADING and int(block.content.get("level") or 0) <= heading_level:
+            break
+        text = block.content.get("text")
+        if isinstance(text, str) and text.strip():
+            total += len(text.split())
+        else:
+            total += _MIN_NESTED_SECTION_WORDS
+    return total
+
+
+def _nested_heading_structure_findings(
+    blocks: list[Block], chapter: BlueprintChapter | None
+) -> list[StructuralFinding]:
+    """Deterministic (never AI-judged) proof that a 3/4-Level TOC's nested
+    section/subsection/topic structure genuinely landed in the generated
+    chapter as real headings, in the right order, at the right levels, each
+    with real content under it - backs up WRITER_SYSTEM's own instruction
+    rather than trusting it blindly (app.agents.prompts.WRITER_SYSTEM).
+    A no-op for a flat/legacy chapter (no nested `sections`), so every
+    pre-existing course is completely unaffected."""
+    if chapter is None or not any(section.sections for section in chapter.sections):
+        return []
+    expected = _flatten_expected_headings(chapter.sections, level=2)
+    by_title = {
+        text.strip().lower(): (index, level) for index, level, text in _heading_positions(blocks)
+    }
+
+    findings: list[StructuralFinding] = []
+    last_block_index = -1
+    for expected_level, title in expected:
+        hit = by_title.get(title.strip().lower())
+        if hit is None:
+            findings.append(
+                StructuralFinding(
+                    check="missing_nested_heading",
+                    description=(
+                        f"nested heading '{title}' (expected at level {expected_level}) is missing"
+                    ),
+                    dimension="completeness",
+                )
+            )
+            continue
+        block_index, actual_level = hit
+        if actual_level != expected_level:
+            findings.append(
+                StructuralFinding(
+                    check="incorrect_heading_level",
+                    description=(
+                        f"heading '{title}' is level {actual_level}, expected level {expected_level}"
+                    ),
+                    dimension="completeness",
+                )
+            )
+        if block_index < last_block_index:
+            findings.append(
+                StructuralFinding(
+                    check="heading_out_of_order",
+                    description=f"heading '{title}' appears out of the TOC's own order",
+                    dimension="completeness",
+                )
+            )
+        else:
+            last_block_index = block_index
+        if _nested_section_word_count(blocks, block_index, actual_level) < _MIN_NESTED_SECTION_WORDS:
+            findings.append(
+                StructuralFinding(
+                    check="empty_heading_section",
+                    description=f"heading '{title}' has no real explanation under it",
+                    dimension="completeness",
+                )
+            )
+    return findings
 
 
 def _section_completeness_issues(blocks: list[Block]) -> list[str]:

@@ -16,6 +16,17 @@ class ChapterSection(BaseModel):
     title: str = ""
     summary: str = ""
     key_points: list[str] = Field(default_factory=list)
+    # Nested subsections/topics (3/4-Level TOC) - always rebuilt by
+    # PlannerAgent._reconcile_chapters directly from the user's already
+    # depth/uniqueness-validated TocItem.sections whenever the TOC has any
+    # sections at all, so an over-deep AI proposal here is simply discarded
+    # by reconciliation rather than needing its own raising validator (this
+    # schema's `extra="ignore"` config exists specifically to stay lenient
+    # with imperfect AI output - see this module's own docstring).
+    sections: list["ChapterSection"] = Field(default_factory=list)
+
+
+ChapterSection.model_rebuild()
 
 
 class BlueprintChapter(BaseModel):

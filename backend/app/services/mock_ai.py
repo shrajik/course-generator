@@ -30,6 +30,16 @@ _TITLE_RE = re.compile(r"CHAPTER TITLE:\s*(.+)")
 _COURSE_RE = re.compile(r"COURSE TITLE:\s*(.+)")
 _KIND_RE = re.compile(r"TEMPLATE KIND:\s*(\w+)")
 _TOC_RE = re.compile(r"^\s*\d+\.\s*(.+)$", re.MULTILINE)
+# Only top-level ("1. Title") lines, never an indented nested section/
+# subsection/topic line ("   1.1 Title") - `toc_user` now renders those
+# too, and they would otherwise also match `_TOC_RE`'s more permissive
+# leading `\s*`.
+_TOC_TOP_LEVEL_RE = re.compile(r"^\d+\.\s*(.+)$", re.MULTILINE)
+_CHAPTER_COUNT_RE = re.compile(r"TARGET CHAPTER COUNT: the learner wants exactly (\d+) chapters")
+# `\s+` (not a literal space) between "levels" and "deep": `toc_user`'s own
+# f-string (app.agents.prompts) wraps this phrase onto two lines, so a
+# literal space here would never match the real rendered prompt at all.
+_TOC_LEVEL_DIRECTIVE_RE = re.compile(r"must nest exactly (\d+) levels\s+deep")
 _BLOCK_ID_RE = re.compile(r"block_[0-9a-f]{6,}")
 
 _LOREM = (
@@ -275,26 +285,91 @@ def _planner_output(user: str) -> dict[str, Any]:
     }
 
 
+def _build_nested_sections(
+    title_prefix: str, remaining_levels: int, *, count: int = 2
+) -> list[dict[str, Any]]:
+    """Synthesize `remaining_levels` more levels of nested dummy sections
+    under a node titled `title_prefix` - e.g. toc_level=3 means a chapter
+    needs 2 more levels (Section, Subsection) below it, toc_level=4 means 3
+    (Section, Subsection, Topic). Deterministic and depth-exact, so tests
+    can assert on it directly."""
+    if remaining_levels <= 0:
+        return []
+    return [
+        {
+            "title": (title := f"{title_prefix} Part {i}"),
+            "sections": _build_nested_sections(title, remaining_levels - 1, count=count),
+        }
+        for i in range(1, count + 1)
+    ]
+
+
 def _improve_toc(user: str) -> dict[str, Any]:
-    titles = _TOC_RE.findall(user) or ["Introduction"]
-    suggested = [{"title": t, "sections": [], "notes": ""} for t in titles]
+    titles = _TOC_TOP_LEVEL_RE.findall(user) or ["Introduction"]
+    level_match = _TOC_LEVEL_DIRECTIVE_RE.search(user)
+    toc_level = int(level_match.group(1)) if level_match else None
+    nesting_levels = (toc_level - 1) if toc_level else 0
+
+    def _chapter_entry(title: str) -> dict[str, Any]:
+        return {
+            "title": title,
+            "sections": _build_nested_sections(title, nesting_levels),
+            "notes": "",
+        }
+
+    suggested = [_chapter_entry(t) for t in titles]
     suggested.append(
         {
             "title": "Putting It All Together",
-            "sections": ["Capstone walkthrough"],
+            "sections": (
+                _build_nested_sections("Putting It All Together", nesting_levels)
+                if nesting_levels
+                else ["Capstone walkthrough"]
+            ),
             "notes": "Added by the mock planner",
         }
     )
+    changes = [
+        {
+            "action": "add",
+            "target": "",
+            "proposed": "Putting It All Together",
+            "reason": "The course ends without a chapter that integrates the material.",
+        }
+    ]
+    count_match = _CHAPTER_COUNT_RE.search(user)
+    if count_match:
+        target_count = int(count_match.group(1))
+        while len(suggested) < target_count:
+            new_title = f"Going Further, Part {len(suggested)}"
+            suggested.append(
+                {
+                    "title": new_title,
+                    "sections": _build_nested_sections(new_title, nesting_levels),
+                    "notes": "Added by the mock planner to reach the requested chapter count",
+                }
+            )
+            changes.append(
+                {
+                    "action": "add",
+                    "target": "",
+                    "proposed": suggested[-1]["title"],
+                    "reason": "Reaching the learner's requested chapter count.",
+                }
+            )
+        while len(suggested) > target_count:
+            dropped = suggested.pop()
+            changes.append(
+                {
+                    "action": "remove",
+                    "target": dropped["title"],
+                    "proposed": "",
+                    "reason": "Trimming to the learner's requested chapter count.",
+                }
+            )
     return {
         "suggested_toc": suggested,
-        "changes": [
-            {
-                "action": "add",
-                "target": "",
-                "proposed": "Putting It All Together",
-                "reason": "The course ends without a chapter that integrates the material.",
-            }
-        ],
+        "changes": changes,
         "reasoning": (
             "The existing order is sound. One integrative closing chapter would "
             "consolidate the learning."
@@ -386,6 +461,37 @@ def _research_payload(user: str) -> dict[str, Any]:
         ],
         "open_questions": ["How does this evolve as the system grows?"],
     }
+
+
+_NESTED_OUTLINE_LINE_RE = re.compile(r"^\s*\[L(\d+)\]\s*(.+)$", re.MULTILINE)
+
+
+def _nested_outline_blocks(user: str) -> list[dict[str, Any]]:
+    """Proves the writer-prompt contract end to end: when `writer_user`
+    rendered a NESTED CHAPTER OUTLINE (see `_render_nested_chapter_sections`
+    in app.agents.prompts), each `[L2]/[L3]/[L4]` line becomes a real
+    `heading` block at that exact level, immediately followed by real,
+    non-empty paragraph content - never a bare/empty heading. Appended
+    rather than replacing the chapter's existing hardcoded content, so
+    every pre-existing test of the default (flat/legacy) chapter shape is
+    unaffected."""
+    blocks: list[dict[str, Any]] = []
+    for level_str, text in _NESTED_OUTLINE_LINE_RE.findall(user):
+        level = int(level_str)
+        blocks.append(
+            {"type": "heading", "text": text.strip(), "level": level, "section_key": "concept"}
+        )
+        blocks.append(
+            {
+                "type": "paragraph",
+                "text": (
+                    f"This part explains {text.strip()} in concrete terms, building "
+                    "directly on what the chapter has already introduced before it. "
+                ) * 2,
+                "section_key": "concept",
+            }
+        )
+    return blocks
 
 
 def _chapter_draft(user: str) -> dict[str, Any]:
@@ -576,6 +682,8 @@ def _chapter_draft(user: str) -> dict[str, Any]:
             },
         ]
     )
+
+    blocks.extend(_nested_outline_blocks(user))
 
     return {
         "chapter_title": title,

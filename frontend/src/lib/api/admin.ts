@@ -14,7 +14,14 @@ export interface AdminDashboardResponse {
 export interface AdminUser {
   id: string;
   email: string;
+  /** Denormalized "primary role" - kept for back-compat display; the real,
+   * authoritative set of roles this user holds is `roles` below. */
   role: Role;
+  /** Every role slug this user currently holds (many-to-many via
+   * `user_roles`) - mirrors backend/app/schemas/admin.py's
+   * AdminUserResponse.roles. Includes custom, admin-created role slugs,
+   * not just the built-in `Role` enum values. */
+  roles: string[];
   is_active: boolean;
   is_verified: boolean;
   created_at: string;
@@ -102,10 +109,13 @@ export function getAdminUser(userId: string): Promise<AdminUser> {
   return request<AdminUser>(`/admin/users/${userId}`);
 }
 
-export function updateAdminUserRole(userId: string, role: Role): Promise<AdminUser> {
-  return request<AdminUser>(`/admin/users/${userId}/role`, {
+/** Replaces the old single-role update - one person, many roles now.
+ * SUPER_ADMIN only (backend-enforced: plain ADMIN gets 403). The FIRST id
+ * in `roleIds` becomes the user's denormalized "primary role". */
+export function updateAdminUserRoles(userId: string, roleIds: string[]): Promise<AdminUser> {
+  return request<AdminUser>(`/admin/users/${userId}/roles`, {
     method: "PATCH",
-    body: { role },
+    body: { role_ids: roleIds },
   });
 }
 
@@ -180,4 +190,111 @@ export interface AdminModelUsageResponse {
  * to get wrong - see backend/app/api/admin.py's admin_course_model_usage. */
 export function getAdminCourseModelUsage(courseId: string): Promise<AdminModelUsageResponse> {
   return request<AdminModelUsageResponse>(`/admin/courses/${courseId}/model-usage`);
+}
+
+// --- Dynamic roles/permissions (data-driven RBAC) ---------------------------
+
+/** Mirrors backend/app/schemas/roles.py's RoleOut. `is_system` roles
+ * (the 7 built-in ones) cannot be deleted or deactivated, but their
+ * permissions stay fully editable like any other role. `task_stage_count`
+ * is an informational, read-only cross-reference: how many TaskType
+ * stages currently name this role as responsible - not a hard
+ * constraint, a purely organizational role can legitimately have none. */
+export interface AdminRole {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  is_system: boolean;
+  is_active: boolean;
+  permissions: string[];
+  task_stage_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Mirrors backend/app/schemas/roles.py's PermissionOut - the fixed,
+ * code-aware catalog an admin picks from when building a role. */
+export interface AdminPermission {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+}
+
+export interface CreateRoleRequest {
+  slug: string;
+  name: string;
+  description?: string;
+  permission_slugs?: string[];
+}
+
+export interface UpdateRoleRequest {
+  name?: string;
+  description?: string;
+  is_active?: boolean;
+  /** Full replace, not a diff - submit the role's complete current set. */
+  permission_slugs?: string[];
+}
+
+export function listAdminRoles(): Promise<AdminRole[]> {
+  return request<AdminRole[]>("/admin/roles");
+}
+
+export function listAdminPermissions(): Promise<AdminPermission[]> {
+  return request<AdminPermission[]>("/admin/permissions");
+}
+
+/** SUPER_ADMIN only. */
+export function createAdminRole(body: CreateRoleRequest): Promise<AdminRole> {
+  return request<AdminRole>("/admin/roles", { method: "POST", body });
+}
+
+/** SUPER_ADMIN only. */
+export function updateAdminRole(roleId: string, body: UpdateRoleRequest): Promise<AdminRole> {
+  return request<AdminRole>(`/admin/roles/${roleId}`, { method: "PATCH", body });
+}
+
+// --- Unified audit trail -----------------------------------------------------
+
+export type AuditCategory = "admin" | "event" | "security";
+
+/** Mirrors backend/app/schemas/audit_trail.py's AuditLogEntryOut. */
+export interface AdminAuditLogEntry {
+  id: string;
+  category: AuditCategory;
+  action: string;
+  actor_id: string | null;
+  actor_email: string | null;
+  target_type: string | null;
+  target_id: string | null;
+  ip_address: string | null;
+  user_agent: string | null;
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AdminAuditLogListResponse {
+  entries: AdminAuditLogEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AdminAuditLogListOptions {
+  category?: AuditCategory;
+  action?: string;
+  actor_id?: string;
+  actor_email?: string;
+  target_type?: string;
+  target_id?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export function listAdminAuditLog(
+  options: AdminAuditLogListOptions = {},
+): Promise<AdminAuditLogListResponse> {
+  const query: Record<string, string | number | boolean | undefined> = { ...options };
+  return request<AdminAuditLogListResponse>("/admin/audit", { query });
 }

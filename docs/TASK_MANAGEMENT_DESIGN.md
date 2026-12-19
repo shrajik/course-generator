@@ -136,10 +136,11 @@ same discipline `Template.template_json` already follows):
   select multiple SME" from the notes, with the open question in §8 about
   whether ANY one SME accepting is enough, or ALL must accept, made an
   explicit per-stage, per-task-type setting rather than a hard-coded rule.
-- Only `SUPER_ADMIN` may create a new `task_types` row or a new version of
-  one (enforced the same way `Template` creation already restricts who may
-  publish a new version — see `app/services/template_service.py` for the
-  precedent).
+- `ADMIN` or `SUPER_ADMIN` may create a new `task_types` row or a new
+  version of one (revised from an earlier, stricter SUPER_ADMIN-only rule:
+  the client confirmed role changes stay SUPER_ADMIN-only, but task-type
+  authoring is ordinary ADMIN work, matching the same tier that already
+  manages template access grants).
 
 ### 3.2 `tasks` (the "Task Tracker" — one running instance)
 
@@ -270,7 +271,7 @@ Following this codebase's existing router-per-domain convention and the
 
 | Method & path | Role(s) | Purpose |
 |---|---|---|
-| `POST /task-types` | `SUPER_ADMIN` | Create/version a Task Master Table row |
+| `POST /task-types` | `ADMIN`, `SUPER_ADMIN` | Create/version a Task Master Table row |
 | `GET /task-types` | any authenticated | List active task types |
 | `POST /templates/{template_id}/grants` | `ADMIN` | Grant a content creator access to a template |
 | `DELETE /templates/{template_id}/grants/{user_id}` | `ADMIN` | Revoke |

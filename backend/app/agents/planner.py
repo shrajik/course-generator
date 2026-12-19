@@ -14,7 +14,13 @@ from app.schemas.blueprint import (
     PlannedSummaries,
     PlannerOutput,
 )
-from app.schemas.course import CourseInput, ImproveTocRequest, ImproveTocResponse, TocItem
+from app.schemas.course import (
+    CourseInput,
+    ImproveTocRequest,
+    ImproveTocResponse,
+    TocItem,
+    TocSection,
+)
 from app.services.memory_service import MemoryService, get_memory_service
 from app.services.openai_service import AIClient, get_ai_client
 
@@ -115,20 +121,16 @@ class PlannerAgent:
                 # time, no matter what the user had just edited. The user's
                 # TOC is supposed to be authoritative for the whole chapter
                 # (see this function's own docstring) - that has to include
-                # its sections, not just its title/order. Reconciled the same
-                # way chapters are just above: one section per TOC entry, in
-                # order, keeping the AI's summary/key_points when a section of
-                # that title still exists (title renamed-in-place keeps
-                # nothing extra, which is correct - it's a new ask), else bare.
-                by_section_title = {
-                    s.title.strip().lower(): s for s in chapter.sections if s.title
-                }
-                chapter.sections = [
-                    by_section_title.get(
-                        section_title.strip().lower(), ChapterSection(title=section_title)
-                    ).model_copy(update={"title": section_title})
-                    for section_title in toc_item.sections
-                ]
+                # its sections (and, for a 3/4-Level TOC, every subsection/
+                # topic beneath them), not just its title/order. Reconciled
+                # recursively at every depth: one node per TOC entry, in
+                # order, keeping the AI's summary/key_points when a node of
+                # that title still exists at that position in the tree
+                # (title renamed-in-place keeps nothing extra, which is
+                # correct - it's a new ask), else bare.
+                chapter.sections = PlannerAgent._reconcile_sections(
+                    toc_item.sections, chapter.sections
+                )
             if not chapter.objective:
                 chapter.objective = f"Understand and apply the core ideas of {toc_item.title}."
             if not chapter.research_questions:
@@ -140,6 +142,31 @@ class PlannerAgent:
                 chapter.estimated_words = 1400
             chapters.append(chapter)
         return chapters
+
+    @staticmethod
+    def _reconcile_sections(
+        toc_sections: list[TocSection], existing: list[ChapterSection]
+    ) -> list[ChapterSection]:
+        """Recursive counterpart to `_reconcile_chapters`'s own chapter-level
+        matching, generalized to every depth (Section/Subsection/Topic for a
+        3/4-Level TOC): the user's nested TOC stays authoritative for
+        titles, hierarchy and order at EVERY level, not just the chapter.
+        Matched existing content's own summary/key_points survive a
+        rename-in-place; a brand-new node starts bare; its own children are
+        reconciled the same way, recursively - so an already-approved
+        nested structure is never silently replaced by a fresh AI
+        proposal, only ever refreshed in place."""
+        by_title = {s.title.strip().lower(): s for s in existing if s.title}
+        result: list[ChapterSection] = []
+        for toc_section in toc_sections:
+            match = by_title.get(toc_section.title.strip().lower())
+            base = (match or ChapterSection()).model_copy(deep=True)
+            base.title = toc_section.title
+            base.sections = PlannerAgent._reconcile_sections(
+                toc_section.sections, match.sections if match else []
+            )
+            result.append(base)
+        return result
 
     async def ensure_planned_summaries(
         self, blueprint: CourseBlueprint, course_input: CourseInput

@@ -1,0 +1,143 @@
+/**
+ * Small, immutable helpers for editing a TOC's nested section tree
+ * (Chapter > Section > Subsection [> Topic]) by path - used by the
+ * recursive TocEditor/ChapterItem/SectionItem components.
+ *
+ * A path addresses one node within a single chapter's own `sections` tree:
+ * `[]` is the chapter itself; `[i]` is its i-th direct section; `[i, j]` is
+ * that section's j-th subsection, and so on. Every helper here works on
+ * `TocSection[]` (one chapter's `sections`), never across chapters -
+ * `TocEditor` still addresses chapters by their own flat index, exactly as
+ * it always has.
+ */
+
+import type { TocSection } from "@/lib/types/course";
+
+/** How deep a TOC may nest below the chapter - 2 for 3-Level (Section,
+ * Subsection), 3 for 4-Level (+ Topic). Mirrors MAX_TOC_DEPTH - 2 in
+ * backend/app/schemas/toc_validation.py. */
+export function maxSectionDepth(tocLevel: 3 | 4): number {
+  return tocLevel - 1;
+}
+
+function cloneSections(sections: TocSection[]): TocSection[] {
+  return sections.map((s) => ({ title: s.title, sections: cloneSections(s.sections) }));
+}
+
+export function getAtPath(sections: TocSection[], path: number[]): TocSection | null {
+  let node: TocSection | undefined;
+  let level = sections;
+  for (const index of path) {
+    node = level[index];
+    if (!node) return null;
+    level = node.sections;
+  }
+  return node ?? null;
+}
+
+/** Returns a new tree with the node at `path` replaced by `updater(node)`.
+ * `path` must not be empty - there is no "root" node to update. */
+export function setAtPath(
+  sections: TocSection[],
+  path: number[],
+  updater: (node: TocSection) => TocSection,
+): TocSection[] {
+  const [head, ...rest] = path;
+  return sections.map((section, index) => {
+    if (index !== head) return section;
+    if (rest.length === 0) return updater(section);
+    return { ...section, sections: setAtPath(section.sections, rest, updater) };
+  });
+}
+
+/** Removes the node at `path` and its whole subtree. */
+export function removeAtPath(sections: TocSection[], path: number[]): TocSection[] {
+  const [head, ...rest] = path;
+  if (rest.length === 0) {
+    return sections.filter((_, index) => index !== head);
+  }
+  return sections.map((section, index) =>
+    index !== head ? section : { ...section, sections: removeAtPath(section.sections, rest) },
+  );
+}
+
+/** Appends a new child (bare, empty title) under the node at `parentPath`
+ * (`[]` = add a top-level section). Callers gate this on `maxSectionDepth`
+ * themselves - this never enforces the ceiling. */
+export function addChildAtPath(sections: TocSection[], parentPath: number[]): TocSection[] {
+  const child: TocSection = { title: "", sections: [] };
+  if (parentPath.length === 0) {
+    return [...sections, child];
+  }
+  const [head, ...rest] = parentPath;
+  return sections.map((section, index) => {
+    if (index !== head) return section;
+    if (rest.length === 0) return { ...section, sections: [...section.sections, child] };
+    return { ...section, sections: addChildAtPath(section.sections, rest) };
+  });
+}
+
+/** Reorders a node among its own siblings only - `path`'s last index moves
+ * to `toIndex` within that same parent's children. Children move with
+ * their parent unchanged, since this only ever splices the one shared
+ * parent array; moving across a different parent is never possible
+ * through this function (drag-and-drop/reorder-buttons both go through
+ * it, so that restriction is enforced in exactly one place). A no-op if
+ * `toIndex` is out of range. */
+export function moveWithinParent(
+  sections: TocSection[],
+  path: number[],
+  toIndex: number,
+): TocSection[] {
+  const parentPath = path.slice(0, -1);
+  const fromIndex = path[path.length - 1];
+  const siblings = parentPath.length === 0 ? sections : getAtPath(sections, parentPath)?.sections;
+  if (!siblings) return sections;
+  if (toIndex < 0 || toIndex >= siblings.length) return sections;
+
+  const reordered = cloneSections(siblings);
+  const [moved] = reordered.splice(fromIndex, 1);
+  reordered.splice(toIndex, 0, moved);
+
+  if (parentPath.length === 0) return reordered;
+  return setAtPath(sections, parentPath, (node) => ({ ...node, sections: reordered }));
+}
+
+/** How many Topic-level (depth 4) nodes exist anywhere in this chapter's
+ * tree - used to warn before pruning on a 4->3 toc_level change. */
+export function countNodesAtDepth(sections: TocSection[], depth: number): number {
+  if (depth <= 0) return sections.length;
+  return sections.reduce((total, s) => total + countNodesAtDepth(s.sections, depth - 1), 0);
+}
+
+/** Returns a new tree with every node past `maxDepth` (0 = sections
+ * themselves) removed - used when lowering toc_level from 4 to 3 after the
+ * user confirms the prune. `maxDepth` counts section-levels below the
+ * chapter, so `maxSectionDepth(3) === 2` keeps Section+Subsection only. */
+export function pruneBeyondDepth(sections: TocSection[], maxDepth: number): TocSection[] {
+  return sections.map((s) => ({
+    title: s.title,
+    sections: maxDepth <= 1 ? [] : pruneBeyondDepth(s.sections, maxDepth - 1),
+  }));
+}
+
+/** Flattens every descendant title (not the node's own) into one
+ * " · "-joined string, depth-first - e.g. for an ImproveTocDialog preview
+ * that used to just do `item.sections.join(" · ")` on the old flat shape. */
+export function flattenDescendantTitles(sections: TocSection[]): string {
+  const titles: string[] = [];
+  const walk = (nodes: TocSection[]) => {
+    for (const node of nodes) {
+      titles.push(node.title);
+      walk(node.sections);
+    }
+  };
+  walk(sections);
+  return titles.join(" · ");
+}
+
+/** Total node count across the whole tree (every depth) - replaces a flat
+ * `.length` read in estimate.ts once sections can nest. */
+export function countAllNodes(sections: TocSection[]): number {
+  return sections.reduce((total, s) => total + 1 + countAllNodes(s.sections), 0);
+}

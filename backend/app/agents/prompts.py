@@ -14,8 +14,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from app.schemas.blueprint import BlueprintChapter, CourseBlueprint
-from app.schemas.course import CourseInput, ImproveTocRequest
+from app.schemas.blueprint import BlueprintChapter, ChapterSection, CourseBlueprint
+from app.schemas.course import CourseInput, ImproveTocRequest, TocItem, TocSection
 from app.schemas.document import Block
 from app.schemas.research import ChapterResearch
 from app.schemas.review import ChapterReview
@@ -539,18 +539,68 @@ Rules:
   add, remove, rename, reorder, split or merge, plus a concrete reason.
 - Be conservative: propose changes that measurably improve learning progression,
   not cosmetic rewording.
+- Every chapter must connect logically to the chapters immediately before and
+  after it: it should build on concepts already introduced earlier in the
+  course and set up what the next chapter covers. Never propose a chapter that
+  is an unrelated, disconnected topic with no bearing on the chapters around
+  it - the whole table of contents must read as one continuous learning
+  progression, not a list of unrelated topics.
+- The same connectivity rule applies one level down: every section must
+  connect to the sections around it, every subsection to the subsections
+  around it, and (at 4-Level depth) every topic to the topics around it.
+  A subsection/topic must build only on what a learner has already met
+  earlier in the TOC (an earlier sibling, an earlier section, or an earlier
+  chapter) - never assume knowledge nothing before it has actually taught.
+  Forward-referencing unintroduced material is exactly as much a
+  connectivity break as an unrelated disconnected topic.
 """
+
+_TOC_LEVEL_NAMES = {1: "Chapter", 2: "Section", 3: "Subsection", 4: "Topic"}
+
+
+def _render_toc_sections(sections: list[TocSection], *, prefix: str, indent: str) -> list[str]:
+    lines: list[str] = []
+    for index, section in enumerate(sections, start=1):
+        number = f"{prefix}.{index}"
+        lines.append(f"{indent}{number} {section.title}")
+        lines.extend(_render_toc_sections(section.sections, prefix=number, indent=indent + "  "))
+    return lines
+
+
+def _render_toc_tree(toc: list[TocItem]) -> str:
+    lines: list[str] = []
+    for index, item in enumerate(toc, start=1):
+        lines.append(f"{index}. {item.title}")
+        lines.extend(_render_toc_sections(item.sections, prefix=str(index), indent="   "))
+    return "\n".join(lines) or "(empty)"
 
 
 def toc_user(request: ImproveTocRequest, template: CourseTemplate) -> str:
+    chapter_count_line = (
+        f"\nTARGET CHAPTER COUNT: the learner wants exactly {request.chapter_count} "
+        "chapters in total. Add, remove, split or merge chapters as needed to hit "
+        "this exact count while still covering the course properly and keeping "
+        "every chapter connected to the ones around it.\n"
+        if request.chapter_count
+        else ""
+    )
+    level = request.toc_level
+    level_names = ", ".join(f"{n} {_TOC_LEVEL_NAMES[n]}" for n in range(1, level + 1))
+    toc_level_block = f"""
+TOC LEVEL: this course's table of contents must nest exactly {level} levels
+deep - {level_names}. Every chapter must have at least one section; every
+section must have at least one subsection{" ; every subsection must have at least one topic" if level >= 4 else ""}.
+Never exceed level {level} - a node at the deepest allowed level
+({_TOC_LEVEL_NAMES[level]}) must have NO children of its own.
+"""
     return f"""\
 COURSE TITLE: {request.course_title}
 TARGET AUDIENCE: {request.audience or "(not specified)"}
 TEMPLATE KIND: {template.kind}
 TEMPLATE: {template.name} - {template.description}
-
+{chapter_count_line}{toc_level_block}
 CURRENT TABLE OF CONTENTS:
-{_numbered([item.title for item in request.toc])}
+{_render_toc_tree(request.toc)}
 
 DO'S:
 {_bullets(request.dos)}
@@ -560,7 +610,13 @@ DON'TS:
 
 Review the table of contents for: missing foundational concepts, duplicate or
 overlapping chapters, poor ordering, and gaps in the learning progression.
-Then return the improved table of contents, the list of changes and your reasoning.
+Every chapter must connect logically to the ones immediately before and after
+it, forming one continuous learning progression - not a set of disconnected
+topics. The same applies one level down between sections, between
+subsections, and (at 4-Level depth) between topics - never assume a learner
+already knows something nothing earlier in the TOC has actually taught.
+Then return the improved table of contents, matching the exact TOC LEVEL
+depth above, the list of changes and your reasoning.
 """
 
 
@@ -668,6 +724,21 @@ How to produce blocks:
 - Include every REQUIRED template section. Include optional sections only when
   they genuinely help this specific chapter - do not force every block type into
   every chapter.
+- If a NESTED CHAPTER OUTLINE appears below (the learner built a 3/4-Level
+  table of contents for this chapter), it OVERRIDES the default section
+  order: your `heading` blocks must use those EXACT titles, in that exact
+  order, at those exact levels (2 = Section, 3 = Subsection, 4 = Topic) -
+  never invent an extra top-level section beyond what is listed, never
+  skip one, never go deeper than the outline's own deepest level. You
+  still must include every REQUIRED template section's content somewhere
+  in the chapter - distribute it naturally among these headings rather
+  than inventing a separate heading for it. Every heading, down to the
+  deepest leaf, needs real, substantive explanation under it - a heading
+  with only a sentence or nothing under it is a defect, not a valid
+  section; every learning objective/key concept this chapter lists must be
+  genuinely explained somewhere under this structure, not merely named in
+  a heading. If NO nested chapter outline appears below, nothing here
+  changes - organize sections exactly as you always have.
 - The order sections are listed in under TEMPLATE SECTIONS TO FOLLOW below is a
   DEFAULT shape, not a sequence to follow mechanically: when a learning approach
   stated later in this prompt gives a STRUCTURAL PLACEMENT instruction (e.g. a
@@ -1645,6 +1716,19 @@ IMAGE STYLE GUIDANCE: {template.image_guidance}
 {_appended(code_cell_guidance(template))}{_appended(source_grounding_guidance(course_input))}{_appended(_rules_brief(course_input))}{_appended(blueprint_brief(template))}"""
 
 
+def _chapter_sections_are_nested(sections: list[ChapterSection]) -> bool:
+    return any(s.sections for s in sections)
+
+
+def _render_nested_chapter_sections(sections: list[ChapterSection], *, level: int = 2) -> list[str]:
+    lines: list[str] = []
+    for section in sections:
+        indent = "  " * (level - 2)
+        lines.append(f"{indent}[L{level}] {section.title}")
+        lines.extend(_render_nested_chapter_sections(section.sections, level=level + 1))
+    return lines
+
+
 def writer_user(
     blueprint: CourseBlueprint,
     chapter: BlueprintChapter,
@@ -1667,6 +1751,14 @@ def writer_user(
     )
     memory_block = memory_section(memory)
     memory_block = f"\n{memory_block}\n" if memory_block else ""
+    nested_outline_block = ""
+    if _chapter_sections_are_nested(chapter.sections):
+        outline = "\n".join(_render_nested_chapter_sections(chapter.sections))
+        nested_outline_block = f"""
+NESTED CHAPTER OUTLINE (use these exact headings, in this exact order, at
+these exact levels - see the rule above):
+{outline}
+"""
     # Stable prefix first, chapter-specific material last.
     return f"""\
 {writer_shared_prefix(blueprint, course_input, template)}
@@ -1677,7 +1769,7 @@ CHAPTER NUMBER: {chapter.order}
 CHAPTER OBJECTIVE: {chapter.objective}
 CHAPTER SECTIONS:
 {_bullets([f"{s.title}: {s.summary}" for s in chapter.sections])}
-KEY CONCEPTS: {", ".join(chapter.key_concepts) or "(none listed)"}
+{nested_outline_block}KEY CONCEPTS: {", ".join(chapter.key_concepts) or "(none listed)"}
 TARGET LENGTH: about {chapter.estimated_words or 1400} words
 
 {continuity.render()}

@@ -13,12 +13,23 @@ import { ApiError } from "@/lib/api/client";
 import { useCourseDraft } from "@/lib/state/course-draft";
 import type { ImproveTocResponse, TocItem } from "@/lib/types/course";
 import { estimateFromToc } from "@/lib/utils/estimate";
+import {
+  addChildAtPath,
+  maxSectionDepth,
+  moveWithinParent,
+  removeAtPath,
+  setAtPath,
+} from "@/lib/utils/toc";
 
 function move<T>(items: T[], from: number, to: number): T[] {
   const next = [...items];
   const [item] = next.splice(from, 1);
   next.splice(to, 0, item);
   return next;
+}
+
+function samePath(a: number[], b: number[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 export function TocEditor() {
@@ -36,10 +47,13 @@ export function TocEditor() {
 
   const toc = draft.toc;
   const estimate = useMemo(() => estimateFromToc(toc), [toc]);
+  // A top-level section is at depth 1 of the chapter's own `sections` tree;
+  // it may gain children only while deeper levels are still allowed.
+  const sectionRemainingDepth = maxSectionDepth(draft.tocLevel) - 1;
 
   const setToc = (next: TocItem[]) => update({ toc: next });
 
-  // --- chapter / section mutations ----------------------------------------
+  // --- chapter mutations ----------------------------------------------------
   const addChapter = () => {
     setToc([...toc, { title: `New Chapter ${toc.length + 1}`, sections: [], notes: "" }]);
     setExpanded((current) => new Set(current).add(toc.length));
@@ -50,30 +64,27 @@ export function TocEditor() {
 
   const deleteChapter = (index: number) => setToc(toc.filter((_, i) => i !== index));
 
-  const addSection = (index: number) =>
+  // --- section mutations (any depth, by path within one chapter) -----------
+  const addSectionChild = (chapterIndex: number, path: number[]) =>
     setToc(
       toc.map((item, i) =>
-        i === index
-          ? { ...item, sections: [...item.sections, `New Section ${item.sections.length + 1}`] }
+        i === chapterIndex ? { ...item, sections: addChildAtPath(item.sections, path) } : item,
+      ),
+    );
+
+  const renameSection = (chapterIndex: number, path: number[], title: string) =>
+    setToc(
+      toc.map((item, i) =>
+        i === chapterIndex
+          ? { ...item, sections: setAtPath(item.sections, path, (node) => ({ ...node, title })) }
           : item,
       ),
     );
 
-  const renameSection = (index: number, sectionIndex: number, title: string) =>
+  const deleteSection = (chapterIndex: number, path: number[]) =>
     setToc(
       toc.map((item, i) =>
-        i === index
-          ? { ...item, sections: item.sections.map((s, j) => (j === sectionIndex ? title : s)) }
-          : item,
-      ),
-    );
-
-  const deleteSection = (index: number, sectionIndex: number) =>
-    setToc(
-      toc.map((item, i) =>
-        i === index
-          ? { ...item, sections: item.sections.filter((_, j) => j !== sectionIndex) }
-          : item,
+        i === chapterIndex ? { ...item, sections: removeAtPath(item.sections, path) } : item,
       ),
     );
 
@@ -85,7 +96,7 @@ export function TocEditor() {
       return next;
     });
 
-  // --- drag and drop -------------------------------------------------------
+  // --- drag and drop ---------------------------------------------------------
   const handleDrop = () => {
     if (!drag || !dropTarget) {
       setDrag(null);
@@ -98,13 +109,16 @@ export function TocEditor() {
       drag.kind === "section" &&
       dropTarget.kind === "section" &&
       drag.chapterIndex === dropTarget.chapterIndex &&
-      drag.index !== dropTarget.index
+      // Reordering is restricted to siblings under the same parent path -
+      // ChapterItem already enforces this while hovering, re-checked here
+      // too since it's the point that actually mutates state.
+      samePath(drag.path.slice(0, -1), dropTarget.path.slice(0, -1))
     ) {
-      const chapter = toc[drag.chapterIndex];
+      const toIndex = dropTarget.path[dropTarget.path.length - 1];
       setToc(
         toc.map((item, i) =>
           i === drag.chapterIndex
-            ? { ...item, sections: move(chapter.sections, drag.index, dropTarget.index) }
+            ? { ...item, sections: moveWithinParent(item.sections, drag.path, toIndex) }
             : item,
         ),
       );
@@ -113,7 +127,7 @@ export function TocEditor() {
     setDropTarget(null);
   };
 
-  // --- Improve with AI -----------------------------------------------------
+  // --- Improve with AI ---------------------------------------------------------
   const handleImprove = async () => {
     setDialogOpen(true);
     setImproving(true);
@@ -127,6 +141,8 @@ export function TocEditor() {
         template: draft.template,
         dos: draft.dos,
         donts: draft.donts,
+        chapter_count: draft.chapterCount,
+        toc_level: draft.tocLevel,
       });
       setSuggestion(response);
     } catch (caught) {
@@ -210,16 +226,15 @@ export function TocEditor() {
                   chapter={chapter}
                   index={index}
                   expanded={expanded.has(index)}
+                  sectionRemainingDepth={sectionRemainingDepth}
                   drag={drag}
                   dropTarget={dropTarget}
                   onToggle={() => toggle(index)}
                   onRename={(title) => renameChapter(index, title)}
                   onDelete={() => deleteChapter(index)}
-                  onAddSection={() => addSection(index)}
-                  onRenameSection={(sectionIndex, title) =>
-                    renameSection(index, sectionIndex, title)
-                  }
-                  onDeleteSection={(sectionIndex) => deleteSection(index, sectionIndex)}
+                  onAddSectionChild={(path) => addSectionChild(index, path)}
+                  onRenameSection={(path, title) => renameSection(index, path, title)}
+                  onDeleteSection={(path) => deleteSection(index, path)}
                   onDragStart={setDrag}
                   onDragOver={setDropTarget}
                   onDrop={handleDrop}

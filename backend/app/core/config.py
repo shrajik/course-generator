@@ -515,6 +515,14 @@ class Settings(BaseSettings):
     # still works on every list/detail call either way - see docs/
     # TASK_MANAGEMENT_DESIGN.md §5; only the NOTIFICATION needs a worker).
     task_overdue_poll_seconds: float = Field(default=300, ge=0)
+    # Optional path to a MaxMind GeoLite2-City.mmdb file, for best-effort IP
+    # geolocation on task completion/action audit entries (see app.core.
+    # request_context). Empty = no local database configured: geo_city/
+    # geo_country simply stay null everywhere - never an error, never a
+    # hard runtime dependency. Obtaining this file requires a (free)
+    # MaxMind account and license key - not something this codebase can
+    # provision for itself.
+    geoip_database_path: str = ""
 
     # --- uploaded source material (app/services/source_service.py) -----------
     max_source_bytes: int = Field(default=20 * 1024 * 1024, ge=1024)

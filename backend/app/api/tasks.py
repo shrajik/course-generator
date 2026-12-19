@@ -18,10 +18,12 @@ from fastapi.responses import FileResponse
 
 from datetime import datetime, timezone
 
-from app.api.dependencies import get_current_user, require_roles
+from app.api.dependencies import get_current_user, get_request_context, require_roles
 from app.core.config import get_settings
 from app.core.errors import NotFoundError, ValidationFailedError
+from app.core.request_context import RequestContext
 from app.core.roles import Role
+from app.services.role_service import get_user_role_slugs
 from app.db.models import TemplateAccessGrant as TemplateAccessGrantRow
 from app.db.models import User
 from app.db.repositories.tasks import (
@@ -32,6 +34,7 @@ from app.db.repositories.tasks import (
     TemplateAccessGrantRepository,
 )
 from app.db.repositories.courses import CourseRepository
+from app.db.repositories.roles import UserRoleRepository
 from app.db.repositories.users import UserRepository
 from app.db.session import get_session_factory
 from app.schemas.task import (
@@ -134,6 +137,11 @@ async def _to_task_detail(row) -> TaskDetail:
                 "actor_id": t.actor_id,
                 "actor_email": t.actor_email,
                 "comment": t.comment,
+                "ip_address": t.ip_address,
+                "user_agent": t.user_agent,
+                "device_label": t.device_label,
+                "geo_city": t.geo_city,
+                "geo_country": t.geo_country,
                 "created_at": t.created_at,
             }
             for t in row.transitions
@@ -159,7 +167,7 @@ async def _to_task_detail(row) -> TaskDetail:
 async def create_task_type(
     request: TaskTypeCreate,
     service: TaskService = Depends(_service),
-    current_user: User = Depends(require_roles(Role.SUPER_ADMIN)),
+    current_user: User = Depends(require_roles(Role.ADMIN, Role.SUPER_ADMIN)),
 ) -> TaskType:
     row = await service.create_task_type(request, created_by=current_user.id)
     return _to_task_type(row)
@@ -252,10 +260,24 @@ async def list_users_by_role(
     ),
 ) -> list[dict]:
     """A minimal assignee picker for `submit_task` - just enough (id, email)
-    to populate a dropdown, never the full admin user record."""
+    to populate a dropdown, never the full admin user record. Looks at a
+    user's EFFECTIVE role set (primary `User.role` union their
+    `user_roles` rows), not just the primary field - a person whose only
+    SME-ness is a secondary role must still show up here (one person, many
+    roles)."""
     async with get_session_factory()() as session:
-        rows = await UserRepository(session).list(limit=200, role=role.value, is_active=True)
-        return [{"id": str(row.id), "email": row.email} for row in rows]
+        primary_rows = await UserRepository(session).list(limit=200, role=role.value, is_active=True)
+        seen = {row.id for row in primary_rows}
+        result = [{"id": str(row.id), "email": row.email} for row in primary_rows]
+        secondary_ids = await UserRoleRepository(session).list_user_ids_with_role_slug(role.value)
+        for user_id in secondary_ids:
+            if user_id in seen:
+                continue
+            user = await UserRepository(session).get_by_id(user_id)
+            if user is not None and user.is_active:
+                seen.add(user_id)
+                result.append({"id": str(user.id), "email": user.email})
+        return result
 
 
 @router.post("/tasks", status_code=201, response_model=Task)
@@ -263,6 +285,7 @@ async def create_task(
     request: TaskCreate,
     service: TaskService = Depends(_service),
     current_user: User = Depends(require_roles(Role.AUTHOR)),
+    context: RequestContext = Depends(get_request_context),
 ) -> Task:
     if request.course_id and not request.course_pk:
         async with get_session_factory()() as session:
@@ -270,7 +293,7 @@ async def create_task(
         if course is None:
             raise NotFoundError("No course with that id")
         request = request.model_copy(update={"course_pk": course.id})
-    row = await service.create_task(request, owner_id=current_user.id)
+    row = await service.create_task(request, owner_id=current_user.id, context=context)
     return await _to_task(row)
 
 
@@ -291,8 +314,9 @@ async def submit_task(
     request: TaskSubmitRequest,
     service: TaskService = Depends(_service),
     current_user: User = Depends(require_roles(Role.AUTHOR)),
+    context: RequestContext = Depends(get_request_context),
 ) -> Task:
-    row = await service.submit_task(task_id, request, actor_id=current_user.id)
+    row = await service.submit_task(task_id, request, actor_id=current_user.id, context=context)
     return await _to_task(row)
 
 
@@ -302,8 +326,9 @@ async def act_on_task(
     request: TaskActionRequest,
     service: TaskService = Depends(_service),
     current_user: User = Depends(require_roles(Role.SME, Role.QA)),
+    context: RequestContext = Depends(get_request_context),
 ) -> Task:
-    row = await service.apply_action(task_id, request, actor_id=current_user.id)
+    row = await service.apply_action(task_id, request, actor_id=current_user.id, context=context)
     return await _to_task(row)
 
 
@@ -430,8 +455,11 @@ async def list_tasks(
     are assigned to (e.g. an SME/QA's review queue), enforced here rather
     than at the repository layer so the filter logic stays in one visible
     place."""
-    is_privileged = current_user.role in (Role.MANAGER.value, Role.ADMIN.value, Role.SUPER_ADMIN.value)
     async with get_session_factory()() as session:
+        role_slugs = await get_user_role_slugs(session, current_user)
+        is_privileged = bool(
+            role_slugs & {Role.MANAGER.value, Role.ADMIN.value, Role.SUPER_ADMIN.value}
+        )
         repo = TaskRepository(session)
         if is_privileged and not assigned_to_me:
             rows = await repo.list_filtered(status=status)
@@ -452,6 +480,7 @@ async def deliver_to_client(
     request: TaskDeliverToClientRequest,
     service: TaskService = Depends(_service),
     current_user: User = Depends(require_roles(Role.AUTHOR)),
+    context: RequestContext = Depends(get_request_context),
 ) -> Task:
-    row = await service.deliver_to_client(task_id, request, actor_id=current_user.id)
+    row = await service.deliver_to_client(task_id, request, actor_id=current_user.id, context=context)
     return await _to_task(row)

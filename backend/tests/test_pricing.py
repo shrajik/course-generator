@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from app.core.pricing import (
     FLUX_RATE_USD_PER_MEGAPIXEL,
+    GPT_IMAGE_SUNBURST_ESTIMATED_USD_PER_IMAGE,
     MAI_IMAGE_ESTIMATED_USD_PER_IMAGE,
     TEXT_MODEL_RATES_USD_PER_1M,
     USD_TO_INR_RATE,
@@ -46,6 +47,20 @@ def test_mai_image_cost_uses_the_documented_estimate_and_is_flagged():
     cost = estimate_call_cost_usd(model="MAI-Image-2.6", kind="image", megapixels=1.0)
     assert cost is not None
     assert cost.usd == MAI_IMAGE_ESTIMATED_USD_PER_IMAGE
+    assert cost.estimated is True
+
+
+def test_gpt_image_sunburst_cost_uses_the_documented_estimate_and_is_flagged():
+    # Root-cause fix for a real, confirmed gap: "gpt-image-2.5-sunburst"
+    # (app.services.openai_service.OpenAIClient._image_azure_openai,
+    # this app's default image generator for `textbook_image_provider` -
+    # itself the DEFAULT illustration_style, so likely this app's
+    # highest-traffic image path) was not priced at all before - every
+    # one of these calls returned None here and was invisible in the
+    # admin-only model-usage cost dashboard's totals.
+    cost = estimate_call_cost_usd(model="gpt-image-2.5-sunburst", kind="image", megapixels=1.0)
+    assert cost is not None
+    assert cost.usd == GPT_IMAGE_SUNBURST_ESTIMATED_USD_PER_IMAGE
     assert cost.estimated is True
 
 

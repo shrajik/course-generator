@@ -8,13 +8,16 @@ test_review_workflow.py.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import os
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import reset_settings_cache
 
@@ -71,6 +74,36 @@ def _make_admin(client, monkeypatch):
     reset_settings_cache()
     admin_user = _register(client, admin_email)
     return admin_user, admin_email
+
+
+def _promote_to_super_admin(user_id: str) -> None:
+    """Role reassignment is SUPER_ADMIN only, but registration never
+    creates one directly - see app.services.auth_service.register_user.
+    Promotes a test account out-of-band via a self-contained engine/loop
+    (never the app's own cached one - see conftest.py's `_dispose_db_
+    engine_after_test` docstring on why reusing one across loops breaks)."""
+
+    async def _do() -> None:
+        engine = create_async_engine(DATABASE_URL, future=True)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("UPDATE users SET role = 'super_admin' WHERE id = :id"),
+                    {"id": UUID(user_id)},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_do())
+
+
+def _role_id_for_slug(client, slug: str) -> str:
+    response = client.get("/admin/roles")
+    assert response.status_code == 200, response.text
+    for role in response.json():
+        if role["slug"] == slug:
+            return role["id"]
+    raise AssertionError(f"No role with slug {slug!r} in /admin/roles")
 
 
 def _docx_bytes(paragraphs: list[str]) -> bytes:
@@ -140,6 +173,8 @@ def test_every_role_can_upload(template_client, monkeypatch):
     admin - only viewing/listing requires authentication, uploading does
     too, but no particular role."""
     admin_user, admin_email = _make_admin(template_client, monkeypatch)
+    template_client.post("/auth/logout")
+    _promote_to_super_admin(admin_user["id"])
 
     for role in ("author", "editor_reviewer", "manager"):
         email = _email(f"tpl-role-{role}")
@@ -147,8 +182,9 @@ def test_every_role_can_upload(template_client, monkeypatch):
         template_client.post("/auth/logout")
 
         _login(template_client, admin_email)
+        role_id = _role_id_for_slug(template_client, role)
         role_update = template_client.patch(
-            f"/admin/users/{role_user['id']}/role", json={"role": role}
+            f"/admin/users/{role_user['id']}/roles", json={"role_ids": [role_id]}
         )
         assert role_update.status_code == 200, role_update.text
         template_client.post("/auth/logout")

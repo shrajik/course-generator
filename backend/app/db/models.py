@@ -27,7 +27,14 @@ class User(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(320), unique=True, nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    role: Mapped[str] = mapped_column(String(32), nullable=False, default=DEFAULT_ROLE.value)
+    # A denormalized "primary role" cache, kept only for cheap display and
+    # any code not yet migrated to the real source of truth. Once a role
+    # exists, THIS column is no longer where authorization reads from -
+    # `user_roles` (many-to-many, see app/db/models.py further down) is.
+    # Kept wide (no DB check constraint, widened in the migration that added
+    # `user_roles`) because a custom role an admin creates from the frontend
+    # has no fixed enum member to validate against.
+    role: Mapped[str] = mapped_column(String(80), nullable=False, default=DEFAULT_ROLE.value)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -455,6 +462,17 @@ class TaskTransition(Base):
     )
     actor_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Completion/action audit metadata - who did this, from where, on what
+    # device. All nullable and best-effort (see app.core.request_context):
+    # a transition created without an HTTP request in scope (a test, a
+    # background worker) simply leaves these null, never an error.
+    # geo_city/geo_country are an IP-based GUESS, not a precise or legal
+    # location record - every surface that renders them must say so.
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(Text, nullable=True)
+    device_label: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    geo_city: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    geo_country: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
 
     task: Mapped[Task] = relationship(back_populates="transitions")
@@ -518,3 +536,136 @@ class TemplateAccessGrant(Base):
     )
     granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# ---------------------------------------------------------------------------
+# Dynamic roles/permissions + a unified audit-trail system - see
+# docs/TASK_MANAGEMENT_DESIGN.md's follow-up: `app/core/roles.py`'s `Role`/
+# `Permission` enums and `ROLE_PERMISSIONS` dict used to be the ONLY source
+# of truth for who can do what, and `User.role` was a single string - adding
+# a role, changing what a role can do, or giving one person more than one
+# role all required a backend code change and redeploy. These tables make
+# roles/permissions DATA an admin edits from the frontend instead: `roles`/
+# `permissions`/`role_permissions` are seeded (in the migration that adds
+# them) from today's enums so behaviour is unchanged on day one, and
+# `user_roles` replaces `User.role` as the actual source of truth for
+# authorization (`User.role` itself is kept, but only as a denormalized
+# "primary role" - see that column's own docstring).
+# ---------------------------------------------------------------------------
+
+
+class RoleDefinition(Base):
+    """A platform role - `app/core/roles.py`'s `Role` enum used to be the
+    only place these existed. `is_system=True` marks the 7 roles that
+    existed before this table did (author/editor_reviewer/manager/admin/
+    super_admin/sme/qa) - undeletable (so nothing already relying on that
+    exact slug can silently lose it), but their permission set is fully
+    editable like any other role, same as a brand new custom role an admin
+    creates from the frontend."""
+
+    __tablename__ = "roles"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    slug: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    is_system: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class PermissionDefinition(Base):
+    """A fixed, code-aware capability - `app/core/roles.py`'s `Permission`
+    enum, mirrored here so an admin building a role picks FROM this catalog
+    rather than inventing a permission string with no route behind it. This
+    table's rows never change without a code change (a permission only
+    means something because some route checks for it); `roles`/
+    `role_permissions`/`user_roles` are what became admin-editable."""
+
+    __tablename__ = "permissions"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    slug: Mapped[str] = mapped_column(String(80), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+
+class RolePermission(Base):
+    """Many-to-many: which permissions a role grants - admin-editable from
+    the new `/admin/roles` page, replacing the old hard-coded
+    `ROLE_PERMISSIONS` dict as the live source of truth."""
+
+    __tablename__ = "role_permissions"
+    __table_args__ = (UniqueConstraint("role_id", "permission_id", name="uq_role_permissions_pair"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    role_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("roles.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    permission_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("permissions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+
+
+class UserRole(Base):
+    """Many-to-many: which roles a user holds - the new source of truth for
+    authorization, replacing `User.role` (one person, many roles - a real
+    client requirement this table exists for). `assigned_by` is the
+    "updated by" a role change is tracked with - who most recently changed
+    THIS particular (user, role) row; the full history of every change
+    (not just the latest) lives in `audit_logs` (category='admin',
+    action='roles_changed')."""
+
+    __tablename__ = "user_roles"
+    __table_args__ = (UniqueConstraint("user_id", "role_id", name="uq_user_roles_pair"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    role_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("roles.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    assigned_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class AuditLogEntry(Base):
+    """One row of the unified audit-trail system - "Admin audit trail",
+    "Event audit trail" and "Access management (security) audit trail" (the
+    three categories asked for, out of the ~10 a general audit-trail
+    reference lists, that are directly applicable to this system) all live
+    here under `category`, so the `/admin/audit` page can filter one table
+    instead of reading three. Append-only, same posture as `CourseActivity`/
+    `task_transitions` - no row here is ever edited or deleted by normal
+    application code.
+
+    `target_type`/`target_id` is a soft, polymorphic reference (no FK - the
+    same pattern `MemoryEmbedding.source_type`/`source_id` already uses),
+    since one log spans many unrelated target kinds (a user, a task, a
+    task_type, a template...). `detail` carries whatever structured,
+    category-specific payload the call site has (e.g. `{"old_roles": [...],
+    "new_roles": [...]}` for a role change) - never free prose alone."""
+
+    __tablename__ = "audit_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # 'admin' | 'event' | 'security'
+    category: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    actor_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    target_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    target_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(Text, nullable=True)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)

@@ -28,6 +28,7 @@ function emptyStage(): TaskTypeStage {
     sla_hours: null,
     allow_multiple_assignees: false,
     require_all_assignees: false,
+    acceptance_criteria: [],
   };
 }
 
@@ -42,7 +43,7 @@ export default function TaskTypesAdminPage() {
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
 
-  const canCreate = user?.role === "super_admin";
+  const canCreate = user?.role === "admin" || user?.role === "super_admin";
 
   const load = () => {
     setLoading(true);
@@ -74,7 +75,7 @@ export default function TaskTypesAdminPage() {
           </Button>
         </div>
       ) : (
-        <p className="text-[12.5px] text-ink-500">Only a Super Admin can create or version a task type.</p>
+        <p className="text-[12.5px] text-ink-500">Only an Admin or Super Admin can create or version a task type.</p>
       )}
 
       <AdminPanel>
@@ -103,7 +104,11 @@ export default function TaskTypesAdminPage() {
                       {index + 1}. {stage.label}{" "}
                       <span className="text-ink-400">
                         ({stage.responsible_role}
-                        {stage.sla_hours ? `, ${stage.sla_hours}h SLA` : ""})
+                        {stage.sla_hours ? `, ${stage.sla_hours}h SLA` : ""}
+                        {stage.acceptance_criteria.length > 0
+                          ? `, ${stage.acceptance_criteria.length} criteria`
+                          : ""}
+                        )
                       </span>
                     </li>
                   ))}
@@ -290,6 +295,23 @@ function CreateTaskTypeModal({
                     <Trash2 size={14} />
                   </Button>
                 </div>
+                <label className="mt-2 flex flex-col gap-1 text-[11px] text-ink-400">
+                  Acceptance criteria (one per line, optional)
+                  <textarea
+                    value={stage.acceptance_criteria.join("\n")}
+                    onChange={(event) =>
+                      updateStage(index, {
+                        acceptance_criteria: event.target.value
+                          .split("\n")
+                          .map((line) => line.trim())
+                          .filter(Boolean),
+                      })
+                    }
+                    className="min-h-[52px] w-full rounded-[8px] border border-line bg-white px-2.5 py-1.5 text-[12.5px] text-ink outline-none placeholder:text-ink-400 transition-colors focus:border-brand-500"
+                    rows={2}
+                    placeholder={"Facts verified\nNo plagiarism"}
+                  />
+                </label>
                 <div className="mt-2 flex gap-4">
                   <label className="flex items-center gap-1.5 text-[11.5px] text-ink-500">
                     <input
