@@ -351,11 +351,13 @@ export function EditorToolbar({
           these three outside the scroll container, instead of trying to
           fight the clip with z-index or position tricks, is also better UX
           on narrow screens: Export especially should never be one scroll
-          away from reach. */}
-      <div className="flex shrink-0 items-center gap-2">
+          away from reach. `-ml-1` below only corrects the resulting gap
+          (the header's own `gap-3` otherwise sits between this row and
+          Preview, a visibly bigger space than the `gap-2` between every
+          other pair of buttons) - it is not styled as its own group. */}
+      <div className="-ml-1 flex shrink-0 items-center gap-2">
         <div className="relative shrink-0" ref={exportBox}>
           <Button
-            variant="outline"
             size="sm"
             className="shrink-0"
             onClick={() => setExportOpen((open) => !open)}
