@@ -334,6 +334,25 @@ class ReviewerAgent:
             deterministic.append(
                 StructuralFinding(check="section_completeness", description=text, dimension="completeness")
             )
+        for text in _objective_traceability_issues(blocks):
+            missing.append(text)
+            deterministic.append(
+                StructuralFinding(
+                    check="objective_traceability",
+                    description=text,
+                    dimension="assessment",
+                    # Keyword-overlap is a heuristic, not an exact match (see
+                    # the check's own docstring) - it still drives the normal
+                    # full-chapter-rewrite retry loop via
+                    # `missing_required_blocks` above, but explicitly never
+                    # escalates to the hard "blocker" severity that would
+                    # permanently block human approval on a heuristic's
+                    # possible false positive; every other pre-existing
+                    # structural check leaves `severity` unset precisely
+                    # because THEY are exact, not approximate.
+                    severity="major",
+                )
+            )
         for finding in _nested_heading_structure_findings(blocks, chapter):
             missing.append(finding.description)
             deterministic.append(finding)
@@ -799,6 +818,85 @@ def _standards_issues(
                 "Add a case study with justification (Evaluate) or an open-ended project or "
                 "exercise (Create).")
     return issues
+
+
+# Industry-research gap G1 (docs/INDUSTRY_RESEARCH_AND_GAP_ANALYSIS.md): a
+# chapter can state a learning objective and never actually test it - the
+# objectives read well but nothing in the chapter proves the learner met
+# them. Every other BLOOM_VERBS verb and BANNED_OBJECTIVE_VERBS entry is a
+# generic instructional word (describe/apply/understand/...), never a topic
+# word, so excluding them from the overlap check leaves only the words that
+# actually name what the objective is ABOUT - the same reasoning
+# `_table_restates_earlier_text_issues` above already relies on for its own
+# bag-of-words overlap, just with a stopword list instead of a frequency
+# threshold, since objectives are short.
+_OBJECTIVE_STOPWORDS: frozenset[str] = frozenset(
+    {verb for verbs in BLOOM_VERBS.values() for verb in verbs}
+    | {verb.casefold() for verb in BANNED_OBJECTIVE_VERBS}
+    | {
+        "a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "with",
+        "how", "what", "why", "when", "where", "this", "that", "these", "those",
+        "is", "are", "be", "by", "from", "its", "it", "able", "course",
+        "chapter", "learner", "learners", "you", "your", "will",
+    }
+)
+# Below this many distinctive words, a vague objective ("Understand the
+# basics") can't be matched to anything meaningfully - skipped, not flagged,
+# since the heuristic has nothing reliable to check.
+_OBJECTIVE_MIN_SIGNIFICANT_WORDS = 3
+# A real shared topic, not exact phrasing, is the bar: two overlapping
+# content words (e.g. "rate limiting") is already a strong signal a quiz/
+# exercise is actually about this objective, not a coincidence.
+_OBJECTIVE_MIN_SHARED_WORDS = 2
+
+
+def _assessable_text(blocks: list[Block]) -> str:
+    """Every word a learner is actually tested on: quiz questions/options/
+    explanations, plus exercise instructions/steps/expected outcomes. Case
+    studies and stories are deliberately excluded - they're practice
+    scenarios, not the "quiz question or exercise" the research finding
+    names as proof an objective was assessed."""
+    parts: list[str] = []
+    for block in blocks:
+        if block.type is BlockType.QUIZ:
+            for question in block.content.get("questions", []) or []:
+                parts.append(str(question.get("question") or ""))
+                parts.append(str(question.get("explanation") or ""))
+                parts.extend(str(option) for option in question.get("options", []) or [])
+        elif block.type is BlockType.EXERCISE:
+            parts.append(str(block.content.get("instructions") or ""))
+            parts.extend(str(step) for step in block.content.get("steps", []) or [])
+            parts.append(str(block.content.get("expected_outcome") or ""))
+    return " ".join(parts)
+
+
+def _objective_traceability_issues(blocks: list[Block]) -> list[str]:
+    """Every stated learning objective should be tested by at least one quiz
+    question or exercise - otherwise the chapter promises something it never
+    actually assesses (P0-1 in the research report). A chapter with no quiz
+    or exercise at all is a separate, already-reported gap (template
+    required-block-type/section checks), so this stays silent rather than
+    flagging every objective again on top of that."""
+    assessable_words = _significant_words(_assessable_text(blocks)) - _OBJECTIVE_STOPWORDS
+    if not assessable_words:
+        return []
+    missing: list[str] = []
+    for block in blocks:
+        if block.type is not BlockType.LEARNING_OBJECTIVES:
+            continue
+        for item in block.content.get("items", []) or []:
+            text = str(item).strip()
+            if not text:
+                continue
+            words = _significant_words(text) - _OBJECTIVE_STOPWORDS
+            if len(words) < _OBJECTIVE_MIN_SIGNIFICANT_WORDS:
+                continue
+            if len(words & assessable_words) < _OBJECTIVE_MIN_SHARED_WORDS:
+                missing.append(
+                    "learning objective is not tested by any quiz question or exercise: "
+                    f"{text[:140]}"
+                )
+    return missing
 
 
 def _visual_balance_issues(blocks: list[Block]) -> list[str]:

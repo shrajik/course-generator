@@ -645,7 +645,9 @@ def _chapter_draft(user: str) -> dict[str, Any]:
             {
                 "type": "exercise",
                 "title": "Exercise",
-                "instructions": f"Apply {title} to a small problem you already own.",
+                "instructions": (
+                    f"Apply the core idea behind {title} to a realistic situation you already own."
+                ),
                 "steps": [
                     "Pick a problem small enough to finish in 30 minutes.",
                     "Write down what success looks like.",

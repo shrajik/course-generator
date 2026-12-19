@@ -355,6 +355,7 @@ export function EditorToolbar({
       <div className="flex shrink-0 items-center gap-2">
         <div className="relative shrink-0" ref={exportBox}>
           <Button
+            variant="outline"
             size="sm"
             className="shrink-0"
             onClick={() => setExportOpen((open) => !open)}

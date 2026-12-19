@@ -1576,10 +1576,10 @@ def _apply_style_diversity(course_id: str, spec: DiagramSpec) -> bool:
         natural = _flow_chart_style(spec_key, allow_standard_only=False)
         claimed = registry.claim_style(FLOW_CHART_GROUP, course_id, natural, _FLOW_CHART_STYLES)
     elif kind == "smart_art":
-        eligible = _smart_art_eligible_styles(len(spec.nodes))
+        eligible = _smart_art_eligible_styles(len(spec.nodes), spec.nodes)
         if len(eligible) <= 1:
             return False
-        natural = _smart_art_style(spec_key, node_count=len(spec.nodes))
+        natural = _smart_art_style(spec_key, node_count=len(spec.nodes), nodes=spec.nodes)
         claimed = registry.claim_style(SMART_ART_GROUP, course_id, natural, eligible)
     else:
         return False

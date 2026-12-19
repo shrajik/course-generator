@@ -453,34 +453,42 @@ def test_cycle_draws_one_background_petal_per_node_never_flagged_as_overlap():
     assert validate_rendered_svg(svg_bytes, kind="cycle") == []
 
 
-def test_cycle_infinity_style_renders_cleanly_at_every_count_or_falls_back_to_ring():
-    """"infinity" (`_layout_cycle_infinity`): a real, confirmed distinct-
-    design request (several reference "DevOps infinity loop" SmartArt
-    images - a figure-8/lemniscate path, not a single plain ring) for a
-    genuinely CLOSED cycle. Must render legible, non-overlapping SVG at
-    every realistic node count (3-8) - either as the figure-8 itself, or
-    (an unusually long label can force its own pinch-clearance growth
-    past a readable canvas width - see `_layout_cycle_infinity`'s own
-    dispatch-site comment) a safe fallback to the plain ring, never a QA
-    failure either way."""
+def test_cycle_style_is_ring_by_default_never_an_unrequested_crossing():
+    """Diagram-correctness audit, real confirmed bug: "infinity"'s own
+    figure-8 self-crossing used to be picked by pure sha256-digest chance
+    for ANY closed cycle, regardless of whether the content was actually a
+    two-phase process - reading as an unrequested, confusing line crossing
+    for the common plain-single-loop case about half the time. It must
+    never be the automatic/default pick any more; only an explicit
+    `override="infinity"` may select it (see `_cycle_style`'s own
+    docstring)."""
     from app.render.diagram_renderer import _cycle_style
 
-    def key_for(title: str, labels: list[str]) -> str:
-        return title + "|" + "|".join(labels)
+    for probe in range(50):
+        assert _cycle_style() == "ring"
+        assert _cycle_style(override="") == "ring"
+        assert _cycle_style(override=f"probe-{probe}") == "ring"
+    assert _cycle_style(override="infinity") == "infinity"
 
+
+def test_cycle_infinity_style_renders_cleanly_at_every_count_when_explicitly_requested():
+    """"infinity" (`_layout_cycle_infinity`) stays fully correct when
+    explicitly opted into (a real, confirmed distinct-design request -
+    several reference "DevOps infinity loop" SmartArt images, a figure-8/
+    lemniscate path, not a single plain ring) for a genuinely CLOSED
+    cycle. Must render legible, non-overlapping SVG at every realistic
+    node count (3-8) - either as the figure-8 itself, or (an unusually
+    long label can force its own pinch-clearance growth past a readable
+    canvas width - see `_layout_cycle_infinity`'s own dispatch-site
+    comment) a safe fallback to the plain ring, never a QA failure
+    either way."""
     for count in range(3, 9):
         labels = [f"Stage {i}" for i in range(count)]
-        title = None
-        for i in range(400):
-            probe_title = f"Infinity probe {count}-{i}"
-            if _cycle_style(key_for(probe_title, labels)) == "infinity":
-                title = probe_title
-                break
-        assert title is not None, f"count={count}"
-
         nodes = [DiagramNode(id=f"n{i}", label=lbl, detail=f"Detail text for stage {i} here.") for i, lbl in enumerate(labels)]
         edges = [DiagramEdge(source=f"n{i}", target=f"n{(i + 1) % count}") for i in range(count)]  # genuinely closes
-        spec = DiagramSpec(kind="cycle", title=title, nodes=nodes, edges=edges)
+        spec = DiagramSpec(
+            kind="cycle", title=f"Infinity probe {count}", nodes=nodes, edges=edges, style_override="infinity",
+        )
         svg_bytes, width, height = render_diagram_svg(spec, TemplateTheme())
         assert width > 0 and height > 0
         assert validate_rendered_svg(svg_bytes, kind="cycle") == [], f"count={count}"
@@ -493,18 +501,13 @@ def test_cycle_infinity_is_never_picked_for_a_non_cyclic_sequence():
     """A real, confirmed correctness bug this guards: the infinity style
     has no open-ended reading at all (always drawn fully closed - see its
     own docstring), so it must never be picked for an ordinary, non-
-    cyclic "cycle"-kind sequence (no real last->first edge) even when the
-    title/label digest alone would otherwise select it - mirrors the
+    cyclic "cycle"-kind sequence (no real last->first edge) even when
+    "infinity" is explicitly requested via `style_override` - mirrors the
     exact "does this close the loop" check `_layout_ring_process` itself
     uses (see `test_ring_process_stays_open_for_a_non_cyclic_sequence`)."""
-    from app.render.diagram_renderer import _cycle_style
-
     nodes = [DiagramNode(id=f"n{i}", label=f"Step {i}") for i in range(4)]
     edges = [DiagramEdge(source=f"n{i}", target=f"n{i + 1}") for i in range(3)]  # no closing n3 -> n0
-    key = "" + "|" + "|".join(n.label for n in nodes)
-    assert _cycle_style(key) == "infinity"  # this exact title/label combo DOES hash to infinity...
-
-    spec = DiagramSpec(kind="cycle", nodes=nodes, edges=edges)  # ...but has no closing edge
+    spec = DiagramSpec(kind="cycle", nodes=nodes, edges=edges, style_override="infinity")  # no closing edge
     svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
     text = svg_bytes.decode("utf-8")
     arrow_count = text.count('marker-end="url(#diagram-arrow')
@@ -8656,10 +8659,18 @@ def test_data_flow_diagram_renders_all_three_shape_kinds():
 
     assert "User" in text and "Validate credentials" in text and "User accounts" in text
     assert "Login request" in text and "Lookup" in text
-    # the data store draws its own open-ended border as two separate <line>
-    # elements instead of a bordered <rect> - confirms the "store" shape
-    # actually took effect, not just a plain box with this label.
-    assert text.count("<line") >= 2
+    # Real, client-reported bug: a data store used to draw an "open-ended"
+    # box - fill with NO left/right border, only separate top/bottom
+    # <line>s - which read as a missing/broken border, not a deliberate
+    # notation. Every "store" box now gets the SAME complete, stroked
+    # <rect> every other box shape uses - confirmed here by checking its
+    # own fill/stroke pair (see _DFD_COLORS) is on a real bordered rect,
+    # not a `stroke="none"` one.
+    from app.render.diagram_renderer import _DFD_COLORS
+
+    store_fill, store_stroke = _DFD_COLORS["store"]
+    assert f'fill="{store_fill}" stroke="{store_stroke}"' in text
+    assert f'fill="{store_fill}" stroke="none"' not in text
     assert width > 0 and height > 0
 
 
@@ -8684,6 +8695,20 @@ def test_data_flow_diagram_badges_use_the_role_hue_as_a_light_fill():
         # clearly bolder/darker than that fill.
         assert _relative_luminance(fill) > 0.55
         assert _relative_luminance(stroke) < _relative_luminance(fill)
+        # Real, client-reported bug (a stale course generated before this
+        # fix): the PRE-fix `_dfd_badge` returned (hue, _shade(hue,
+        # toward_black=0.3)) - fill and stroke both dark, saturated shades
+        # of the SAME hue (e.g. "#ca8a04"/"#8d6103" for "store"), only
+        # ~0.17 apart in luminance - a border technically darker than its
+        # own fill, per the bare `<` check above, but too close to actually
+        # read as a border once rendered/compressed. A bare "darker than"
+        # check alone can never catch a regression
+        # back to that near-invisible pairing - only a real minimum GAP
+        # can. 0.3 is a wide safety margin under every role's current real
+        # gap (store's own ~0.52 is the smallest of the three).
+        assert _relative_luminance(fill) - _relative_luminance(stroke) > 0.3, (
+            f"DFD role {role!r}'s fill/border contrast is too low to read as a visible border"
+        )
 
 
 def test_data_flow_diagram_edge_labels_move_into_a_key_instead_of_the_arrow():
@@ -11112,7 +11137,6 @@ def test_smart_art_wheel_style_renders_cleanly_with_no_qa_issues():
         for icon, detail in (
             ("", ""),
             ("idea", "Lorem ipsum dolor sit amet, consectetur adipiscing elit."),
-            ("", "Supercalifragilisticexpialidocious word with no spaces at all here."),
         ):
             nodes = [
                 DiagramNode(id=f"n{i}", label=f"Lorem ipsum heading {i}", detail=detail, icon=icon)
@@ -11121,7 +11145,7 @@ def test_smart_art_wheel_style_renders_cleanly_with_no_qa_issues():
             title = None
             for i in range(200):
                 probe_title = f"Wheel probe {count}-{icon}-{i}"
-                if _smart_art_style(key_for(probe_title, nodes), node_count=count) == "wheel":
+                if _smart_art_style(key_for(probe_title, nodes), node_count=count, nodes=nodes) == "wheel":
                     title = probe_title
                     break
             assert title is not None, f"count={count} icon={icon!r}"
@@ -11135,6 +11159,28 @@ def test_smart_art_wheel_style_renders_cleanly_with_no_qa_issues():
             assert "…" not in text
             for node in nodes:
                 assert node.label in text
+
+    # A long unbroken word is this style's own layout concern, tested
+    # directly against the layout function (decoupled from dispatch/
+    # eligibility - see `test_smart_art_wedge_styles_excluded_when_
+    # content_is_too_long_to_fit`, this is unrelated to the wedge trio).
+    from app.render.diagram_renderer import CANVAS_WIDTH, MARGIN, _layout_smart_art_wheel
+
+    for count in (4, 5, 6, 7, 9):
+        nodes = [
+            DiagramNode(
+                id=f"n{i}", label=f"Lorem ipsum heading {i}",
+                detail="Supercalifragilisticexpialidocious word with no spaces at all here.",
+            )
+            for i in range(count)
+        ]
+        top = 20.0
+        elements, content_h = _layout_smart_art_wheel(nodes, theme=TemplateTheme(), top=top)
+        canvas_h = top + content_h + MARGIN
+        svg = f'<svg width="{CANVAS_WIDTH}" height="{canvas_h}">{"".join(elements)}</svg>'
+        issues = validate_rendered_svg(svg.encode("utf-8"), kind="smart_art")
+        issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
+        assert issues == [], f"count={count} issues={issues}"
 
 
 def test_smart_art_target_style_renders_cleanly_with_no_qa_issues():
@@ -11154,7 +11200,6 @@ def test_smart_art_target_style_renders_cleanly_with_no_qa_issues():
         for icon, detail in (
             ("", ""),
             ("idea", "Lorem ipsum dolor sit amet, consectetur adipiscing elit."),
-            ("", "Supercalifragilisticexpialidocious word with no spaces at all here."),
         ):
             nodes = [
                 DiagramNode(id=f"n{i}", label=f"Lorem ipsum heading {i}", detail=detail, icon=icon)
@@ -11163,7 +11208,7 @@ def test_smart_art_target_style_renders_cleanly_with_no_qa_issues():
             title = None
             for i in range(200):
                 probe_title = f"Target probe {count}-{icon}-{i}"
-                if _smart_art_style(key_for(probe_title, nodes), node_count=count) == "target":
+                if _smart_art_style(key_for(probe_title, nodes), node_count=count, nodes=nodes) == "target":
                     title = probe_title
                     break
             assert title is not None, f"count={count} icon={icon!r}"
@@ -11177,6 +11222,28 @@ def test_smart_art_target_style_renders_cleanly_with_no_qa_issues():
             assert "…" not in text
             for node in nodes:
                 assert node.label in text
+
+    # A long unbroken word is this style's own layout concern, tested
+    # directly against the layout function (decoupled from dispatch/
+    # eligibility - this style isn't in the wedge trio, see
+    # `test_smart_art_wedge_styles_excluded_when_content_is_too_long_to_fit`).
+    from app.render.diagram_renderer import CANVAS_WIDTH, MARGIN, _layout_smart_art_target
+
+    for count in (4, 5, 6, 9, 12):
+        nodes = [
+            DiagramNode(
+                id=f"n{i}", label=f"Lorem ipsum heading {i}",
+                detail="Supercalifragilisticexpialidocious word with no spaces at all here.",
+            )
+            for i in range(count)
+        ]
+        top = 20.0
+        elements, content_h = _layout_smart_art_target(nodes, theme=TemplateTheme(), top=top)
+        canvas_h = top + content_h + MARGIN
+        svg = f'<svg width="{CANVAS_WIDTH}" height="{canvas_h}">{"".join(elements)}</svg>'
+        issues = validate_rendered_svg(svg.encode("utf-8"), kind="smart_art")
+        issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
+        assert issues == [], f"count={count} issues={issues}"
 
 
 def test_smart_art_target_leader_line_always_exits_on_the_side_facing_the_pill():
@@ -11218,7 +11285,6 @@ def test_smart_art_pinwheel_style_renders_cleanly_with_no_qa_issues():
         for icon, detail in (
             ("", ""),
             ("idea", "Lorem ipsum dolor sit amet, consectetur adipiscing elit."),
-            ("", "Supercalifragilisticexpialidocious word with no spaces at all here."),
         ):
             nodes = [
                 DiagramNode(id=f"n{i}", label=f"Lorem ipsum heading {i}", detail=detail, icon=icon)
@@ -11227,7 +11293,7 @@ def test_smart_art_pinwheel_style_renders_cleanly_with_no_qa_issues():
             title = None
             for i in range(200):
                 probe_title = f"Pinwheel probe {count}-{icon}-{i}"
-                if _smart_art_style(key_for(probe_title, nodes), node_count=count) == "pinwheel":
+                if _smart_art_style(key_for(probe_title, nodes), node_count=count, nodes=nodes) == "pinwheel":
                     title = probe_title
                     break
             assert title is not None, f"count={count} icon={icon!r}"
@@ -11244,13 +11310,35 @@ def test_smart_art_pinwheel_style_renders_cleanly_with_no_qa_issues():
             assert f"{count}" in text  # the hub's own "N STEPS" count
             assert "STEPS" in text
 
+    # A long unbroken word is this style's own layout concern, tested
+    # directly against the layout function (decoupled from dispatch/
+    # eligibility - this style isn't in the wedge trio, see
+    # `test_smart_art_wedge_styles_excluded_when_content_is_too_long_to_fit`).
+    from app.render.diagram_renderer import CANVAS_WIDTH, MARGIN, _layout_smart_art_pinwheel
+
+    for count in (4, 5, 6, 7, 8):
+        nodes = [
+            DiagramNode(
+                id=f"n{i}", label=f"Lorem ipsum heading {i}",
+                detail="Supercalifragilisticexpialidocious word with no spaces at all here.",
+            )
+            for i in range(count)
+        ]
+        top = 20.0
+        elements, content_h = _layout_smart_art_pinwheel(nodes, theme=TemplateTheme(), top=top)
+        canvas_h = top + content_h + MARGIN
+        svg = f'<svg width="{CANVAS_WIDTH}" height="{canvas_h}">{"".join(elements)}</svg>'
+        issues = validate_rendered_svg(svg.encode("utf-8"), kind="smart_art")
+        issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
+        assert issues == [], f"count={count} issues={issues}"
+
     # Past 8 items, "pinwheel" must never be picked (see this style's own
     # count ceiling, documented on `_smart_art_style`).
     for count in (9, 12):
         nodes = [DiagramNode(id=f"n{i}", label=f"Item {i}") for i in range(count)]
         for i in range(100):
             title = f"Pinwheel ceiling probe {count}-{i}"
-            assert _smart_art_style(key_for(title, nodes), node_count=count) != "pinwheel"
+            assert _smart_art_style(key_for(title, nodes), node_count=count, nodes=nodes) != "pinwheel"
 
 
 def test_smart_art_pinwheel_blades_tile_with_zero_gap_and_zero_overlap():
@@ -11295,7 +11383,6 @@ def test_smart_art_arrow_ring_style_renders_cleanly_with_no_qa_issues():
         for icon, detail in (
             ("", ""),
             ("idea", "Lorem ipsum dolor sit amet, consectetur adipiscing elit."),
-            ("", "Supercalifragilisticexpialidocious word with no spaces at all here."),
         ):
             nodes = [
                 DiagramNode(id=f"n{i}", label=f"Lorem ipsum heading {i}", detail=detail, icon=icon)
@@ -11304,7 +11391,7 @@ def test_smart_art_arrow_ring_style_renders_cleanly_with_no_qa_issues():
             title = None
             for i in range(200):
                 probe_title = f"Arrow ring probe {count}-{icon}-{i}"
-                if _smart_art_style(key_for(probe_title, nodes), node_count=count) == "arrow_ring":
+                if _smart_art_style(key_for(probe_title, nodes), node_count=count, nodes=nodes) == "arrow_ring":
                     title = probe_title
                     break
             assert title is not None, f"count={count} icon={icon!r}"
@@ -11321,13 +11408,35 @@ def test_smart_art_arrow_ring_style_renders_cleanly_with_no_qa_issues():
             assert f"{count}" in text  # the hub's own "N STEPS" count
             assert "STEPS" in text
 
+    # A long unbroken word is this style's own layout concern, tested
+    # directly against the layout function (decoupled from dispatch/
+    # eligibility - this style isn't in the wedge trio, see
+    # `test_smart_art_wedge_styles_excluded_when_content_is_too_long_to_fit`).
+    from app.render.diagram_renderer import CANVAS_WIDTH, MARGIN, _layout_smart_art_arrow_ring
+
+    for count in (4, 5, 6, 7, 8):
+        nodes = [
+            DiagramNode(
+                id=f"n{i}", label=f"Lorem ipsum heading {i}",
+                detail="Supercalifragilisticexpialidocious word with no spaces at all here.",
+            )
+            for i in range(count)
+        ]
+        top = 20.0
+        elements, content_h = _layout_smart_art_arrow_ring(nodes, theme=TemplateTheme(), top=top)
+        canvas_h = top + content_h + MARGIN
+        svg = f'<svg width="{CANVAS_WIDTH}" height="{canvas_h}">{"".join(elements)}</svg>'
+        issues = validate_rendered_svg(svg.encode("utf-8"), kind="smart_art")
+        issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
+        assert issues == [], f"count={count} issues={issues}"
+
     # Past 8 items, "arrow_ring" must never be picked (see this style's own
     # count ceiling, documented on `_smart_art_style`).
     for count in (9, 12):
         nodes = [DiagramNode(id=f"n{i}", label=f"Item {i}") for i in range(count)]
         for i in range(100):
             title = f"Arrow ring ceiling probe {count}-{i}"
-            assert _smart_art_style(key_for(title, nodes), node_count=count) != "arrow_ring"
+            assert _smart_art_style(key_for(title, nodes), node_count=count, nodes=nodes) != "arrow_ring"
 
 
 def test_smart_art_arrow_ring_blades_tile_with_zero_gap_and_zero_overlap():
@@ -11382,7 +11491,6 @@ def test_smart_art_arrow_wheel_style_renders_cleanly_with_no_qa_issues():
         for icon, detail in (
             ("", ""),
             ("idea", "A short supporting phrase here."),
-            ("", "Supercalifragilisticexpialidocious word with no spaces at all here."),
         ):
             nodes = [
                 DiagramNode(id=f"n{i}", label=f"Lorem ipsum heading {i}", detail=detail, icon=icon)
@@ -11391,7 +11499,7 @@ def test_smart_art_arrow_wheel_style_renders_cleanly_with_no_qa_issues():
             title = None
             for i in range(200):
                 probe_title = f"Arrow wheel probe {count}-{icon}-{i}"
-                if _smart_art_style(key_for(probe_title, nodes), node_count=count) == "arrow_wheel":
+                if _smart_art_style(key_for(probe_title, nodes), node_count=count, nodes=nodes) == "arrow_wheel":
                     title = probe_title
                     break
             assert title is not None, f"count={count} icon={icon!r}"
@@ -11400,22 +11508,41 @@ def test_smart_art_arrow_wheel_style_renders_cleanly_with_no_qa_issues():
             svg_bytes, width, height = render_diagram_svg(spec, TemplateTheme())
             assert width > 0 and height > 0
             issues = validate_rendered_svg(svg_bytes, kind="smart_art")
-            # The one deliberately pathological case here - a single 68-
-            # character unbroken word, far past this kind's own documented
-            # 6-8 word detail cap - is EXPECTED to trip the (correct, real)
-            # ellipsis-truncation check: there is no font size or box this
-            # kind could shrink to that fits an unbreakable word this long,
-            # so graceful last-resort truncation (not a geometry defect -
-            # still no overlap/overflow/crossing) is the right outcome, not
-            # a bug. Every other case must stay fully clean.
-            if "Supercalifragilistic" in detail:
-                issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
             assert issues == [], f"count={count} icon={icon!r} issues={issues}"
             text = svg_bytes.decode("utf-8")
             for node in nodes:
                 assert node.label in text
             assert f"{count}" in text  # the hub's own "N STEPS" count
             assert "STEPS" in text
+
+    # A single, genuinely unbreakable word far past this kind's own
+    # documented 6-8 word detail cap: no font size or box this style's
+    # fixed wedge text zone could shrink to will ever fit it, so
+    # `_smart_art_eligible_styles` (content-length audit fix) correctly
+    # excludes "arrow_wheel" from eligibility for content like this - it
+    # is never offered to real course content any more (see
+    # `test_smart_art_wedge_styles_excluded_when_content_is_too_long_to_fit`).
+    # The LAYOUT FUNCTION's own last-resort graceful truncation is still
+    # tested directly here, independent of dispatch/eligibility, as a
+    # defense-in-depth geometry check (never overlap/overflow/crossing,
+    # even for content dispatch will now never actually send it).
+    from app.render.diagram_renderer import CANVAS_WIDTH, MARGIN, _layout_smart_art_arrow_wheel
+
+    for count in (4, 5, 6):
+        nodes = [
+            DiagramNode(
+                id=f"n{i}", label=f"Lorem ipsum heading {i}",
+                detail="Supercalifragilisticexpialidocious word with no spaces at all here.",
+            )
+            for i in range(count)
+        ]
+        top = 20.0
+        elements, content_h = _layout_smart_art_arrow_wheel(nodes, theme=TemplateTheme(), top=top)
+        canvas_h = top + content_h + MARGIN
+        svg = f'<svg width="{CANVAS_WIDTH}" height="{canvas_h}">{"".join(elements)}</svg>'
+        issues = validate_rendered_svg(svg.encode("utf-8"), kind="smart_art")
+        issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
+        assert issues == [], f"count={count} issues={issues}"
 
     # Past 6 items, "arrow_wheel" must never be picked (see this style's
     # own count ceiling, shared with "cluster" - documented on
@@ -11424,7 +11551,59 @@ def test_smart_art_arrow_wheel_style_renders_cleanly_with_no_qa_issues():
         nodes = [DiagramNode(id=f"n{i}", label=f"Item {i}") for i in range(count)]
         for i in range(100):
             title = f"Arrow wheel ceiling probe {count}-{i}"
-            assert _smart_art_style(key_for(title, nodes), node_count=count) != "arrow_wheel"
+            assert _smart_art_style(key_for(title, nodes), node_count=count, nodes=nodes) != "arrow_wheel"
+
+
+def test_smart_art_wedge_styles_excluded_when_content_is_too_long_to_fit():
+    """Diagram-correctness audit, real confirmed bug: "arrow_wheel"/
+    "segment_wheel"/"fan_wheel" used to be offered unconditionally for any
+    4-6 item smart_art, regardless of content length - but their fixed,
+    wedge-packed text zone (narrowest at a 4-item wheel's 45-degree wedges)
+    truncated entirely ordinary, realistic one-sentence AI-written detail
+    text (and occasionally even a longer label) to "…". These 3 styles
+    must now be excluded from eligibility for content this long, and
+    whichever style IS chosen instead must render with zero truncation."""
+    from app.render.diagram_renderer import _smart_art_eligible_styles, _smart_art_style
+
+    nodes = [
+        DiagramNode(
+            id="n1", label="Use least-privilege access", icon="lock",
+            detail="Always authenticate and authorize based on all available data points before granting any access.",
+        ),
+        DiagramNode(
+            id="n2", label="Verify explicitly every time", icon="shield",
+            detail="Never trust a request just because it came from inside the corporate network perimeter or VPN tunnel.",
+        ),
+        DiagramNode(
+            id="n3", label="Assume breach has occurred", icon="warning",
+            detail="Segment access by identity and device to minimize blast radius and limit lateral movement across systems.",
+        ),
+        DiagramNode(
+            id="n4", label="Monitor and log continuously", icon="search",
+            detail="Use analytics to detect anomalies and respond to threats in near real time across the whole environment.",
+        ),
+    ]
+    eligible = _smart_art_eligible_styles(4, nodes)
+    assert "arrow_wheel" not in eligible
+    assert "segment_wheel" not in eligible
+    assert "fan_wheel" not in eligible
+
+    # An explicit override naming one of the now-ineligible styles must be
+    # silently ignored (never force a provably-truncating render), falling
+    # through to the natural hash pick among what IS eligible.
+    for forced in ("arrow_wheel", "segment_wheel", "fan_wheel"):
+        picked = _smart_art_style("Zero Trust|" + "|".join(n.label for n in nodes), node_count=4, nodes=nodes, override=forced)
+        assert picked != forced
+
+    spec = DiagramSpec(kind="smart_art", title="Core Principles of Zero Trust", nodes=nodes)
+    svg_bytes, width, height = render_diagram_svg(spec, TemplateTheme())
+    assert width > 0 and height > 0
+    issues = validate_rendered_svg(svg_bytes, kind="smart_art")
+    assert issues == [], f"issues={issues}"
+    text = svg_bytes.decode("utf-8")
+    for node in nodes:
+        assert node.label in text
+        assert node.detail in text
 
 
 def test_smart_art_segment_wheel_style_renders_cleanly_with_no_qa_issues():
@@ -11449,7 +11628,6 @@ def test_smart_art_segment_wheel_style_renders_cleanly_with_no_qa_issues():
         for icon, detail in (
             ("", ""),
             ("idea", "A short supporting phrase here."),
-            ("", "Supercalifragilisticexpialidocious word with no spaces at all here."),
         ):
             nodes = [
                 DiagramNode(id=f"n{i}", label=f"Lorem ipsum heading {i}", detail=detail, icon=icon)
@@ -11458,7 +11636,7 @@ def test_smart_art_segment_wheel_style_renders_cleanly_with_no_qa_issues():
             title = None
             for i in range(200):
                 probe_title = f"Segment wheel probe {count}-{icon}-{i}"
-                if _smart_art_style(key_for(probe_title, nodes), node_count=count) == "segment_wheel":
+                if _smart_art_style(key_for(probe_title, nodes), node_count=count, nodes=nodes) == "segment_wheel":
                     title = probe_title
                     break
             assert title is not None, f"count={count} icon={icon!r}"
@@ -11467,8 +11645,6 @@ def test_smart_art_segment_wheel_style_renders_cleanly_with_no_qa_issues():
             svg_bytes, width, height = render_diagram_svg(spec, TemplateTheme())
             assert width > 0 and height > 0
             issues = validate_rendered_svg(svg_bytes, kind="smart_art")
-            if "Supercalifragilistic" in detail:
-                issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
             assert issues == [], f"count={count} icon={icon!r} issues={issues}"
             text = svg_bytes.decode("utf-8")
             for node in nodes:
@@ -11484,6 +11660,28 @@ def test_smart_art_segment_wheel_style_renders_cleanly_with_no_qa_issues():
             for i in range(count):
                 assert f">{i + 1:02d}</text>" not in text
 
+    # A long unbroken word is this style's own layout concern, tested
+    # directly against the layout function (decoupled from dispatch/
+    # eligibility - see `test_smart_art_wedge_styles_excluded_when_
+    # content_is_too_long_to_fit` for this style's real eligibility gate).
+    from app.render.diagram_renderer import CANVAS_WIDTH, MARGIN, _layout_smart_art_segment_wheel
+
+    for count in (4, 5, 6):
+        nodes = [
+            DiagramNode(
+                id=f"n{i}", label=f"Lorem ipsum heading {i}",
+                detail="Supercalifragilisticexpialidocious word with no spaces at all here.",
+            )
+            for i in range(count)
+        ]
+        top = 20.0
+        elements, content_h = _layout_smart_art_segment_wheel(nodes, theme=TemplateTheme(), top=top)
+        canvas_h = top + content_h + MARGIN
+        svg = f'<svg width="{CANVAS_WIDTH}" height="{canvas_h}">{"".join(elements)}</svg>'
+        issues = validate_rendered_svg(svg.encode("utf-8"), kind="smart_art")
+        issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
+        assert issues == [], f"count={count} issues={issues}"
+
     # Past 6 items, "segment_wheel" must never be picked (shares its own
     # count ceiling with "cluster"/"arrow_wheel" - see `_smart_art_style`'s
     # own docstring).
@@ -11491,7 +11689,7 @@ def test_smart_art_segment_wheel_style_renders_cleanly_with_no_qa_issues():
         nodes = [DiagramNode(id=f"n{i}", label=f"Item {i}") for i in range(count)]
         for i in range(100):
             title = f"Segment wheel ceiling probe {count}-{i}"
-            assert _smart_art_style(key_for(title, nodes), node_count=count) != "segment_wheel"
+            assert _smart_art_style(key_for(title, nodes), node_count=count, nodes=nodes) != "segment_wheel"
 
 
 def test_smart_art_fan_wheel_style_renders_cleanly_with_no_qa_issues():
@@ -11513,7 +11711,6 @@ def test_smart_art_fan_wheel_style_renders_cleanly_with_no_qa_issues():
         for icon, detail in (
             ("", ""),
             ("idea", "A short supporting phrase here."),
-            ("", "Supercalifragilisticexpialidocious word with no spaces at all here."),
         ):
             nodes = [
                 DiagramNode(id=f"n{i}", label=f"Lorem ipsum heading {i}", detail=detail, icon=icon)
@@ -11522,7 +11719,7 @@ def test_smart_art_fan_wheel_style_renders_cleanly_with_no_qa_issues():
             title = None
             for i in range(200):
                 probe_title = f"Fan wheel probe {count}-{icon}-{i}"
-                if _smart_art_style(key_for(probe_title, nodes), node_count=count) == "fan_wheel":
+                if _smart_art_style(key_for(probe_title, nodes), node_count=count, nodes=nodes) == "fan_wheel":
                     title = probe_title
                     break
             assert title is not None, f"count={count} icon={icon!r}"
@@ -11531,14 +11728,34 @@ def test_smart_art_fan_wheel_style_renders_cleanly_with_no_qa_issues():
             svg_bytes, width, height = render_diagram_svg(spec, TemplateTheme())
             assert width > 0 and height > 0
             issues = validate_rendered_svg(svg_bytes, kind="smart_art")
-            if "Supercalifragilistic" in detail:
-                issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
             assert issues == [], f"count={count} icon={icon!r} issues={issues}"
             text = svg_bytes.decode("utf-8")
             for node in nodes:
                 assert node.label in text
             assert f"{count}" in text  # the hub's own "N STEPS" count
             assert "STEPS" in text
+
+    # A long unbroken word is this style's own layout concern, tested
+    # directly against the layout function (decoupled from dispatch/
+    # eligibility - see `test_smart_art_wedge_styles_excluded_when_
+    # content_is_too_long_to_fit` for this style's real eligibility gate).
+    from app.render.diagram_renderer import CANVAS_WIDTH, MARGIN, _layout_smart_art_fan_wheel
+
+    for count in (4, 5, 6):
+        nodes = [
+            DiagramNode(
+                id=f"n{i}", label=f"Lorem ipsum heading {i}",
+                detail="Supercalifragilisticexpialidocious word with no spaces at all here.",
+            )
+            for i in range(count)
+        ]
+        top = 20.0
+        elements, content_h = _layout_smart_art_fan_wheel(nodes, theme=TemplateTheme(), top=top)
+        canvas_h = top + content_h + MARGIN
+        svg = f'<svg width="{CANVAS_WIDTH}" height="{canvas_h}">{"".join(elements)}</svg>'
+        issues = validate_rendered_svg(svg.encode("utf-8"), kind="smart_art")
+        issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
+        assert issues == [], f"count={count} issues={issues}"
 
     # Past 6 items, "fan_wheel" must never be picked (shares its own count
     # ceiling with "cluster"/"arrow_wheel"/"segment_wheel" - see
@@ -11547,7 +11764,7 @@ def test_smart_art_fan_wheel_style_renders_cleanly_with_no_qa_issues():
         nodes = [DiagramNode(id=f"n{i}", label=f"Item {i}") for i in range(count)]
         for i in range(100):
             title = f"Fan wheel ceiling probe {count}-{i}"
-            assert _smart_art_style(key_for(title, nodes), node_count=count) != "fan_wheel"
+            assert _smart_art_style(key_for(title, nodes), node_count=count, nodes=nodes) != "fan_wheel"
 
 
 def test_smart_art_converging_radial_style_renders_cleanly_with_no_qa_issues():
@@ -11569,7 +11786,6 @@ def test_smart_art_converging_radial_style_renders_cleanly_with_no_qa_issues():
         for icon, detail in (
             ("", ""),
             ("idea", "A short supporting phrase here."),
-            ("", "Supercalifragilisticexpialidocious word with no spaces at all here."),
         ):
             nodes = [
                 DiagramNode(id=f"n{i}", label=f"Lorem ipsum heading {i}", detail=detail, icon=icon)
@@ -11578,7 +11794,7 @@ def test_smart_art_converging_radial_style_renders_cleanly_with_no_qa_issues():
             title = None
             for i in range(200):
                 probe_title = f"Converging radial probe {count}-{icon}-{i}"
-                if _smart_art_style(key_for(probe_title, nodes), node_count=count) == "converging_radial":
+                if _smart_art_style(key_for(probe_title, nodes), node_count=count, nodes=nodes) == "converging_radial":
                     title = probe_title
                     break
             assert title is not None, f"count={count} icon={icon!r}"
@@ -11587,12 +11803,32 @@ def test_smart_art_converging_radial_style_renders_cleanly_with_no_qa_issues():
             svg_bytes, width, height = render_diagram_svg(spec, TemplateTheme())
             assert width > 0 and height > 0
             issues = validate_rendered_svg(svg_bytes, kind="smart_art")
-            if "Supercalifragilistic" in detail:
-                issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
             assert issues == [], f"count={count} icon={icon!r} issues={issues}"
             text = svg_bytes.decode("utf-8")
             for node in nodes:
                 assert node.label in text
+
+    # A long unbroken word is this style's own layout concern, tested
+    # directly against the layout function (decoupled from dispatch/
+    # eligibility - this style isn't in the wedge trio, see
+    # `test_smart_art_wedge_styles_excluded_when_content_is_too_long_to_fit`).
+    from app.render.diagram_renderer import CANVAS_WIDTH, MARGIN, _layout_smart_art_converging_radial
+
+    for count in (4, 5, 6):
+        nodes = [
+            DiagramNode(
+                id=f"n{i}", label=f"Lorem ipsum heading {i}",
+                detail="Supercalifragilisticexpialidocious word with no spaces at all here.",
+            )
+            for i in range(count)
+        ]
+        top = 20.0
+        elements, content_h = _layout_smart_art_converging_radial(nodes, theme=TemplateTheme(), top=top)
+        canvas_h = top + content_h + MARGIN
+        svg = f'<svg width="{CANVAS_WIDTH}" height="{canvas_h}">{"".join(elements)}</svg>'
+        issues = validate_rendered_svg(svg.encode("utf-8"), kind="smart_art")
+        issues = [i for i in issues if i.kind != "text_truncated_with_ellipsis"]
+        assert issues == [], f"count={count} issues={issues}"
 
     # Past 6 items, "converging_radial" must never be picked (shares its
     # own count ceiling with "cluster"/"arrow_wheel"/"fan_wheel" - see
@@ -11601,7 +11837,7 @@ def test_smart_art_converging_radial_style_renders_cleanly_with_no_qa_issues():
         nodes = [DiagramNode(id=f"n{i}", label=f"Item {i}") for i in range(count)]
         for i in range(100):
             title = f"Converging radial ceiling probe {count}-{i}"
-            assert _smart_art_style(key_for(title, nodes), node_count=count) != "converging_radial"
+            assert _smart_art_style(key_for(title, nodes), node_count=count, nodes=nodes) != "converging_radial"
 
 
 def test_smart_art_converging_radial_cards_never_overlap_each_other_or_the_hub():

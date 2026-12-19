@@ -59,6 +59,7 @@ from app.course.document.diagram_compaction import compact_diagrams_for_spacing
 from app.course.document.diagram_splitting import insert_split_diagrams
 from app.course.document.layout import image_generation_failed
 from app.course.document.visual_repair import audit_and_repair_visuals, retry_failed_visuals
+from app.course.text_cleanup import clean_chapter_prose
 from app.services.diagram_diversity import balance_diagram_kinds
 from app.services.diagram_repair import repair_withheld_diagrams
 from app.services.visual_review import VisualReviewService
@@ -1486,6 +1487,7 @@ class CourseService:
                     continuity=continuity,
                     on_delta=make_stream_sink(record.course_id, chapter.id, "writing"),
                 )
+                blocks = clean_chapter_prose(blocks)
                 self.storage.save_chapter(
                     record.course_id,
                     to_generated_chapter(

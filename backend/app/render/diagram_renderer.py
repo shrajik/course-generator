@@ -770,8 +770,10 @@ def _node_block(
     "rounded" (default) - a rounded rectangle, same as always.
     "sharp" - a plain rectangle (data_flow_diagram's external entity,
     er_diagram's entity).
-    "store" - an open-ended rectangle: top/bottom border only, no left/right
-    sides - the standard notation for a data_flow_diagram data store.
+    "store" - a plain rectangle, same as "sharp" (data_flow_diagram's data
+    store) - told apart from an entity box only by its own colour (see
+    _DFD_COLORS), never by a missing border (see this branch's own comment
+    for the real complaint a left/right-less "open" box caused).
     "pill" - a fully-rounded stadium shape (flow_chart's start/end nodes).
 
     `icon_badge`, when true AND `node.icon` resolves to a known pictogram
@@ -960,21 +962,24 @@ def _node_block(
         )
         parts.append(_sheen_overlay_rect(x, y, width, height, height / 2))
     elif box_shape == "store":
-        # Open-ended: a borderless fill (for text contrast) plus separate
-        # top/bottom lines only - never left/right, which is what makes this
-        # notation read as "store" rather than "box" at a glance.
+        # Real, client-reported bug: this used to draw an "open-ended" box
+        # (the academic data_flow_diagram data-store notation - fill with
+        # NO left/right border, only separate top/bottom lines) on the
+        # theory that the missing sides were the whole point of the
+        # notation. In an actual generated course, a learner reads that as
+        # a rendering bug - "two of these boxes have no border at all" -
+        # not as a deliberate notation choice nobody explained to them.
+        # Every box in this module now gets the same complete, unambiguous
+        # border on all four sides; `store` stays visually distinct from
+        # `entity`/`sharp` only through its own colour (see `_DFD_COLORS`),
+        # the same way `_layout_dfd`'s process circles are told apart from
+        # boxes by colour and shape, never by a half-finished-looking box.
         parts.append(
             f'<rect class="diagram-box" x="{x:.1f}" y="{y:.1f}" width="{width:.1f}" height="{height:.1f}" '
-            f'fill="{fill}" stroke="none"/>'
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{stroke_width}" '
+            f'filter="url(#{_SHADOW_FILTER_ID})"/>'
         )
-        parts.append(
-            f'<line x1="{x:.1f}" y1="{y:.1f}" x2="{x + width:.1f}" y2="{y:.1f}" '
-            f'stroke="{stroke}" stroke-width="{stroke_width}"/>'
-        )
-        parts.append(
-            f'<line x1="{x:.1f}" y1="{y + height:.1f}" x2="{x + width:.1f}" y2="{y + height:.1f}" '
-            f'stroke="{stroke}" stroke-width="{stroke_width}"/>'
-        )
+        parts.append(_sheen_overlay_rect(x, y, width, height, 0))
     else:
         rx = 0 if box_shape == "sharp" else 10
         parts.append(
@@ -3325,7 +3330,7 @@ def _layout_smart_art_converging_radial(
     return marker_ids + elements, content_h
 
 
-def _smart_art_eligible_styles(node_count: int) -> list[str]:
+def _smart_art_eligible_styles(node_count: int, nodes: list[DiagramNode] | None = None) -> list[str]:
     """Every smart_art style this node count can safely render as - see
     `_smart_art_style`'s own docstring for what each name draws. Split out
     of that function (course-level style-diversity fix - see app.services.
@@ -3342,15 +3347,48 @@ def _smart_art_eligible_styles(node_count: int) -> list[str]:
     up to 8 before its blades thin into slivers (confirmed by direct
     visual inspection) - the same "reads as clutter before it reads as
     broken" judgement call `wavy_journey_path`/`flower_petal`'s own node
-    caps already make."""
+    caps already make.
+
+    `nodes` (optional - content-length audit fix, real confirmed bug): the
+    3 wedge-packed-text styles above offer a small, fixed text zone per
+    item (see each one's own `_*_TEXT_HALF_W`/`_HALF_H`) that an entirely
+    ordinary one-sentence `detail` (and occasionally even a longer
+    `label`) could truncate to "…" at the narrowest wedge angle these
+    styles ever render at (a 4-item wheel's 45-degree wedges). Checked
+    here, against each style's own real geometry at THIS node count
+    (`_wedge_label_detail_fits`), rather than discovered only after
+    rendering: a style whose text zone can't actually hold this specific
+    content is never offered as eligible for it at all, the same
+    "offer only what this content can actually render cleanly" principle
+    `flow_chart_allow_standard_only`/the <4-node "list"-only floor above
+    already apply. When `nodes` is omitted (an older caller, or a pure
+    node-count query with no real content to check against yet), this
+    check is skipped and the style stays eligible exactly as before -
+    content-blind, the same as this function's prior behaviour."""
     if node_count < 4:
         return ["list"]
     styles = ["list", "grid", "stems", "circles", "pipes", "wheel", "target"]
     if node_count <= 6:
         styles.append("cluster")
-        styles.append("arrow_wheel")
-        styles.append("segment_wheel")
-        styles.append("fan_wheel")
+        for style, kwargs in (
+            ("arrow_wheel", dict(
+                hub_r=_ARROW_WHEEL_HUB_R, outer_r=_ARROW_WHEEL_OUTER_R, text_frac=_ARROW_WHEEL_TEXT_FRAC,
+                text_half_w=_ARROW_WHEEL_TEXT_HALF_W, text_half_h=_ARROW_WHEEL_TEXT_HALF_H,
+                label_size=_ARROW_WHEEL_LABEL_SIZE, detail_size=_ARROW_WHEEL_DETAIL_SIZE,
+            )),
+            ("segment_wheel", dict(
+                hub_r=_SEGMENT_WHEEL_HUB_R, outer_r=_SEGMENT_WHEEL_OUTER_R, text_frac=_SEGMENT_WHEEL_TEXT_FRAC,
+                text_half_w=_SEGMENT_WHEEL_TEXT_HALF_W, text_half_h=_SEGMENT_WHEEL_TEXT_HALF_H,
+                label_size=_SEGMENT_WHEEL_LABEL_SIZE, detail_size=_SEGMENT_WHEEL_DETAIL_SIZE,
+            )),
+            ("fan_wheel", dict(
+                hub_r=_FAN_WHEEL_HUB_R, outer_r=_FAN_WHEEL_OUTER_R, text_frac=_FAN_WHEEL_TEXT_FRAC,
+                text_half_w=_FAN_WHEEL_TEXT_HALF_W, text_half_h=_FAN_WHEEL_TEXT_HALF_H,
+                label_size=_FAN_WHEEL_LABEL_SIZE, detail_size=_FAN_WHEEL_DETAIL_SIZE,
+            )),
+        ):
+            if nodes is None or _wedge_label_detail_fits(nodes, **kwargs):
+                styles.append(style)
         styles.append("converging_radial")
     if node_count <= 8:
         styles.append("pinwheel")
@@ -3358,7 +3396,9 @@ def _smart_art_eligible_styles(node_count: int) -> list[str]:
     return styles
 
 
-def _smart_art_style(spec_key: str, *, node_count: int, override: str = "") -> str:
+def _smart_art_style(
+    spec_key: str, *, node_count: int, nodes: list[DiagramNode] | None = None, override: str = "",
+) -> str:
     """"list" (the existing `_layout_vertical` column), "grid" (`_layout_
     icon_grid`), "stems" (`_layout_smart_art_stems`), "circles"
     (`_layout_smart_art_circles`), "pipes" (`_layout_smart_art_pipes`),
@@ -3383,7 +3423,7 @@ def _smart_art_style(spec_key: str, *, node_count: int, override: str = "") -> s
     process restarts and would make the SAME content's look flicker across
     re-renders), so the SAME spec with no override always renders the SAME
     way."""
-    styles = _smart_art_eligible_styles(node_count)
+    styles = _smart_art_eligible_styles(node_count, nodes)
     if override in styles:
         return override
     digest = hashlib.sha256(spec_key.encode("utf-8")).digest()
@@ -9920,22 +9960,30 @@ def _layout_cycle(
     return elements, width, height_total
 
 
-def _cycle_style(spec_key: str) -> str:
-    """"ring" (the existing `_layout_ring_process`) or "infinity"
-    (`_layout_cycle_infinity`) for a `cycle` diagram - a real, confirmed
-    distinct-design request (several reference "DevOps infinity loop" /
-    circular-process SmartArt images: a figure-8/lemniscate path, not a
-    single plain ring), so a genuinely cyclic process gets more than one
-    visual option - the same diagram-variety fix `_flow_chart_style`/
-    `_smart_art_style` already apply to their own kinds. Deterministic per
-    diagram (sha256 digest of the diagram's own title + node labels, never
-    Python's randomized `hash()`, so the SAME content always renders the
-    SAME way). Only wired into `cycle`'s own dispatch branch, never
-    `flow_chart`/`process`'s own separate "ring" style - `_layout_ring_
-    process` itself is untouched, so this carries zero risk to either of
-    those kinds' own style rotation."""
-    digest = hashlib.sha256(spec_key.encode("utf-8")).digest()
-    return ("ring", "infinity")[digest[0] % 2]
+def _cycle_style(*, override: str = "") -> str:
+    """"ring" (`_layout_ring_process`) or "infinity" (`_layout_cycle_
+    infinity`, a figure-8/lemniscate path) for a `cycle` diagram.
+
+    Diagram-correctness audit, real confirmed bug: this used to pick
+    "infinity" from a sha256 digest of the diagram's own title+labels -
+    pure chance, with zero awareness of whether the content is actually a
+    two-phase/two-sided process (the style's own intended use - e.g. a
+    DevOps build/release loop, where two distinct halves genuinely meet at
+    a crossing point). An ordinary single-loop cyclic process (PDCA,
+    retrospective, etc. - the common case for this kind) has no such
+    second phase, so the figure-8's own inherent self-crossing (two
+    connector lines meeting in open canvas) read as an unrequested,
+    confusing crossing roughly half the time, for content that never
+    asked for one. Nothing downstream of a bare title+label list can tell
+    "genuinely two-phase" apart from "plain single loop" - so rather than
+    keep guessing, "infinity" is never picked automatically any more. It
+    stays fully reachable - and `_layout_cycle_infinity` keeps its own
+    exact, well-tested geometry - via an explicit `override="infinity"`
+    (the same opt-in convention `_flow_chart_style`/`_smart_art_style`
+    already use their `override` parameter for), for the day something
+    upstream actually knows this specific content is two-phase. Absent
+    that, every cyclic process renders as the plain, unambiguous ring."""
+    return "infinity" if override == "infinity" else "ring"
 
 
 def _layout_cycle_infinity(
@@ -11374,6 +11422,78 @@ def _centered_text(
         f'<text x="{cx:.1f}" y="{cy + size * 0.35:.1f}" font-size="{size:.1f}" font-weight="{weight}" '
         f'fill="{color}" text-anchor="middle" font-family="{escape(theme.font_family)}">{escape(text)}</text>'
     )
+
+
+def _would_truncate_in_box(
+    text: str, *, width: float, height: float, min_size: float, weight: int = 500, padding: float = 6.0,
+) -> bool:
+    """Predicts whether `_fit_boxed_text` would have to fall back to an
+    ellipsis-truncated line for `text` in a box this size, WITHOUT
+    rendering anything - evaluated once at `min_size`, the shrink loop's
+    own last stop: if this text still doesn't fit even at the smallest
+    size `_fit_boxed_text` is allowed to shrink to, nothing between
+    `base_size` and `min_size` will fit either (every earlier step is
+    strictly SMALLER text in the SAME box), so checking the floor
+    directly is exactly as accurate as walking the whole shrink loop down
+    to it, with none of the per-step wrapping work. Used by a style's own
+    eligibility check (see `_smart_art_eligible_styles`) to decide whether
+    to offer a tight, wedge-packed text zone for THIS content at all,
+    rather than silently truncating it after the fact."""
+    text = " ".join((text or "").split())
+    if not text:
+        return False
+    usable_w = max(width - 2 * padding, 10.0)
+    usable_h = max(height - 2 * padding, 10.0)
+    size = _scaled_font_size(min_size)
+    bold = weight >= 600
+    ratio = _BOLD_RATIO if bold else _SANS_RATIO
+    max_lines = max(int(usable_h // (size * LINE_HEIGHT)), 1)
+    full_lines = _wrap(text, font_size=size, width=usable_w, max_lines=1000, bold=bold)
+    chars_per_line = max(int(usable_w / (size * ratio)), 6)
+    word_forced = any(len(w) > chars_per_line for w in text.split(" "))
+    return len(full_lines) > max_lines or word_forced
+
+
+def _wedge_label_detail_fits(
+    nodes: list[DiagramNode], *, hub_r: float, outer_r: float, text_frac: float,
+    text_half_w: float, text_half_h: float, label_size: float, detail_size: float,
+) -> bool:
+    """True iff EVERY node's label+detail text would render without
+    ellipsis truncation in this style's own wedge text zone, at this
+    exact node count - the shared geometry `arrow_wheel`/`fan_wheel`/
+    `segment_wheel` each compute for themselves (`sweep`/`chord_half_w`/
+    `safe_text_w`, and the label-gets-40-or-50px/detail-gets-the-rest
+    split), replicated here read-only so `_smart_art_eligible_styles` can
+    decide WHETHER to offer one of these styles for this content at all,
+    instead of offering it unconditionally and letting real, ordinary-
+    length AI-written sentences truncate (a real, confirmed bug: a
+    4-item wheel's 45-degree-wide wedges - the narrowest case these
+    styles ever render at - cut off entirely ordinary one-sentence detail
+    text, and even some short labels, to "…")."""
+    count = len(nodes)
+    if count == 0:
+        return True
+    sweep = 360.0 / count
+    span = outer_r - hub_r
+    half_sweep = math.radians(min(sweep, 170.0) / 2)
+    text_r = hub_r + span * text_frac
+    chord_half_w = text_r * math.sin(half_sweep) * 0.92
+    safe_text_w = 2 * min(text_half_w, chord_half_w)
+    for node in nodes:
+        has_detail = bool(node.detail.strip())
+        zone_top_to_bottom = text_half_h * 2
+        label_needs_two_lines = (
+            has_detail
+            and len(_wrap(node.label, font_size=_scaled_font_size(label_size), width=safe_text_w, max_lines=1000, bold=True)) > 1
+        )
+        label_h = (50.0 if label_needs_two_lines else 40.0) if has_detail else zone_top_to_bottom
+        if _would_truncate_in_box(node.label, width=safe_text_w, height=label_h, min_size=13.75, weight=700):
+            return False
+        if has_detail:
+            detail_h = zone_top_to_bottom - label_h - 6.0
+            if _would_truncate_in_box(node.detail, width=safe_text_w, height=detail_h, min_size=13.75, weight=500):
+                return False
+    return True
 
 
 def _fit_boxed_text(
@@ -23962,10 +24082,7 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
             and spec.nodes[-1].id and spec.nodes[0].id
             for edge in spec.edges
         )
-        cycle_style = (
-            _cycle_style(spec.title + "|" + "|".join(n.label for n in spec.nodes))
-            if has_closing_edge else "ring"
-        )
+        cycle_style = _cycle_style(override=spec.style_override) if has_closing_edge else "ring"
         elements = canvas_w = content_h = None
         if cycle_style == "infinity":
             inf_elements, inf_canvas_w, inf_content_h = _layout_cycle_infinity(spec.nodes, theme=theme, top=top)
@@ -24216,6 +24333,7 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
         smart_art_style = _smart_art_style(
             spec.title + "|" + "|".join(n.label for n in spec.nodes),
             node_count=len(spec.nodes),
+            nodes=spec.nodes,
             override=spec.style_override,
         )
         if smart_art_style == "grid":
