@@ -708,6 +708,10 @@ class Settings(BaseSettings):
         return self.data_dir / "index"
 
     @property
+    def toc_draft_cache_dir(self) -> Path:
+        return self.data_dir / "toc_draft_cache"
+
+    @property
     def secure_cookies(self) -> bool:
         return self.app_env == "production"
 

@@ -3526,8 +3526,9 @@ def _layout_flow_chart(
     "End" fed by more than one branch - or one already drawn earlier - a
     loop back to reassess) is deferred to the final sweep at the bottom of
     this function, which finds it once its target's position is known and
-    routes it through its own dedicated margin lane (see `_next_lane_x`) -
-    never sharing a vertical run with any other deferred edge, and always
+    routes it through its own dedicated margin lane (see
+    `_flush_pending_lane_draws`) - never sharing a vertical run with any
+    other deferred edge, and always
     entering its target from the side (never the top, which is reserved
     for the spine's own incoming arrow).
 
@@ -3733,10 +3734,24 @@ def _layout_flow_chart(
     # real room for a label's own width when one is actually drawn.
     _lane_label_used = [False]
 
-    def _next_lane_x() -> float:
-        lane_x = _lane_start_x + _lane_count[0] * _LANE_GAP
-        _lane_count[0] += 1
-        return lane_x
+    # Every `_route_lane` call below is recorded here instead of drawing
+    # immediately, and only actually assigned a lane_x and drawn once
+    # every call has happened (see `_flush_pending_lane_draws`) - root-
+    # cause fix for a real, confirmed complaint on a complex generated
+    # diagram ("bahut saare arrows", several crossing each other): handing
+    # out lanes in plain CALL order let a connector with a SHORT vertical
+    # span land on a lane FARTHER from the spine than a connector with a
+    # LONG span whose own run fully contained the short one's - the short
+    # one's horizontal stub then had to reach past the long one's own
+    # lane, crossing its vertical run at a height where that long span was
+    # still "open". Assigning the longest (most enclosing) spans to the
+    # farthest lanes and the shortest (most nested) spans to the nearest
+    # ones - the standard non-crossing interval-nesting order - avoids
+    # that specific crossing whenever one span genuinely contains another,
+    # without changing anything else this function already does (entry
+    # side/offset claims below still happen in original call order, so
+    # every existing side-claiming test stays exactly as it was).
+    _pending_lane_draws: list[dict] = []
 
     # A dedicated x within the gap between the spine and the side column
     # for EACH local elbow's own vertical run - never one shared constant
@@ -3878,7 +3893,6 @@ def _layout_flow_chart(
 
         source_cx, source_top, source_bottom, source_w = source_pos
         target_cx, target_top, target_bottom, target_w = target_pos
-        lane_x = _next_lane_x()
         # Every exit always leaves from the source's right edge (there is no
         # bottom-exit variant), so it always needs a slot in the same
         # right-side offset pool an entry draws from - see
@@ -3888,7 +3902,22 @@ def _layout_flow_chart(
         exit_x = source_cx + source_w / 2
         entry_x = target_cx + target_w / 2 if entry_side == "right" else target_cx
         entry_y = (target_cy + _claim_right_side_offset(target_id)) if entry_side == "right" else target_bottom
+        _pending_lane_draws.append({
+            "span": (min(source_cy, entry_y), max(source_cy, entry_y)),
+            "source_pos": source_pos, "target_pos": target_pos,
+            "source_cy": source_cy, "target_cy": target_cy,
+            "exit_x": exit_x, "entry_x": entry_x, "entry_y": entry_y,
+            "entry_side": entry_side, "target_bottom": target_bottom,
+            "label": label,
+        })
 
+    def _draw_one_lane(lane_x: float, draw: dict) -> None:
+        """The exact drawing `_route_lane` used to do inline, now run once
+        a final lane_x has been assigned - see `_flush_pending_lane_draws`."""
+        source_pos, target_pos = draw["source_pos"], draw["target_pos"]
+        source_cy, target_cy = draw["source_cy"], draw["target_cy"]
+        exit_x, entry_x, entry_y = draw["exit_x"], draw["entry_x"], draw["entry_y"]
+        entry_side, target_bottom, label = draw["entry_side"], draw["target_bottom"], draw["label"]
         lo_x, hi_x = (entry_x, lane_x) if entry_x < lane_x else (lane_x, entry_x)
         blockers = [
             pos for pos in positions.values()
@@ -3928,6 +3957,23 @@ def _layout_flow_chart(
         if label.strip():
             _lane_label_used[0] = True
         _place_label_vertical(lane_x, (source_cy + target_cy) / 2, label)
+
+    def _flush_pending_lane_draws() -> None:
+        """Assigns every `_route_lane` call's final lane_x and draws it -
+        widest (most enclosing) vertical span farthest from the spine,
+        narrowest (most nested) span nearest - see `_pending_lane_draws`'
+        own comment for why this ordering, rather than plain call order,
+        avoids the specific crossing it was written to fix. Ties (equal
+        span width) keep their original call order, same as before this
+        change existed."""
+        ordered = sorted(
+            enumerate(_pending_lane_draws),
+            key=lambda item: (item[1]["span"][1] - item[1]["span"][0], item[0]),
+        )
+        for lane_index, (_original_index, draw) in enumerate(ordered):
+            lane_x = _lane_start_x + lane_index * _LANE_GAP
+            _draw_one_lane(lane_x, draw)
+        _lane_count[0] = len(_pending_lane_draws)
 
     def connect_real(nid: str, target_cx: float, target_y: float) -> None:
         """Draws the arrow into `nid` from whichever of its real SAME-
@@ -4278,11 +4324,18 @@ def _layout_flow_chart(
             _route_cross_column(edge.target, source_pos, target_pos, edge.label, edge.source)
         drawn_edges.add((edge.source, edge.target))
 
+    # Every `_route_lane` call anywhere above - including from inside this
+    # very loop, via `_route_cross_column` - has now happened, so every
+    # connector's final vertical span is known; only now can lanes be
+    # assigned in nesting order rather than call order (see
+    # `_flush_pending_lane_draws`'s own docstring).
+    _flush_pending_lane_draws()
+
     # Lanes are anchored to this function's OWN base canvas_w (see
-    # `_next_lane_x`) - if more ended up used than that width comfortably
-    # fits, the canvas (and the caller's viewBox) is simply widened here;
-    # every lane's own x only ever depended on its index, never on the
-    # final width, so nothing already drawn needs to move.
+    # `_flush_pending_lane_draws`) - if more ended up used than that width
+    # comfortably fits, the canvas (and the caller's viewBox) is simply
+    # widened here; every lane's own x only ever depended on its index,
+    # never on the final width, so nothing already drawn needs to move.
     if _lane_count[0] > 0:
         rightmost_lane_x = _lane_start_x + (_lane_count[0] - 1) * _LANE_GAP
         padding = 116.0 if _lane_label_used[0] else 16.0
@@ -7964,6 +8017,17 @@ def _layout_standard_flowchart(
                     edge.label.strip(),
                 ))
 
+    # Invisible marker, read by `diagram_render_qa.excessive_side_rail_
+    # issues`: every side rail drawn above avoids actually CROSSING any
+    # other (each overlapping one gets pushed further right - see
+    # `placed_rails`'s own overlap sweep), but a procedure dense enough to
+    # need many of them still reads as visually cluttered even with zero
+    # real crossings - a complexity signal no path-shape heuristic could
+    # read back reliably (this layout's arrow-marker id itself varies per
+    # theme colour), so it is exposed directly here instead.
+    if placed_rails:
+        elements.append(f'<g data-side-rail-count="{len(placed_rails)}" style="display:none"/>')
+
     bottom = positions[-1][2]
     if key_entries:
         key_rows, key_h = _key_table_rows(key_entries, top=bottom + 24.0, width=CANVAS_WIDTH - 2 * MARGIN, theme=theme)
@@ -8484,7 +8548,31 @@ def flow_chart_allow_standard_only(nodes: list[DiagramNode], edges: list[Diagram
     return has_branch or not (2 <= len(nodes) <= 9)
 
 
-def _flow_chart_style(spec_key: str, *, allow_standard_only: bool, override: str = "") -> str:
+def flow_chart_requires_tree_style(nodes: list[DiagramNode], edges: list[DiagramEdge]) -> bool:
+    """True exactly when a flow_chart/process decision has 3+ outgoing
+    branches - only `_layout_flow_chart_tree`'s own column-per-branch
+    layout can draw that correctly. Root-cause fix for a real, confirmed
+    client complaint ("bahut saare confusing arrows" on a diagram with a
+    genuine 3-way categorical decision, e.g. an age-bracket split into
+    "0-17" / "18-64" / "65+" that each do their own thing and rejoin):
+    empirically confirmed by rendering exactly that spec through
+    `_layout_standard_flowchart` directly - a genuine 3-way branch produces
+    5 separate `edge_crossing_issues`, 2 points landing outside the canvas,
+    and (worse than cosmetic) one branch's own label missing from the
+    output entirely, silently dropped rather than merely misplaced. A
+    plain 2-way decision is unaffected (confirmed clean; both styles draw
+    that correctly, so it keeps its existing hash-based variety); this only
+    forces the one style that is actually CORRECT for 3+, the same
+    "correctness over stylistic choice" precedent
+    `flow_chart_allow_standard_only` already sets for the wider 7-style
+    rotation."""
+    _, out_edges = _flow_degrees(nodes, edges)
+    return any(len(v) >= 3 for v in out_edges.values())
+
+
+def _flow_chart_style(
+    spec_key: str, *, allow_standard_only: bool, requires_tree: bool = False, override: str = ""
+) -> str:
     """Which of `_FLOW_CHART_STYLES` (or, for a genuine branch, `_FLOW_
     CHART_BRANCHING_STYLES`) a flow_chart/process diagram renders as - see
     this function's own module comment just above. `allow_standard_only`
@@ -8503,7 +8591,12 @@ def _flow_chart_style(spec_key: str, *, allow_standard_only: bool, override: str
     sha256 digest of the diagram's own title + node labels (never Python's
     randomized `hash()`, which differs between process restarts and would
     make the SAME content's look flicker across re-renders), so the SAME
-    spec with no override always renders the SAME way."""
+    spec with no override always renders the SAME way. `requires_tree` (see
+    `flow_chart_requires_tree_style`) wins before any of that - a 3+-way
+    branch is never even entered into the "standard"/"tree" hash lottery,
+    since "standard" cannot represent it correctly at all."""
+    if requires_tree:
+        return "tree"
     if allow_standard_only:
         digest = hashlib.sha256(spec_key.encode("utf-8")).digest()
         return _FLOW_CHART_BRANCHING_STYLES[digest[0] % len(_FLOW_CHART_BRANCHING_STYLES)]
@@ -24109,6 +24202,7 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
         style = _flow_chart_style(
             spec.title + "|" + "|".join(n.label for n in spec.nodes),
             allow_standard_only=flow_chart_allow_standard_only(spec.nodes, spec.edges),
+            requires_tree=flow_chart_requires_tree_style(spec.nodes, spec.edges),
             override=spec.style_override,
         )
         if style == "ribbon":

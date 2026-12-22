@@ -1,5 +1,5 @@
 import type { CourseBlueprint, TocItem } from "@/lib/types/course";
-import { countAllNodes } from "@/lib/utils/toc";
+import { countAllNodes } from "./toc.ts";
 
 export interface CourseEstimate {
   chapters: number;
@@ -20,18 +20,30 @@ function hours(pages: number): { hoursLow: number; hoursHigh: number } {
   return { hoursLow: low, hoursHigh: low + 2 };
 }
 
-/** Derived from the TOC the user is editing (no blueprint exists yet). */
+/** Derived from the TOC the user is editing (no blueprint exists yet).
+ * `sections` (shown to the user as "N Sections") only counts each
+ * chapter's DIRECT children, matching what the tree in TocEditor shows as
+ * one section - a nested subsection must not inflate this number. Page/
+ * hour estimates still use every nested node (`countAllNodes`), since a
+ * deeper subsection is still content that gets written and takes up
+ * pages, even though it isn't its own top-level "section". */
 export function estimateFromToc(toc: TocItem[]): CourseEstimate {
   const chapters = toc.length;
-  const sections = toc.reduce((total, item) => total + countAllNodes(item.sections), 0);
-  const pages = chapters * PAGES_PER_CHAPTER + sections * PAGES_PER_SECTION;
+  const sections = toc.reduce((total, item) => total + item.sections.length, 0);
+  const contentNodes = toc.reduce((total, item) => total + countAllNodes(item.sections), 0);
+  const pages = chapters * PAGES_PER_CHAPTER + contentNodes * PAGES_PER_SECTION;
   return { chapters, sections, pages, ...hours(pages), source: "toc" };
 }
 
-/** Preferred once the planner has run: uses the blueprint's own word estimates. */
+/** Preferred once the planner has run: uses the blueprint's own word estimates.
+ * See `estimateFromToc`'s comment: `sections` is direct children only. */
 export function estimateFromBlueprint(blueprint: CourseBlueprint): CourseEstimate {
   const chapters = blueprint.chapters.length;
   const sections = blueprint.chapters.reduce(
+    (total, chapter) => total + chapter.sections.length,
+    0,
+  );
+  const contentNodes = blueprint.chapters.reduce(
     (total, chapter) => total + countAllNodes(chapter.sections),
     0,
   );
@@ -41,7 +53,7 @@ export function estimateFromBlueprint(blueprint: CourseBlueprint): CourseEstimat
   );
   const pages = words
     ? Math.round(words / WORDS_PER_PAGE)
-    : chapters * PAGES_PER_CHAPTER + sections * PAGES_PER_SECTION;
+    : chapters * PAGES_PER_CHAPTER + contentNodes * PAGES_PER_SECTION;
   return { chapters, sections, pages, ...hours(pages), source: "blueprint" };
 }
 

@@ -102,6 +102,7 @@ from app.services.diagram_content_qa import (
     STRUCTURALLY_GARBLED_TEXT,
     evaluate_content,
 )
+from app.services.diagram_label_casing import apply_sentence_case
 from app.services.diagram_qa import DiagramQAResult, evaluate_blueprint, evaluate_schematic
 from app.services.diagram_render_qa import validate_rendered_svg
 from app.services.memory_service import MemoryService, get_memory_service
@@ -125,10 +126,11 @@ _MAX_CONTENT_QA_RETRIES = 2
 # illustration path's same-day fix): most of `validate_rendered_svg`'s
 # issue kinds are genuine but COSMETIC - a reader can still correctly tell
 # which label belongs to which node/edge, just with imperfect visual
-# polish (`shared_edge_segment`, `label_overlaps_node`/`label_overlaps_
-# label`, `duplicate_arrowhead_side`, `text_overflows_node`, `font_below_
-# minimum`, `text_too_small_after_scaling`, `excessive_whitespace`,
-# `edge_collinear_with_node_border`, `node_overlap`) - these keep the
+# polish (`shared_edge_segment`, `edges_cross`, `label_overlaps_node`/
+# `label_overlaps_label`, `duplicate_arrowhead_side`, `text_overflows_
+# node`, `font_below_minimum`, `text_too_small_after_scaling`,
+# `excessive_whitespace`, `edge_collinear_with_node_border`,
+# `node_overlap`, `excessive_side_rail_count`) - these keep the
 # existing, unchanged "ship anyway, flagged `rendered_with_unresolved_
 # issues`" treatment. `edge_crosses_node` is different in kind, not just
 # degree: an edge visually passing THROUGH an unrelated node's box is
@@ -675,20 +677,31 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   happening in order (an ordinary multi-step procedure with no growth
   framing is still flow_chart/process/chevron_process).
 - The brief weighs TWO SIDES of one decision or tradeoff against each
-  other (cost vs. value, pros vs. cons, risks vs. benefits) ->
-  balance_comparison, not comparison (that's for N things compared flatly
-  side by side, not a two-sided judgement). List every LEFT-side (cost/
-  con/risk) node first, then every RIGHT-side (value/pro/benefit) node -
-  the renderer splits `nodes` by position into the two columns, unless you
-  set `shape_role` to exactly "left" or "right" on each node for an
-  uneven split. Set `balance_left_label`/`balance_right_label` to what
-  each column actually is (e.g. "Cost" / "Value", "Risks" / "Benefits").
-  Each node's `label` is the short point itself; `detail`, when it adds
-  real information, is a brief elaboration - both are shown directly on
-  the row (this is the one kind in this list where `detail` is NOT
-  limited to a short qualifying phrase the way the general node rule
-  below says - write a real sentence or two here, since this kind's rows
-  ARE the main content, not a label needing a tooltip).
+  other (cost vs. value, pros vs. cons, risks vs. benefits, bad practices
+  vs. good practices, common mistakes vs. best practices, do's vs.
+  don'ts) -> balance_comparison, not comparison (that's for N things
+  compared flatly side by side, not a two-sided judgement), and not
+  concept_map/network_mesh/smart_art even when the bad/good side's own
+  items are concrete things that relate to other things (a policy
+  attached to a user, pointing at a bucket) - the brief's own framing as
+  a two-sided judgement always wins over how relational the content
+  happens to be; fold any such relationship into that row's own `detail`
+  text (e.g. "AdminPolicy - broad, attached directly to alice@example.com,
+  not a group") rather than drawing the user/group/resource as their own
+  separate connected nodes, which is exactly the "too many connecting
+  lines, text too small" defect this kind exists to avoid. List every
+  LEFT-side (cost/con/risk/bad-practice) node first, then every
+  RIGHT-side (value/pro/benefit/good-practice) node - the renderer splits
+  `nodes` by position into the two columns, unless you set `shape_role`
+  to exactly "left" or "right" on each node for an uneven split. Set
+  `balance_left_label`/`balance_right_label` to what each column actually
+  is (e.g. "Cost" / "Value", "Risks" / "Benefits", "Bad practice" / "Good
+  practice"). Each node's `label` is the short point itself; `detail`,
+  when it adds real information, is a brief elaboration - both are shown
+  directly on the row (this is the one kind in this list where `detail`
+  is NOT limited to a short qualifying phrase the way the general node
+  rule below says - write a real sentence or two here, since this kind's
+  rows ARE the main content, not a label needing a tooltip).
 - The brief describes a SCOPE or CONTAINMENT hierarchy - each thing fully
   CONTAINS the next, narrower one (Vision > Mission > Strategy > Tactics;
   Global > Regional > Local; an atom's nucleus inside the atom inside the
@@ -1590,27 +1603,27 @@ def _apply_style_diversity(course_id: str, spec: DiagramSpec) -> bool:
 
 
 def _with_figure_caption(spec: DiagramSpec, block: Block) -> DiagramSpec:
-    """Prefixes a ring/wheel diagram's own title with "Fig. {chapter
-    number}: " - the textbook-style caption the new circular rendering
-    draws as its big heading above the diagram (see render_diagram_svg's
-    existing title handling; no renderer change needed, it already draws
-    whatever `spec.title` says). `block.meta.chapter_number` is already
-    set by the time any diagram generates (app.course.document.builder
-    assigns it during the initial document build, well before
-    ImageService.generate_missing runs) - no new parameter needed on this
-    method. A true "Fig. {chapter}.{sequence within chapter}" numbering
-    would need a document-wide view this per-block method doesn't have
-    (and calls can run concurrently - see ImageService.generate_missing's
-    own asyncio.gather) - deliberately simplified to the chapter number
-    alone rather than risk an inconsistent/racy sub-number. Idempotent:
-    does nothing if the title already starts with "Fig. " (the connectivity
-    retry path can call this twice on the same spec)."""
-    if spec.normalised_kind() not in _RING_OR_WHEEL_KINDS:
-        return spec
-    chapter_number = block.meta.chapter_number
-    if not chapter_number or spec.title.strip().startswith("Fig. "):
-        return spec
-    spec.title = f"Fig. {chapter_number}: {spec.title.strip()}" if spec.title.strip() else f"Fig. {chapter_number}"
+    """No-op kept only so its call sites (the connectivity retry/fallback
+    paths too) don't need touching. This used to prefix a ring/wheel
+    diagram's own title with "Fig. {chapter number}: " - but that
+    number was, by the function's own former admission, "deliberately
+    simplified" to the chapter number alone, never a real per-chapter
+    sequence (a document-wide view this per-block method never had). A
+    real, confirmed client complaint on a live-generated course: every
+    ring/wheel diagram in the SAME chapter showed the identical "Fig. 1:
+    ..." banner ("why is this also fig 1?"), while the actual, correct,
+    auto-incrementing caption app.course.document.figure_numbering
+    already draws below each image ("Figure 1.3", "Figure 1.10", ...)
+    kept advancing normally right underneath it - two conflicting
+    figure-numbering schemes on the same picture. Removing this one
+    doesn't lose any numbering: figure_numbering is the only correct
+    source of truth for it and was never affected by this function's
+    output either way; the diagram's own title banner now just shows
+    its plain title, with no "Fig. N:" baked in for a merely-simplified
+    number. `app.render.diagram_renderer._FIGURE_PREFIX_RE` is left in
+    place - it still protects already-generated courses whose stored
+    diagram specs have this prefix baked into their title from before
+    this fix, so their ring's own center circle doesn't repeat it."""
     return spec
 
 
@@ -1683,10 +1696,16 @@ def _under_correction_issue(raw_existing_spec: dict | None, prompt: str, spec: D
     if not raw_existing_spec or len(prompt.strip()) < _UNDER_CORRECTION_MIN_PROMPT_CHARS:
         return None
     try:
-        old_dump = DiagramSpec.model_validate(raw_existing_spec).model_dump(mode="json")
+        old_spec = DiagramSpec.model_validate(raw_existing_spec)
     except Exception:  # noqa: BLE001 - an unparseable old spec just can't be compared
         return None
-    if old_dump != spec.model_dump(mode="json"):
+    # Normalised the same way the final spec already was (see
+    # generate_for_block's own call to apply_sentence_case) before this
+    # exact-equality check - a stored older spec predating that pass, or a
+    # test/caller that never ran it, must never register as "something
+    # changed" purely because of its casing.
+    apply_sentence_case(old_spec)
+    if old_spec.model_dump(mode="json") != spec.model_dump(mode="json"):
         return None
     shown_prompt = prompt.strip()[:80] + ("..." if len(prompt.strip()) > 80 else "")
     return (
@@ -3354,6 +3373,12 @@ class DiagramService:
         # re-render.
         needs_rerender = apply_diagram_consistency(course_id, spec)
         if _apply_style_diversity(course_id, spec):
+            needs_rerender = True
+        # Client requirement: every visual's labels read as Sentence case
+        # (app.course.text_case), applied here - the final spec, same as
+        # the two checks just above - so it covers every diagram kind from
+        # one shared place instead of a rule per kind.
+        if apply_sentence_case(spec):
             needs_rerender = True
         if needs_rerender:
             try:

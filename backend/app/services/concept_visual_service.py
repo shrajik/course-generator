@@ -29,6 +29,7 @@ from app.services.memory_service import MemoryService, get_memory_service
 from app.services.openai_service import AIClient, get_ai_client
 from app.services.quality_framework import visual_qa_finding_entries
 from app.services.storage_service import StorageService, get_storage
+from app.services.diagram_label_casing import apply_sentence_case
 from app.services.visual_consistency import apply_concept_consistency
 from app.services.visual_planner import VisualPlanner
 
@@ -111,10 +112,16 @@ def _under_correction_issue(existing_spec: dict | None, prompt: str, spec: Diagr
     if not existing_spec or len(prompt.strip()) < _UNDER_CORRECTION_MIN_PROMPT_CHARS:
         return None
     try:
-        old_dump = DiagramSpec.model_validate(existing_spec).model_dump(mode="json")
+        old_spec = DiagramSpec.model_validate(existing_spec)
     except Exception:  # noqa: BLE001 - an unparseable old spec just can't be compared
         return None
-    if old_dump != spec.model_dump(mode="json"):
+    # Normalised the same way the final spec already was (see
+    # generate_for_block's own call to apply_sentence_case) before this
+    # exact-equality check - a stored older spec predating that pass, or a
+    # test/caller that never ran it, must never register as "something
+    # changed" purely because of its casing.
+    apply_sentence_case(old_spec)
+    if old_spec.model_dump(mode="json") != spec.model_dump(mode="json"):
         return None
     shown_prompt = prompt.strip()[:80] + ("..." if len(prompt.strip()) > 80 else "")
     return (
@@ -301,6 +308,15 @@ class ConceptVisualService:
                 html_bytes = render_concept_experience_html(spec, template.theme)
             except Exception as exc:  # noqa: BLE001 - keep the pre-override render rather than fail the block
                 log.warning("Concept visual consistency re-render failed for %s: %s", block.id, exc)
+
+        # Client requirement: every visual's labels read as Sentence case
+        # (app.course.text_case) - same shared pass diagram_service.py
+        # calls on its own final spec, applied here on this pipeline's.
+        if apply_sentence_case(spec):
+            try:
+                html_bytes = render_concept_experience_html(spec, template.theme)
+            except Exception as exc:  # noqa: BLE001 - keep the pre-casing render rather than fail the block
+                log.warning("Concept visual sentence-case re-render failed for %s: %s", block.id, exc)
 
         relative = self.storage.save_asset(course_id, html_bytes, extension="html")
         # See _correction_drift_issue's own docstring - a no-op (None)

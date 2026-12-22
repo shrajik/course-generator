@@ -49,6 +49,7 @@ from app.render.html_renderer import STATIC_DIR, strip_citation_markers, strip_j
 from app.render.richtext import RichRun, parse_richtext
 from app.schemas.blocks import BlockType
 from app.schemas.document import (
+    CONTENT_HEIGHT,
     PAGE_HEIGHT,
     PAGE_MARGIN_BOTTOM,
     PAGE_MARGIN_TOP,
@@ -265,6 +266,12 @@ def _apply_richtext_runs(
             run.font.color.rgb = RGBColor.from_string(fmt.color) if fmt.color else base_color
 
     walk(parse_richtext(text), _RichFormat())
+
+
+# A fraction, not 1.0, of CONTENT_HEIGHT: leaves room on the same page for
+# the caption paragraph _add_image_block always adds right after the
+# picture - see that method's own docstring for the overflow bug this caps.
+_IMAGE_MAX_PAGE_HEIGHT_FRACTION = 0.85
 
 
 class DocxService:
@@ -780,9 +787,31 @@ html,body{{margin:0;padding:0;background:transparent;}}
         content = strip_citation_markers(strip_jargon(block.content))
         path = content.get("path")
         width_px = block.layout.width
+        height_px = max(block.layout.height, 20)
+        # Root-cause fix for a real, confirmed defect: this method always
+        # inserted the picture at its full declared `width_px`, letting
+        # python-docx scale the height to match proportionally with no
+        # upper bound at all - a tall diagram (a vertical cycle/ring chain,
+        # say) could end up taller than one printable page. Word does not
+        # reflow a single inline picture across a page break the way text
+        # wraps; it prints the picture at whatever height it was inserted
+        # at, so an over-tall one visibly runs off the bottom of its page
+        # into the next - confirmed on a real generated course: a 5-node
+        # vertical chain diagram cut off mid-node at the page boundary,
+        # continuing onto an otherwise near-empty following page. Cap
+        # `height_px` at a safe fraction of one page's printable height
+        # (leaving room for the caption paragraph that follows on the same
+        # page) and shrink `width_px` by the identical factor so the
+        # aspect ratio - and therefore the picture itself - is never
+        # distorted, only ever made smaller.
+        max_height_px = CONTENT_HEIGHT * _IMAGE_MAX_PAGE_HEIGHT_FRACTION
+        if height_px > max_height_px:
+            shrink = max_height_px / height_px
+            width_px *= shrink
+            height_px *= shrink
         image_bytes: bytes | None = None
         if path and content.get("generated"):
-            image_bytes = await self._image_bytes_for(document.course_id, path, width_px, max(block.layout.height, 20))
+            image_bytes = await self._image_bytes_for(document.course_id, path, width_px, height_px)
         para = doc.add_paragraph()
         para.alignment = WD_ALIGN_PARAGRAPH.CENTER
         if image_bytes is None:

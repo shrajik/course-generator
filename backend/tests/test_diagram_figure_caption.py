@@ -1,18 +1,19 @@
-"""app.services.diagram_service._with_figure_caption - the "Fig. N: " prefix
-the new textbook-style ring/wheel diagrams (flow_chart/process/cycle/
-concept_map/conceptual) get on their own title, used both as the caption
-drawn above the diagram and (stripped of the prefix - see
-app.render.diagram_renderer._FIGURE_PREFIX_RE) as the ring's own center
-circle label."""
+"""app.services.diagram_service._with_figure_caption - a deliberate no-op.
+
+This used to prefix a ring/wheel diagram's own title with "Fig. {chapter
+number}: ". A real, confirmed client complaint on a live-generated course:
+three DIFFERENT ring/wheel diagrams in the same chapter all showed the
+identical "Fig. 1: ..." banner, conflicting with the actual, correct,
+auto-incrementing caption app.course.document.figure_numbering already
+draws below each image ("Figure 1.3", "Figure 1.10", ...). The function is
+kept (rather than deleted along with its call sites) purely so those call
+sites need no change; it must never mutate or re-prefix the title again.
+"""
 
 from __future__ import annotations
 
-import re
-
-from app.course.templates.registry import load_template
-from app.render.diagram_renderer import render_diagram_svg
 from app.schemas.blocks import BlockType
-from app.schemas.diagram import DiagramEdge, DiagramNode, DiagramSpec
+from app.schemas.diagram import DiagramNode, DiagramSpec
 from app.schemas.document import Block, BlockMeta
 from app.services.diagram_service import _with_figure_caption
 
@@ -25,15 +26,16 @@ def _spec(kind: str, title: str) -> DiagramSpec:
     return DiagramSpec(kind=kind, title=title, nodes=[DiagramNode(id="a", label="x")])
 
 
-def test_prefixes_a_ring_kind_title_with_the_chapter_number():
+def test_never_prefixes_a_ring_kind_title_with_a_figure_number():
     out = _with_figure_caption(_spec("flow_chart", "A procedure"), _block(3))
+    assert out.title == "A procedure"
+
+
+def test_leaves_an_already_prefixed_title_untouched():
+    """An old, already-generated course's stored spec may still carry the
+    prefix this function used to add - must not be touched further."""
+    out = _with_figure_caption(_spec("flow_chart", "Fig. 3: A procedure"), _block(3))
     assert out.title == "Fig. 3: A procedure"
-
-
-def test_is_idempotent_when_called_twice_on_the_same_spec():
-    once = _with_figure_caption(_spec("flow_chart", "A procedure"), _block(3))
-    twice = _with_figure_caption(once, _block(3))
-    assert twice.title == "Fig. 3: A procedure"
 
 
 def test_leaves_the_title_unchanged_when_chapter_number_is_unknown():
@@ -46,38 +48,25 @@ def test_leaves_the_title_unchanged_for_a_kind_the_ring_wheel_rendering_does_not
     assert out.title == "A tree"
 
 
-def test_a_blank_title_still_gets_a_figure_number():
+def test_a_blank_title_stays_blank():
     out = _with_figure_caption(_spec("concept_map", ""), _block(2))
-    assert out.title == "Fig. 2"
+    assert out.title == ""
 
 
-def test_covers_every_ring_or_wheel_kind():
+def test_covers_every_ring_or_wheel_kind_without_prefixing_any_of_them():
     for kind in ("flow_chart", "process", "cycle", "concept_map", "conceptual"):
         out = _with_figure_caption(_spec(kind, "Title"), _block(1))
-        assert out.title == "Fig. 1: Title", kind
+        assert out.title == "Title", kind
 
 
-def test_the_prefixed_caption_never_appears_twice_in_the_rendered_ring():
-    """A real, confirmed bug caught on a live-generated diagram: the ring's
-    own center circle used to repeat the EXACT SAME "Fig. N: ..." string
-    already drawn as the caption above the canvas - redundant and cramped.
-    render_diagram_svg's own dispatch strips that prefix (see
-    _FIGURE_PREFIX_RE) before reusing the title for the center circle."""
-    nodes = [DiagramNode(id=f"n{i}", label=f"Step {i}") for i in range(3)]
-    edges = [DiagramEdge(source="n0", target="n1"), DiagramEdge(source="n1", target="n2")]
-    prefixed = _with_figure_caption(
-        DiagramSpec(kind="flow_chart", title="Illustrate What is RAG", nodes=nodes, edges=edges), _block(1)
-    )
-    assert prefixed.title == "Fig. 1: Illustrate What is RAG"
-
-    svg_bytes, _w, _h = render_diagram_svg(prefixed, load_template("technical_v1").theme)
-    svg = svg_bytes.decode("utf-8")
-    # The SVG's own <title> metadata tag (screen-reader/tooltip text, not a
-    # visible element) and the one visible heading <text> above the canvas
-    # both legitimately carry the full "Fig. 1: ..." caption - what must
-    # NOT happen is a THIRD, visible repeat of it inside the ring's own
-    # center circle.
-    visible_text_elements = re.findall(r"<text\b[^>]*>.*?</text>", svg, flags=re.DOTALL)
-    visible_text = "".join(visible_text_elements)
-    assert visible_text.count("Fig. 1:") == 1
-    assert "Illustrate What is RAG" in visible_text  # the bare title still appears (the center circle)
+def test_two_diagrams_in_the_same_chapter_no_longer_collide_on_the_same_figure_label():
+    """The actual, confirmed client complaint: 'Fig. 1' restarting on
+    several different diagrams in the same chapter despite each one also
+    carrying a different, correctly-incrementing "Figure N.M" caption
+    drawn elsewhere (app.course.document.figure_numbering) - this function
+    must never be the source of that collision again."""
+    first = _with_figure_caption(_spec("flow_chart", "IAM decision flow"), _block(1))
+    second = _with_figure_caption(_spec("cycle", "AWS identity lifecycle"), _block(1))
+    assert first.title == "IAM decision flow"
+    assert second.title == "AWS identity lifecycle"
+    assert first.title != second.title

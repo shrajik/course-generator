@@ -79,6 +79,18 @@ Hard rules that override anything else:
   This governs the definition sentence itself, not the chapter's broader
   tone - it does not override an explicitly requested conversational/Q&A
   learning approach used elsewhere in the same chapter.
+- The FIRST time any abbreviation or acronym is used anywhere in this
+  content - including a course/chapter-level outcomes or objectives bullet,
+  not only body prose - spell out its full form with the short form in
+  parentheses immediately after, e.g. "multi-factor authentication (MFA)",
+  never a bare "MFA" with no expansion anywhere before it. A real, confirmed
+  client complaint on a beginner-level shipped course: its own "what you
+  will be able to do" outcome said "Configure MFA for an IAM principal"
+  with MFA never once expanded, even though the chapter body later defined
+  it correctly - the reader met the unexplained short form first. Every
+  standalone piece of AI-generated text (an outcomes list, a chapter, a
+  single section) must be correct and self-contained on this point by
+  itself; never assume a term was already expanded somewhere else.
 - Output valid JSON only, matching the requested schema. No prose outside the JSON.
 """
 
@@ -135,10 +147,34 @@ def _style_brief(course_input: CourseInput) -> str:
 
 
 def source_grounding_guidance(course_input: CourseInput) -> str:
-    """How to use the creator's uploaded documents. "" when there are none, so
-    prompts for a course without sources are byte-identical to before."""
+    """How to use the creator's uploaded documents.
+
+    Root-cause fix for a real, confirmed defect found by direct inspection
+    of a stored, genuinely AI-generated course with no uploaded sources:
+    sentences like "...aligns with the approved best-practice access flow
+    in." / "...as recommended in." / "...echoing the test-one-action
+    guidance from." - a dangling, incomplete citation-style clause with no
+    actual source to point at, left over from the model reaching for
+    textbook-style evidentiary phrasing ("as shown in [X]", "as recommended
+    in [Y]") it has no real [X]/[Y] to supply for THIS course. The sourced
+    branch below already tells the model exactly how to cite a real
+    passage; a course with none got no counterpart instruction at all,
+    leaving the model free to write the same citing HABIT with nothing to
+    attach it to. Returns a short, explicit "don't do that" instruction in
+    that case now, instead of "" (which used to make this call a no-op for
+    the no-sources case, with no other code depending on that non-change)."""
     if not course_input.source_ids:
-        return ""
+        return (
+            "This course has no uploaded source material and no cited research - every "
+            "fact comes from your own knowledge, stated plainly in your own voice. Never "
+            "write a sentence implying an external reference, citation or approved source "
+            "exists (\"as recommended in\", \"aligns with the approved pattern in\", \"as "
+            "reflected in\", \"echoing the guidance from\", or similar) - there is nothing "
+            "for such a phrase to point at here, and leaving one in produces an incomplete, "
+            "dangling sentence. State the point directly instead (e.g. \"this follows AWS's "
+            "own least-privilege guidance\" rather than \"this aligns with the approved "
+            "pattern in\")."
+        )
     return (
         "UPLOADED SOURCE MATERIAL:\n"
         "- The creator uploaded their own documents. Passages from them appear in each "
@@ -573,6 +609,21 @@ Rules:
   it names, shift the level it describes), then fit the result back into a
   connected, properly-leveled table of contents. Do not ignore it or
   substitute your own general critique for it.
+- If the USER REQUEST states (or implies, e.g. "short", "quick", "in-depth")
+  a target length in pages or a target reading/study duration, treat that as
+  a structural sizing requirement, not just a tone note. The app estimates
+  length from the structure you propose as: pages = (number of chapters x 3)
+  + (number of direct sections, counting only each chapter's immediate
+  children, x 3); hours = round(pages / 15). Work backwards from the
+  learner's target through this exact formula to a target chapter count and
+  a target direct-section count, then size `suggested_toc` to land on (or
+  very close to) that target - add/remove/split/merge chapters and sections
+  as needed, the same way you already do for an explicit TARGET CHAPTER
+  COUNT below, overriding that count if the two conflict (the learner's
+  stated page/duration target wins). State the resulting approximate
+  chapter/section count and the page/hour figures this formula gives for
+  your `suggested_toc` in `reasoning`, so the learner can see you targeted
+  what they asked for.
 """
 
 _TOC_LEVEL_NAMES = {1: "Chapter", 2: "Section", 3: "Subsection", 4: "Topic"}
@@ -757,9 +808,30 @@ How to produce blocks:
   the French Revolution", "Fundamental Concepts and Scale".
 - Use only the allowed block types. Set `section_key` on every block to the
   template section it belongs to.
-- Include every REQUIRED template section. Include optional sections only when
-  they genuinely help this specific chapter - do not force every block type into
-  every chapter.
+- Every core definition, concept explanation and diagram in this chapter is
+  written ONCE, in the single section where it is first needed, and every
+  later section in this SAME chapter only REFERENCES it by name from then on
+  - it never re-explains or re-diagrams it, even in different words. A real,
+  confirmed client complaint on a shipped course: with CHAPTER SECTIONS
+  listed below like "IAM Building Blocks", "IAM Users and Groups", and
+  later sections all independently re-defined "identity", "policy", "role"
+  and "resource" from scratch, and three near-identical end-to-end access-
+  flow diagrams appeared across three different sections - a reviewer
+  listed this as the single biggest defect in the whole chapter, naming
+  specific page clusters where the same material repeated. Before writing,
+  decide WHICH section genuinely owns each term/diagram/concept this
+  chapter's own outline needs (usually its earliest, most foundational
+  section), write it there in full, and treat every other section as
+  building on it - adding a new angle, a new example, a new consequence -
+  never repeating the definition or redrawing the same relationship. A
+  section that needs a term defined earlier should use it directly ("as
+  defined above", or just the term itself, trusting the reader remembers
+  it from a few paragraphs back) rather than restating its definition.
+  This applies with equal force to diagrams: never draw two diagrams in the
+  same chapter that show substantially the same relationship between the
+  same handful of concepts just because two different sections both touch
+  on it - that relationship gets exactly one diagram, placed in whichever
+  section first needs it.
 - If a NESTED CHAPTER OUTLINE appears below (the learner built a 3/4-Level
   table of contents for this chapter), it OVERRIDES the default section
   order: your `heading` blocks must use those EXACT titles, in that exact

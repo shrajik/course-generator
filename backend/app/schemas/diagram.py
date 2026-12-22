@@ -798,9 +798,10 @@ class DiagramNode(BaseModel):
     # Which shape this node draws as - meaning is kind-specific, ignored by
     # every kind that doesn't mention it below:
     # data_flow_diagram: "" (default) = process (rounded box), "entity" =
-    #   external entity (sharp-cornered box), "store" = data store (open-
-    #   ended box, top/bottom border only - the standard DFD notation for
-    #   each).
+    #   external entity (sharp-cornered box), "store" = data store - a
+    #   plain, fully-bordered rectangle like "entity", told apart only by
+    #   its own colour (see diagram_renderer._node_block's own docstring
+    #   on why it is no longer drawn as an open-ended box).
     # er_diagram: "" (default) = entity (sharp-cornered box), "relationship"
     #   = a relationship between two entities (diamond), "attribute" = a
     #   single field belonging to one entity or relationship (oval) - see

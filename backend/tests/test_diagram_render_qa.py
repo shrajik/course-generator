@@ -212,6 +212,102 @@ def test_two_edges_merely_touching_at_a_shared_endpoint_are_clean():
     assert not any(i.kind == "shared_edge_segment" for i in issues)
 
 
+def test_several_different_edges_crossing_in_open_space_are_caught():
+    """Client-reported: a dense, multi-decision flowchart (an IAM access
+    flow with several long back-edges) read as "too many crossing arrows"
+    - every other edge-based check only caught an edge through a NODE or
+    two edges sharing the SAME line, never two edges crossing each other
+    perpendicularly in open space, which is exactly this defect. Two
+    SEPARATE vertical edges both cross the one horizontal edge, for 2
+    crossings total - see `_MIN_CROSSINGS_TO_FLAG`'s own comment on why a
+    single incidental crossing (this renderer's own existing lane/merge
+    routing can legitimately need exactly one, confirmed by real
+    standard-flowchart fixtures elsewhere in this file) is never enough
+    on its own; this is the "too many" case it actually exists to catch."""
+    body = (
+        '<line x1="500" y1="50" x2="500" y2="600"/>'
+        '<line x1="650" y1="50" x2="650" y2="600"/>'
+        '<line x1="200" y1="300" x2="800" y2="300"/>'
+    )
+    issues = validate_rendered_svg(_svg(width=900, height=700, body=body), kind="flow_chart")
+    assert sum(1 for i in issues if i.kind == "edges_cross") == 2
+
+
+def test_a_single_incidental_crossing_is_tolerated():
+    """A lone crossing, in an otherwise ordinary diagram, is a real, known
+    trade-off of this renderer's own existing lane/converging-connector
+    routing (pinned by real standard-flowchart fixtures elsewhere in this
+    file) - not the "too many crossing arrows" defect this check exists
+    to catch. Only 2+ crossings are ever reported."""
+    body = '<line x1="500" y1="50" x2="500" y2="600"/>' '<line x1="200" y1="300" x2="800" y2="300"/>'
+    issues = validate_rendered_svg(_svg(width=900, height=700, body=body), kind="flow_chart")
+    assert not any(i.kind == "edges_cross" for i in issues)
+
+
+def test_two_edges_meeting_at_a_shared_node_are_not_a_crossing():
+    """A vertical edge landing exactly where a horizontal edge also ends
+    (an ordinary elbow/junction at a shared node) must never be flagged -
+    only a crossing genuinely out in open space is a real defect."""
+    body = (
+        '<line x1="500" y1="50" x2="500" y2="300"/>'
+        '<line x1="200" y1="300" x2="500" y2="300"/>'
+        '<line x1="650" y1="50" x2="650" y2="300"/>'
+        '<line x1="500" y1="300" x2="650" y2="300"/>'
+    )
+    issues = validate_rendered_svg(_svg(width=900, height=400, body=body), kind="flow_chart")
+    assert not any(i.kind == "edges_cross" for i in issues)
+
+
+def test_four_or_more_standard_flowchart_side_rails_are_flagged_as_cluttered():
+    """Complexity safeguard: `_layout_standard_flowchart`'s own rail-overlap
+    sweep (`placed_rails`) means a dense procedure's several non-
+    consecutive branches/loop-backs never actually CROSS each other - but
+    enough of them stacked out past the main column still reads as
+    cluttered on its own. That layout writes an invisible
+    `data-side-rail-count` marker with its own real count (see its own
+    comment) rather than this check re-deriving it from path shapes, since
+    the layout's own arrow-marker id varies per theme colour and can't be
+    matched back reliably from the rendered SVG alone."""
+    body = '<g data-side-rail-count="4" style="display:none"/>'
+    issues = validate_rendered_svg(_svg(body=body), kind="flow_chart")
+    assert sum(1 for i in issues if i.kind == "excessive_side_rail_count") == 1
+
+
+def test_three_standard_flowchart_side_rails_are_not_flagged():
+    """Below `_MIN_SIDE_RAILS_TO_FLAG`'s own floor, a couple of ordinary
+    loop-backs/skips is completely normal procedure structure, never a
+    defect - only "too many" is ever reported, same floor-before-reporting
+    convention `_MIN_CROSSINGS_TO_FLAG` already uses for crossings."""
+    body = '<g data-side-rail-count="3" style="display:none"/>'
+    issues = validate_rendered_svg(_svg(body=body), kind="flow_chart")
+    assert not any(i.kind == "excessive_side_rail_count" for i in issues)
+
+
+def test_side_rail_count_is_never_read_for_a_kind_that_never_writes_it():
+    """The `data-side-rail-count` marker is only ever written by
+    `_layout_standard_flowchart` (flow_chart/process) - a different kind's
+    SVG could never genuinely carry it, but this pins that the check is
+    gated by `kind` rather than scanning unconditionally regardless."""
+    body = '<g data-side-rail-count="9" style="display:none"/>'
+    issues = validate_rendered_svg(_svg(body=body), kind="hierarchy")
+    assert not any(i.kind == "excessive_side_rail_count" for i in issues)
+
+
+def test_crossing_check_is_gated_to_dag_shaped_kinds():
+    """network_mesh/er_diagram/class_diagram can have crossings that are a
+    necessary consequence of their own real content (every node genuinely
+    relates to several others) - forcing a low-crossings bar there would
+    produce an endless, unfixable repair loop, so the check is gated to
+    the DAG/tree-shaped kinds the client's own report was about."""
+    body = (
+        '<line x1="500" y1="50" x2="500" y2="600"/>'
+        '<line x1="650" y1="50" x2="650" y2="600"/>'
+        '<line x1="200" y1="300" x2="800" y2="300"/>'
+    )
+    issues = validate_rendered_svg(_svg(width=900, height=700, body=body), kind="network_mesh")
+    assert not any(i.kind == "edges_cross" for i in issues)
+
+
 def test_an_edge_hugging_an_unrelated_nodes_border_is_caught():
     """An edge segment running directly ALONG an unrelated node's border -
     distinct from `edge_crosses_node` (passing through the INTERIOR): this
@@ -1096,8 +1192,10 @@ async def test_a_real_unreadable_wide_hierarchy_triggers_repair_and_recovers(ser
         "course_real_collision_recovers", block.content["path"]
     ).read_text(encoding="utf-8")
     assert validate_rendered_svg(svg_text.encode("utf-8")) == []
-    assert "Beginner Tracks" in svg_text  # the recovered (narrow) spec is what actually shipped
-    assert "Course Catalog" in svg_text
+    # the recovered (narrow) spec is what actually shipped - cased as
+    # Sentence case (app.course.text_case), applied to every shipped spec
+    assert "Beginner tracks" in svg_text
+    assert "Course catalog" in svg_text
 
 
 async def test_a_persistently_unreadable_hierarchy_ships_flagged_after_the_bounded_retry(service, monkeypatch):

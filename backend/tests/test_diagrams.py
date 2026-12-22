@@ -1179,28 +1179,27 @@ def test_standard_flowchart_straight_edge_branch_badge_sits_beside_its_own_line_
 
 
 def test_standard_flowchart_two_branch_badges_off_the_same_node_dont_crowd_each_other():
-    """Real, confirmed crowding bug: a decision with 3+ outgoing side-
-    connector branches (e.g. "Excellent"/"Fair"/"Poor" off one credit-tier
-    review node) gives each branch's own exit stub some vertical
-    separation already (`_right_edge_y_offset`), but that separation (24px)
-    was tuned only for the connector LINES' own landing points, not for
-    the much taller badge shapes now drawn beside them - two badges off
-    the same node ended up overlapping each other even though their own
-    stub points didn't. Pins that two such badges never vertically
-    overlap."""
+    """Real, confirmed crowding bug: a decision with 2+ outgoing side-
+    connector branches (e.g. "Excellent"/"Poor" off one credit-tier review
+    node) gives each branch's own exit stub some vertical separation
+    already (`_right_edge_y_offset`), but that separation (24px) was tuned
+    only for the connector LINES' own landing points, not for the much
+    taller badge shapes now drawn beside them - two badges off the same
+    node ended up overlapping each other even though their own stub points
+    didn't. Pins that two such badges never vertically overlap. Exactly 2
+    branches - the max `_layout_standard_flowchart` can represent at all
+    (3+ forces "tree" instead, via `flow_chart_requires_tree_style`)."""
     from app.render.diagram_renderer import _flow_chart_style
 
     nodes = [
         DiagramNode(id="start", label="Receive application"),
         DiagramNode(id="review", label="Review credit score tier"),
         DiagramNode(id="approve_full", label="Approve full loan amount"),
-        DiagramNode(id="approve_partial", label="Approve partial loan amount"),
         DiagramNode(id="reject", label="Reject application"),
     ]
     edges = [
         DiagramEdge(source="start", target="review"),
         DiagramEdge(source="review", target="approve_full", label="Excellent"),
-        DiagramEdge(source="review", target="approve_partial", label="Fair"),
         DiagramEdge(source="review", target="reject", label="Poor"),
         DiagramEdge(source="approve_full", target="reject"),
     ]
@@ -1221,7 +1220,7 @@ def test_standard_flowchart_two_branch_badges_off_the_same_node_dont_crowd_each_
     # Every badge pill's own vertical span, ordered top to bottom.
     rects = re.findall(r'<rect x="[-\d.]+" y="([-\d.]+)" width="[\d.]+" height="(2[0-9](?:\.\d)?|[3-5]\d(?:\.\d)?)" rx="11\.0"', text)
     spans = sorted((float(y), float(y) + float(h)) for y, h in rects)
-    assert len(spans) >= 3, f"expected at least 3 branch badges, found {len(spans)}"
+    assert len(spans) >= 2, f"expected at least 2 branch badges, found {len(spans)}"
     # Not just "don't overlap" - a 1-2px sliver of daylight still reads as
     # crowded/touching on screen (the actual complaint); require a real gap.
     for (_top_a, bottom_a), (top_b, _bottom_b) in zip(spans, spans[1:]):
@@ -1243,17 +1242,20 @@ def test_standard_flowchart_side_connector_off_a_decision_diamond_genuinely_touc
     real boundary, not past it."""
     from app.render.diagram_renderer import _flow_chart_style, _draw_diamond  # noqa: F401 (import confirms availability)
 
+    # Exactly 2 branches off "review" - the max `_layout_standard_flowchart`
+    # can represent at all (3+ forces "tree" instead, via
+    # `flow_chart_requires_tree_style` - see that function's own docstring
+    # for the root-cause bug this guards against), and plenty to exercise
+    # `_right_edge_y_offset`'s own "2+ branches" trigger this test targets.
     nodes = [
         DiagramNode(id="start", label="Receive application"),
         DiagramNode(id="review", label="Review credit score tier"),
         DiagramNode(id="approve_full", label="Approve full loan amount"),
-        DiagramNode(id="approve_partial", label="Approve partial loan amount"),
         DiagramNode(id="reject", label="Reject application"),
     ]
     edges = [
         DiagramEdge(source="start", target="review"),
         DiagramEdge(source="review", target="approve_full", label="Excellent"),
-        DiagramEdge(source="review", target="approve_partial", label="Fair"),
         DiagramEdge(source="review", target="reject", label="Poor"),
         DiagramEdge(source="approve_full", target="reject"),
     ]
@@ -1294,7 +1296,12 @@ def test_standard_flowchart_side_connector_off_a_decision_diamond_genuinely_touc
     # real colour, never "none"), every real connector segment in this
     # codebase draws with fill="none".
     paths = re.findall(r'<path d="M([-\d.]+),([-\d.]+) L([-\d.]+),([-\d.]+)" fill="none"', text)
-    assert len(paths) >= 2, f"expected at least 2 side connector lead-ins off the diamond, found {len(paths)}"
+    # "standard" style only ever gives ONE branch of a decision its own side
+    # connector (the other is the spine/centre branch - see
+    # `flow_chart_requires_tree_style`'s own docstring: a decision needing
+    # 2+ genuine side connectors off one diamond is exactly what forces
+    # "tree" instead, since only that style can draw it).
+    assert len(paths) >= 1, f"expected at least 1 side connector lead-in off the diamond, found {len(paths)}"
     for x1_s, y1_s, _rail_x_s, _rail_y_s in paths:
         x1, y1 = float(x1_s), float(y1_s)
         if abs(y1 - cy) < 1.0:
@@ -1686,6 +1693,88 @@ def test_flow_chart_tree_style_both_branches_merge_into_one_arrow_at_reconvergen
     # arrows converging on "Done".
     arrow_landings = re.findall(r'marker-end="url\(#diagram-arrow[^)]*\)"', text)
     assert len(arrow_landings) == 4
+
+
+def test_a_three_way_decision_always_renders_via_tree_style_never_standard():
+    """Root-cause regression for a real, confirmed client complaint
+    ("bahut saare confusing arrows" - a WhatsApp-pasted example of a
+    3-way age-bracket decision: "0 to 17" / "18 to 64" / "65 plus", each
+    doing its own thing then rejoining). `_layout_standard_flowchart`'s own
+    decision handling only ever looks at the first 2 outgoing edges
+    (`out_edges.get(nid, [])[:2]`) - silently dropping a 3rd+ branch to the
+    generic far-margin-lane routing, which is what produces the long,
+    criss-crossing arrows. Only `_layout_flow_chart_tree` can draw a
+    genuine 3-way branch correctly, so `flow_chart_requires_tree_style`
+    must force "tree" regardless of what the usual title/label hash lottery
+    (`_flow_chart_style`'s own `_FLOW_CHART_BRANCHING_STYLES` pick) would
+    otherwise have chosen - checked here by probing every one of 300
+    different titles (so some would otherwise have hashed to "standard")
+    and confirming every single one still resolves to "tree"."""
+    from app.render.diagram_renderer import (
+        _flow_chart_style,
+        flow_chart_allow_standard_only,
+        flow_chart_requires_tree_style,
+    )
+
+    nodes = [
+        DiagramNode(id="age", label="Age bracket?"),
+        DiagramNode(id="minor", label="Can't vote yet"),
+        DiagramNode(id="adult", label="In working years"),
+        DiagramNode(id="senior", label="Should be retired"),
+    ]
+    edges = [
+        DiagramEdge(source="age", target="minor", label="0 to 17"),
+        DiagramEdge(source="age", target="adult", label="18 to 64"),
+        DiagramEdge(source="age", target="senior", label="65 plus"),
+    ]
+    allow_standard = flow_chart_allow_standard_only(nodes, edges)
+    requires_tree = flow_chart_requires_tree_style(nodes, edges)
+    assert requires_tree  # a genuine 3-way out-degree must trip the detector
+
+    seen_styles = set()
+    for i in range(300):
+        key = f"Three way probe {i}" + "|" + "|".join(n.label for n in nodes)
+        style = _flow_chart_style(key, allow_standard_only=allow_standard, requires_tree=requires_tree)
+        seen_styles.add(style)
+    assert seen_styles == {"tree"}  # never "standard", regardless of hash
+
+
+def test_a_three_way_decision_renders_with_no_crossing_and_no_truncated_branch():
+    """Same shape as the pasted client example, rendered end to end.
+    Empirically confirmed (by calling `_layout_standard_flowchart` on this
+    exact spec directly, bypassing the style-selection fix below): the
+    LIVE "standard" implementation genuinely mishandles a 3-way branch -
+    5 `edges_cross` issues, 2 `out_of_canvas` points, and the first
+    branch's own label missing from the output entirely (silently dropped,
+    not merely misplaced). All 3 branches must appear here (proving none
+    was dropped) and the render must be free of every `validate_rendered_
+    svg` issue - the actual, user-visible fix for "bahut saare confusing
+    arrows"."""
+    from app.render.diagram_renderer import flow_chart_allow_standard_only, flow_chart_requires_tree_style
+
+    nodes = [
+        DiagramNode(id="age", label="Age bracket?"),
+        DiagramNode(id="minor", label="Can't vote yet"),
+        DiagramNode(id="adult", label="In working years"),
+        DiagramNode(id="senior", label="Should be retired"),
+        DiagramNode(id="done", label="Continue", role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="age", target="minor", label="0 to 17"),
+        DiagramEdge(source="age", target="adult", label="18 to 64"),
+        DiagramEdge(source="age", target="senior", label="65 plus"),
+        DiagramEdge(source="minor", target="done"),
+        DiagramEdge(source="adult", target="done"),
+        DiagramEdge(source="senior", target="done"),
+    ]
+    assert flow_chart_requires_tree_style(nodes, edges)
+    spec = DiagramSpec(kind="flow_chart", title="Age bracket routing", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    assert "Can't vote yet" in text
+    assert "In working years" in text
+    assert "Should be retired" in text
 
 
 def test_flow_chart_tree_style_a_source_with_a_plain_and_a_converging_child_has_one_trunk():
@@ -3199,11 +3288,18 @@ async def test_replace_image_on_a_diagram_feeds_its_existing_spec_back_in_as_cor
         spec=original_spec.model_dump(mode="json"),
     )
 
+    expected_outline = diagram_outline(original_spec)
     captured: dict = {}
 
     async def fake_request_spec(self, **kwargs):
         captured.update(kwargs)
-        return original_spec
+        # A copy, not the live object: the real pipeline normalises the
+        # casing of whatever spec it is about to ship (app.services.
+        # diagram_label_casing), same as it already applies icon
+        # consistency in place - this test is about what existing_outline
+        # was fed as, not about that shared object staying untouched
+        # afterward.
+        return original_spec.model_copy(deep=True)
 
     monkeypatch.setattr(DiagramService, "_request_spec", fake_request_spec)
 
@@ -3212,7 +3308,7 @@ async def test_replace_image_on_a_diagram_feeds_its_existing_spec_back_in_as_cor
     )
 
     assert ok is True
-    assert captured.get("existing_outline") == diagram_outline(original_spec)
+    assert captured.get("existing_outline") == expected_outline
 
 
 async def test_a_same_kind_correction_pins_and_trims_even_the_first_call(service, monkeypatch):
@@ -4195,6 +4291,22 @@ def test_diagram_system_prompt_requires_an_honest_complexity_estimate():
     from app.services.diagram_service import DIAGRAM_SYSTEM
 
     assert "complexity_estimate" in DIAGRAM_SYSTEM
+
+
+def test_diagram_system_prompt_routes_bad_vs_good_practices_to_balance_comparison():
+    """Client-reported, confirmed against a real generated course: "Bad
+    practices vs Good practices" content was rendered as a tangled
+    concept-map/network of policy-to-user-to-resource nodes instead of the
+    simple two-column comparison the client asked for - balance_comparison
+    already existed and already handled "cost vs. value"/"pros vs. cons",
+    but had no explicit example covering this exact, very common phrasing,
+    and no instruction to fold relational detail into a row's own text
+    instead of drawing it as separate connected nodes."""
+    from app.services.diagram_service import DIAGRAM_SYSTEM
+
+    normalised = " ".join(DIAGRAM_SYSTEM.lower().split())
+    assert "bad practices vs. good practices" in normalised
+    assert "fold any such relationship into that row's own" in normalised
 
 
 def test_usability_gap_feedback_is_none_when_the_spec_is_already_usable():
@@ -7396,7 +7508,9 @@ async def test_diagram_service_retries_once_when_hint_is_ignored(service):
     # its own docstring on the root-cause fix this closed).
     rendered = svg_path.read_text(encoding="utf-8")
     assert "Subject" in rendered and "Component" in rendered
-    assert "acts on" in rendered
+    # Sentence case (app.course.text_case) capitalizes an edge label's own
+    # first word too, same as any other short label.
+    assert "Acts on" in rendered
 
 
 async def test_diagram_service_still_produces_a_diagram_after_a_persistent_mismatch(service):

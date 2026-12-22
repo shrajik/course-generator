@@ -37,6 +37,21 @@ def test_toc_system_always_demands_connectivity_between_chapters():
     assert "disconnected" in TOC_SYSTEM
 
 
+def test_toc_system_teaches_the_apps_own_page_hour_formula():
+    """Client bug: a custom instruction asking for a specific page count or
+    study duration (e.g. "20 pages and 20 minutes") was ignored - the AI had
+    no idea how the app turns a TOC's shape into the page/hour figures shown
+    on screen, so it never resized the structure to hit the ask. The AI must
+    be taught the exact same formula frontend/src/lib/utils/estimate.ts uses
+    (pages = chapters*3 + direct-sections*3, hours = pages/15) so it can work
+    backwards from a stated target to a target chapter/section count."""
+    lowered = TOC_SYSTEM.lower()
+    assert "target length in pages" in lowered or "target reading/study duration" in lowered
+    assert "x 3" in TOC_SYSTEM or "* 3" in TOC_SYSTEM
+    assert "pages / 15" in lowered or "pages/15" in lowered
+    assert "overriding that count" in lowered
+
+
 def test_chapter_count_is_rejected_outside_the_sane_range():
     with pytest.raises(ValueError):
         ImproveTocRequest(course_title="X", toc=[], template="technical", chapter_count=0)

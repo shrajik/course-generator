@@ -457,6 +457,60 @@ def test_an_html_based_concept_experience_image_renders_a_real_picture_not_the_p
     assert has_picture, "an html-based concept_experience visual must render as a real picture"
 
 
+def test_a_diagram_taller_than_one_page_is_shrunk_to_fit_it():
+    """Root-cause regression for a real, confirmed defect on a shipped
+    course: a vertical cycle/chain diagram's `block.layout.height` was far
+    taller than one page's printable height, and `_add_image_block` used
+    to insert it at its full declared width with no height cap at all -
+    python-docx then derived a proportional height taller than the page,
+    and Word visibly cut the picture off at the page boundary, continuing
+    it onto the next, near-empty page. Must now shrink both dimensions by
+    the same factor so the picture always fits within one page."""
+    import tempfile
+    from pathlib import Path
+
+    from app.schemas.document import CONTENT_HEIGHT
+    from app.services.docx_service import PX_TO_EMU, _IMAGE_MAX_PAGE_HEIGHT_FRACTION
+
+    template = load_template("technical_v1")
+    # Native 400x3000 - far taller than CONTENT_HEIGHT - with the same
+    # aspect ratio as the block's own declared layout box below.
+    svg_markup = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="3000" '
+        'viewBox="0 0 400 3000"><rect width="400" height="3000" fill="#eee"/></svg>'
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        svg_path = Path(tmp_dir) / "diagram.svg"
+        svg_path.write_text(svg_markup, encoding="utf-8")
+        service = DocxService()
+        service.storage.asset_abs_path = lambda course_id, relative: svg_path  # type: ignore[method-assign]
+
+        block = Block(
+            type=BlockType.IMAGE,
+            content={"path": "assets/image_001.svg", "generated": True},
+            style=template.style_for(BlockType.IMAGE),
+            layout=BlockLayout(x=64.0, y=72.0, width=400.0, height=3000.0),
+        )
+        document = CourseDocument(
+            document_id="doc_docx", course_id="crs_docx", course_title="DOCX Test",
+            template_id="technical_v1",
+            pages=[Page(id="page_1", page_number=1, kind="content", blocks=[block])],
+        )
+        data = _run(service.export_docx(document))
+
+    from docx import Document
+
+    doc = Document(BytesIO(data))
+    assert len(doc.inline_shapes) >= 1
+    inserted_width_px = doc.inline_shapes[0].width / PX_TO_EMU
+    inserted_height_px = doc.inline_shapes[0].height / PX_TO_EMU
+
+    max_height_px = CONTENT_HEIGHT * _IMAGE_MAX_PAGE_HEIGHT_FRACTION
+    assert inserted_height_px <= max_height_px + 2
+    expected_width_px = 400.0 * (max_height_px / 3000.0)
+    assert abs(inserted_width_px - expected_width_px) <= 2
+
+
 def test_section_intro_image_and_its_paragraph_can_never_overlap():
     """Root-cause difference from pptx_service.py's own fix: a
     section_intro image and the paragraph right after it share the SAME

@@ -23,6 +23,8 @@ from app.schemas.course import (
 )
 from app.services.memory_service import MemoryService, get_memory_service
 from app.services.openai_service import AIClient, get_ai_client
+from app.services.toc_draft_cache import get_cached as get_cached_toc_draft
+from app.services.toc_draft_cache import save as save_toc_draft
 
 log = get_logger(__name__)
 
@@ -215,6 +217,19 @@ class PlannerAgent:
 
     # --- TOC improvement --------------------------------------------------
     async def improve_toc(self, request: ImproveTocRequest) -> ImproveTocResponse:
+        # Client bug: generating a TOC again from the exact same input (e.g.
+        # "go back", change nothing, generate again) came back different
+        # every time - the underlying reasoning model exposes no temperature/
+        # seed control to make one call deterministic (see
+        # app.services.toc_draft_cache's own docstring). Cached by the exact
+        # request content: the same input is the same TOC, every time; any
+        # real change to the request (title, toc, dos/donts, chapter_count,
+        # toc_level, user_instruction) is a different cache entry and gets
+        # its own fresh AI call.
+        cached = get_cached_toc_draft(request, settings=self.settings)
+        if cached is not None:
+            return cached
+
         template = load_template(request.template)
         response = await self.ai.structured(
             schema=ImproveTocResponse,
@@ -230,4 +245,5 @@ class PlannerAgent:
             response.reasoning = (
                 response.reasoning or "No improvements proposed; original order retained."
             )
+        save_toc_draft(request, response, settings=self.settings)
         return response

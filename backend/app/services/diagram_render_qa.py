@@ -719,6 +719,119 @@ _SHARED_SEGMENT_MIN_OVERLAP = 28.0
 _COLLINEAR_TOLERANCE = 1.0
 
 
+# How close a crossing point must sit to either involved segment's own
+# endpoint to read as that edge's legitimate elbow/landing at a shared
+# node, rather than an actual crossing out in open space.
+_CROSSING_ENDPOINT_TOLERANCE = 6.0
+
+# A single crossing, in an otherwise ordinary diagram, is a real, confirmed,
+# ACCEPTED trade-off of this renderer's existing lane/merge routing - a
+# converging connector (e.g. two different branches both merging back into
+# one later node) or a decision's own side-lane routing can legitimately
+# need to cross exactly one other connector once in a while (this exact
+# shape is pinned by test_diagrams.py's own standard-flowchart/decision-
+# merge fixtures, all clean before this check existed). What the client
+# actually reported, and this check exists to catch, is a diagram so dense
+# it reads as "too many crossing arrows" - a COUNT problem, not a "zero
+# tolerance" one. Below this floor, nothing is reported at all.
+_MIN_CROSSINGS_TO_FLAG = 2
+
+
+def edge_crossing_issues(root: ET.Element) -> list[RenderQAIssue]:
+    """Two DIFFERENT edges' lines crossing each other in open space - a
+    real, confirmed gap: every other edge-based check in this module
+    already catches an edge running THROUGH A NODE (edge_crosses_node) or
+    two edges running ALONG the same line (shared_segment_issues above),
+    but nothing ever checked two edges crossing PERPENDICULARLY - exactly
+    what a reader sees as "too many crossing arrows" once a flowchart-
+    style diagram grows past a handful of nodes (a real client-reported
+    case: a multi-decision IAM access-flow diagram with several long
+    back-edges, e.g. one looping all the way down to an "Audit" node past
+    several others, crossed half the diagram and nothing flagged it).
+
+    This renderer only ever draws orthogonal (horizontal/vertical)
+    segments (see shared_segment_issues' own docstring) - never a
+    diagonal - so a crossing is simply a vertical segment from one edge
+    and a horizontal segment from a DIFFERENT edge whose lines intersect
+    strictly inside both segments' own span. Excluded near either
+    segment's own endpoint (see `_CROSSING_ENDPOINT_TOLERANCE`): that is
+    an ordinary elbow, or two edges legitimately meeting at a shared
+    node, never a crossing out in open space.
+
+    Deliberately NOT called for every diagram kind (see this function's
+    one caller in `validate_rendered_svg`) - a network/mesh/ER/class kind
+    can have crossings that are a structurally necessary consequence of
+    its own real content (every node genuinely relates to several
+    others), not a layout defect; forcing a "0 crossings" bar on those
+    would just produce an endless, unfixable repair loop. Gated instead
+    to the DAG/tree-shaped kinds the client's own report was about, where
+    a clean, crossing-free layout is always achievable."""
+    edges = _edge_segments(root)
+    verticals: list[tuple[int, float, float, float]] = []
+    horizontals: list[tuple[int, float, float, float]] = []
+    for idx, points in enumerate(edges):
+        for p0, p1 in zip(points, points[1:]):
+            if abs(p0[0] - p1[0]) < 0.5 and abs(p0[1] - p1[1]) >= 0.5:
+                verticals.append((idx, p0[0], min(p0[1], p1[1]), max(p0[1], p1[1])))
+            elif abs(p0[1] - p1[1]) < 0.5 and abs(p0[0] - p1[0]) >= 0.5:
+                horizontals.append((idx, p0[1], min(p0[0], p1[0]), max(p0[0], p1[0])))
+    issues: list[RenderQAIssue] = []
+    for idx_v, x, y0, y1 in verticals:
+        for idx_h, y, x0, x1 in horizontals:
+            if idx_v == idx_h:
+                continue
+            if not (x0 + _CROSSING_ENDPOINT_TOLERANCE < x < x1 - _CROSSING_ENDPOINT_TOLERANCE):
+                continue
+            if not (y0 + _CROSSING_ENDPOINT_TOLERANCE < y < y1 - _CROSSING_ENDPOINT_TOLERANCE):
+                continue
+            issues.append(RenderQAIssue(
+                "edges_cross",
+                f"edge {idx_v}'s vertical run (x={x:.1f}) crosses edge {idx_h}'s "
+                f"horizontal run (y={y:.1f}) at ({x:.1f}, {y:.1f})",
+            ))
+    return issues if len(issues) >= _MIN_CROSSINGS_TO_FLAG else []
+
+
+# Complexity safeguard, not a crossing check: `_layout_standard_flowchart`'s
+# own `placed_rails` sweep already pushes an overlapping side rail further
+# right rather than letting it cross an earlier one, so a dense "standard"
+# flow_chart never actually produces real crossings - but enough
+# simultaneous rails still reads as a cluttered, hard-to-follow diagram
+# (several long detours all stacked out past the main column) even with
+# zero crossings. Below this floor, a couple of ordinary loop-backs/skips
+# is completely normal and never flagged.
+_MIN_SIDE_RAILS_TO_FLAG = 4
+
+
+def excessive_side_rail_issues(root: ET.Element) -> list[RenderQAIssue]:
+    """A "standard"-style flow_chart/process needing 4+ simultaneous side
+    rails for its own non-consecutive edges (a decision's extra branches,
+    loop-backs, skip-aheads) - real, confirmed complaint: a long procedure
+    with several such detours reads as visually busy even though
+    `_layout_standard_flowchart`'s own rail-overlap sweep means none of
+    them actually cross. Reads the invisible `data-side-rail-count` marker
+    that layout writes (see its own comment) rather than re-deriving the
+    count from path shapes - this layout's own arrow-marker id varies per
+    theme colour, so no fixed string/shape could be matched back reliably
+    from the rendered SVG alone."""
+    for el in root.iter():
+        count_attr = el.get("data-side-rail-count")
+        if count_attr is None:
+            continue
+        try:
+            count = int(count_attr)
+        except ValueError:
+            continue
+        if count >= _MIN_SIDE_RAILS_TO_FLAG:
+            return [RenderQAIssue(
+                "excessive_side_rail_count",
+                f"{count} side-rail connectors in one standard-style flow_chart - "
+                "none cross, but this many non-consecutive branches/loop-backs "
+                "reads as cluttered; simplify or split the procedure instead.",
+            )]
+    return []
+
+
 def shared_segment_issues(root: ET.Element) -> list[RenderQAIssue]:
     """Two DIFFERENT edges must never run along the same line for any real
     stretch - a reader can't tell which arrow is which where they overlap
@@ -986,6 +1099,9 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
       `occupancy_issues`),
     - two different edges running along the same segment (see
       `shared_segment_issues`),
+    - two different edges crossing each other in open space, for the
+      DAG/tree-shaped kinds where that's always avoidable (see
+      `edge_crossing_issues`),
     - an edge's own relationship-label pill sitting on top of a node circle
       or box it isn't naming (see `label_overlaps_node_issues`),
     - an edge running collinear with an unrelated node's border (see
@@ -1227,6 +1343,21 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         *text_overflow_issues(root),
         *ellipsis_truncation_issues(root),
         *readability_issues(canvas_w, base_font_size=label_base_size),
+        # See edge_crossing_issues' own docstring for why this is gated to
+        # the DAG/tree-shaped kinds the client's report was about, rather
+        # than every kind: network_mesh/er_diagram/class_diagram can have
+        # a crossing that's a necessary consequence of their own real
+        # content, not a fixable layout defect.
+        *(
+            edge_crossing_issues(root)
+            if kind in (*_STANDARD_FLOWCHART_KINDS, "data_flow_diagram", "org_chart")
+            else []
+        ),
+        # Only `_layout_standard_flowchart` (flow_chart/process) ever
+        # writes the `data-side-rail-count` marker this reads - see
+        # `excessive_side_rail_issues`' own docstring - so gating here is
+        # purely to skip an iteration over `root` for every other kind.
+        *(excessive_side_rail_issues(root) if kind in ("flow_chart", "process") else []),
         # sequence_diagram joins this exemption for a structural reason no
         # other kind has: `occupancy_ratio` only measures the bounding box
         # of `class="diagram-box"` elements, but this kind's own boxes (the
