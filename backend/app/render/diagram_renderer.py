@@ -8510,14 +8510,28 @@ def _layout_flow_chart_tree(
         rows.setdefault(level, []).append(node)
     levels = sorted(rows)
 
-    parent_of: dict[str, str] = {}
+    # Shared `_barycenter_order` (this module) replaces what used to be
+    # this function's OWN independently-written single-parent sort - the
+    # exact duplicated-logic failure mode `_barycenter_order`'s own
+    # docstring warns about (this was one of the two real, confirmed
+    # copies it names). Using every real predecessor (not just the
+    # first-seen one) is also a genuine improvement, not just a dedup:
+    # a node reached by 2+ "dedicated" siblings that all keep their own
+    # real edge (inline-annotation demotion only fires when at most one
+    # sibling is dedicated) now orders by the AVERAGE of every parent's
+    # position, the standard Sugiyama heuristic, instead of silently
+    # ignoring every parent but whichever edge happened to be authored
+    # first.
+    preds: dict[str, list[str]] = {}
     for edge in edges:
-        if edge.target not in parent_of:
-            parent_of[edge.target] = edge.source
+        if edge.source and edge.target and edge.source != edge.target:
+            preds.setdefault(edge.target, []).append(edge.source)
+    prev_order_index: dict[str, int] = (
+        {n.id: i for i, n in enumerate(rows[levels[0]]) if n.id} if levels else {}
+    )
     for level in levels[1:]:
-        prior_index = {n.id: i for i, n in enumerate(rows[level - 1]) if n.id}
-        fallback = len(prior_index)
-        rows[level] = sorted(rows[level], key=lambda n: prior_index.get(parent_of.get(n.id, ""), fallback))
+        rows[level] = _barycenter_order(rows[level], preds, prev_order_index)
+        prev_order_index = {n.id: i for i, n in enumerate(rows[level]) if n.id}
 
     # "+ also: <target>" inline annotation (a real gap vs. how a human
     # actually draws this shape, confirmed against a genuine reference
@@ -19048,17 +19062,26 @@ def _layout_decision_tree(
     # order among true siblings - a stable sort preserves this) before any
     # sizing/position math runs guarantees every hub's children are
     # adjacent columns, so its bus only ever spans its own family.
-    parent_of: dict[str, str] = {}
+    # Shared `_barycenter_order` (this module) replaces what used to be
+    # this function's OWN independently-written single-parent sort - the
+    # exact duplicated-logic failure mode `_barycenter_order`'s own
+    # docstring warns about (this was one of the two real, confirmed
+    # copies it names). Using every real predecessor (not just the
+    # first-seen one) is also a genuine improvement here, not just a
+    # dedup: a node with 2+ real parents now orders by their AVERAGE
+    # position, the standard Sugiyama heuristic, instead of silently
+    # ignoring every parent but whichever edge happened to be authored
+    # first.
+    preds: dict[str, list[str]] = {}
     for edge in edges:
-        if edge.target not in parent_of:
-            parent_of[edge.target] = edge.source
+        if edge.source and edge.target and edge.source != edge.target:
+            preds.setdefault(edge.target, []).append(edge.source)
+    prev_order_index: dict[str, int] = (
+        {n.id: i for i, n in enumerate(rows[levels[0]]) if n.id} if levels else {}
+    )
     for level in levels[1:]:
-        prior_index = {n.id: i for i, n in enumerate(rows[level - 1]) if n.id}
-        fallback = len(prior_index)
-        rows[level] = sorted(
-            rows[level],
-            key=lambda n: prior_index.get(parent_of.get(n.id, ""), fallback),
-        )
+        rows[level] = _barycenter_order(rows[level], preds, prev_order_index)
+        prev_order_index = {n.id: i for i, n in enumerate(rows[level]) if n.id}
 
     def _size_at(font_size: float) -> tuple[dict[int, list[tuple[float, float]]], dict[int, float], float]:
         row_sizes = {level: [size_of(n, font_size) for n in rows[level]] for level in levels}
@@ -21563,15 +21586,11 @@ def _layered_dag_rows(
     level_rows: list[tuple[list[tuple[float, float]], list[DiagramNode], float, float]] = []
     prev_order_index: dict[str, int] = {}
     for level in sorted(by_level):
-        level_items = by_level[level]
-        if prev_order_index and len(level_items) > 1:
-            original_index = {id(n): i for i, n in enumerate(level_items)}
-
-            def _barycenter(n: DiagramNode, _preds=preds, _prev=prev_order_index) -> float:
-                idxs = [_prev[p] for p in _preds.get(n.id, []) if p in _prev]
-                return sum(idxs) / len(idxs) if idxs else float(len(_prev))
-
-            level_items = sorted(level_items, key=lambda n: (_barycenter(n), original_index[id(n)]))
+        # Shared `_barycenter_order` (this module) replaces what used to
+        # be this function's own independently re-implemented copy of the
+        # identical barycenter math - the exact duplicated-logic failure
+        # mode its own docstring warns about.
+        level_items = _barycenter_order(by_level[level], preds, prev_order_index)
         # Stretching only fires inside a genuine multi-row CHAIN
         # (`len(by_level) > 1`) - a standalone single-node, single-row
         # group (the common case for a lone leaf with no container and no
