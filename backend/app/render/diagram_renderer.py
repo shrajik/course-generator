@@ -11763,6 +11763,22 @@ def _layout_hierarchy(
     # worse `edge_crosses_node` one). One row per level, always, keeps
     # every edge's existing routing exactly as crossing-free as it already
     # is today.
+    #
+    # Deliberately NOT also given a font-shrink safety net the way
+    # decision_tree/network_mesh/concept_wheel have: when even this
+    # per-sibling width floor still can't fit every genuinely wordy
+    # sibling under the page's readability floor, `readability_issues`
+    # flags `text_too_small_after_scaling` and the existing content-level
+    # repair/retry path (see test_diagram_service.py's own real end-to-end
+    # test for this) asks for a narrower/deeper restructure instead - a
+    # qualitatively BETTER diagram than silently shrinking 8 genuinely
+    # wordy siblings' font down to the readability floor would produce.
+    # Confirmed by direct trace: adding a font-shrink loop here (tried
+    # first) silently absorbed exactly the scenario
+    # test_a_wide_eight_child_hierarchy_has_no_collisions_but_is_flagged_
+    # unreadable and its own end-to-end repair test depend on - a real
+    # regression against that already-tested, deliberate design, not an
+    # improvement.
     usable_w = CANVAS_WIDTH - 2 * MARGIN
     row_node_w: dict[str, float] = {}
     row_box_w: dict[int, float] = {}  # kept for the common (no-shrink) case every other row still shares
@@ -11792,6 +11808,26 @@ def _layout_hierarchy(
         fitted = (usable_w - (n - 1) * row_gap_x[level]) / n
         for node in row_nodes_for_level:
             row_node_w[node.id or node.label] = max(fitted, per_node_min[node.id or node.label])
+
+    # Graphviz (`dot`) rollout, extended from the flow_chart_tree pilot
+    # (see `_graphviz_row_cx`'s own docstring): ask Graphviz's proven
+    # two-layer median+transpose crossing-minimization for each row's
+    # own sibling ORDER, rather than trusting `_barycenter_order`'s
+    # single, row-by-row local pass above alone - Graphviz reasons about
+    # the whole DAG's edges together, not just one row's immediate
+    # parents. Only the resulting order is kept (sorted by Graphviz's
+    # own x) - every node's REAL x below still comes from this
+    # function's own width-aware placement loop, since several rows
+    # here give different siblings different widths (the shrink-to-fit
+    # case above) that Graphviz was never asked to respect pixel-for-
+    # pixel. `None` (missing/failed `dot`) leaves `_barycenter_order`'s
+    # own ordering above completely untouched, exactly as the pilot's
+    # own fallback does.
+    gv_row_sizes = {level: [(row_node_w[node.id or node.label], 70.0) for node in rows[level]] for level in levels}
+    graphviz_row_order = _graphviz_row_cx(rows, levels, gv_row_sizes, edges, col_gap=24.0)
+    if graphviz_row_order is not None:
+        for level in levels:
+            rows[level] = sorted(rows[level], key=lambda n: graphviz_row_order.get(n.id or n.label, 0.0))
 
     # Canvas width (and therefore each row's own centred starting x) needs
     # the WIDEST row's width known up front - a real, confirmed bug: every
@@ -12288,6 +12324,38 @@ def _layout_class_diagram(
     sizes: dict[str, tuple[float, float]] = {}
     for node in nodes:
         sizes[node.id or node.label] = _class_box_size(node)
+
+    # Graphviz (`dot`) rollout, same reasoning as `_layout_hierarchy`/
+    # `_layout_org_chart`'s own identical addition: ask Graphviz's proven
+    # two-layer median+transpose crossing-minimization for each row's
+    # own sibling ORDER, rather than trusting `_barycenter_order`'s
+    # single, row-by-row local pass above alone. Fed ONLY the real
+    # inheritance edges (`inheritance_edges`) - the same edges `predecessors`
+    # above already uses for `_barycenter_order`, never the composition/
+    # aggregation/association edges, which are not rank edges at all for
+    # this kind (a class_diagram's OTHER relationship edges can
+    # legitimately cross, per this function's own docstring - only an
+    # inheritance curve crossing another inheritance curve is a real
+    # defect). Only the resulting order is kept (sorted by Graphviz's own
+    # x) - every node's REAL x still comes from this function's own
+    # width-aware chunking/placement below, which this kind's own visual
+    # sub-row WRAPPING (`_chunk_row`) makes a poor fit for Graphviz's own
+    # exact coordinate output (a single inheritance "rank" here can split
+    # into several visual rows, a distinction Graphviz was never told
+    # about). `None` (missing/failed `dot`) leaves `_barycenter_order`'s
+    # own ordering above completely untouched.
+    gv_row_sizes = {level: [sizes[n.id or n.label] for n in rows[level]] for level in sorted_levels}
+    # `_graphviz_row_cx`'s own edge filter assumes a top-down PARENT -> CHILD
+    # edge (the convention every other DAG kind this pilot has reached
+    # already uses) - a class_diagram's own inheritance edge points the
+    # opposite way (CHILD -> parent/superclass, the real UML direction,
+    # see this function's own docstring), so each one is reversed here
+    # purely for this rank/order lookup, never for drawing.
+    gv_rank_edges = [DiagramEdge(source=e.target, target=e.source) for e, _relation in inheritance_edges]
+    graphviz_row_order = _graphviz_row_cx(rows, sorted_levels, gv_row_sizes, gv_rank_edges, col_gap=_CLASS_COL_GAP)
+    if graphviz_row_order is not None:
+        for level in sorted_levels:
+            rows[level] = sorted(rows[level], key=lambda n: graphviz_row_order.get(n.id or n.label, 0.0))
 
     # Real, confirmed bug: a level with many SIBLING classes (no inheritance
     # between them at all - e.g. several independent classes all composed
@@ -19671,6 +19739,40 @@ def _layout_decision_tree(
     y = top
     _draw_queue: list[tuple] = []  # (node, node_cx, node_cy, w, h, level, row_y, row_right)
     cx_by_id: dict[str, float] = {}
+    # Graphviz (`dot`) rollout, extended from the flow_chart_tree pilot
+    # (see `_graphviz_row_cx`'s own docstring): ask the same proven
+    # crossing-minimization + coordinate assignment for this kind's own
+    # row/level structure - decision_tree's own shape (rows by longest-
+    # path level, `_barycenter_order`-sorted siblings, then the two
+    # median-override post-passes below for a lone parent/lone
+    # convergent target) is structurally identical to flow_chart_tree's,
+    # including the SAME two hand-written override passes the pilot's
+    # own docstring already names as exactly the coordinate-assignment
+    # problem Graphviz's Brandes-Koepf algorithm solves correctly and
+    # globally - kept below, unchanged, as the fallback safety net when
+    # Graphviz is unavailable (and otherwise harmless no-ops once
+    # Graphviz has already centred things correctly). `None` means the
+    # `dot` binary isn't installed or the call failed; every other
+    # decision in this function (rows, badges, roles, back-edge rails)
+    # is already final and completely unaffected either way.
+    graphviz_cx = _graphviz_row_cx(rows, levels, row_sizes, edges, col_gap=_DECISION_TREE_COL_GAP)
+    if graphviz_cx is not None:
+        # Graphviz's own crossing-minimization can choose a DIFFERENT
+        # left-to-right sibling order than `_barycenter_order` already
+        # picked - re-sorting both lists by Graphviz's own resulting x
+        # keeps every downstream assumption that `rows[level]`'s own
+        # list order already IS the final left-to-right visual order
+        # true, exactly as the flow_chart_tree pilot's identical wiring
+        # already does.
+        for level in levels:
+            order = sorted(range(len(rows[level])), key=lambda i: graphviz_cx.get(rows[level][i].id, 0.0))
+            rows[level] = [rows[level][i] for i in order]
+            row_sizes[level] = [row_sizes[level][i] for i in order]
+        min_left = min(
+            graphviz_cx[node.id] - w / 2
+            for level in levels for node, (w, _h) in zip(rows[level], row_sizes[level]) if node.id
+        )
+        shift = MARGIN - min_left
     for level in levels:
         row_nodes = rows[level]
         sizes = row_sizes[level]
@@ -19680,14 +19782,27 @@ def _layout_decision_tree(
         row_top[level] = y
         row_bottom[level] = y + row_height
         for node, (w, h) in zip(row_nodes, sizes):
-            node_cx = x + w / 2
+            node_cx = graphviz_cx[node.id] + shift if (graphviz_cx is not None and node.id) else x + w / 2
             node_cy = y + h / 2
             _draw_queue.append((node, node_cx, node_cy, w, h, level, y))
             if node.id:
                 cx_by_id[node.id] = node_cx
             x += w + _DECISION_TREE_COL_GAP
-            row_right_edge[level] = x - _DECISION_TREE_COL_GAP
+            # Derived from the REAL drawn `node_cx` (not the sequential
+            # `x` walk, which no longer matches the actual positions once
+            # Graphviz supplies its own `node_cx` above) - the same fix
+            # flow_chart_tree's own identical `row_right_edge` already
+            # needed for its own Graphviz pilot.
+            row_right_edge[level] = max(row_right_edge.get(level, 0.0), node_cx + w / 2)
         y += row_height + _DECISION_TREE_ROW_GAP
+    if graphviz_cx is not None:
+        # Graphviz's own crossing-minimized spacing can legitimately need
+        # more (or less) room than this function's own `row_widths`
+        # estimate assumed - widen the canvas to whatever its real
+        # rightmost node actually needs, the same safety adjustment
+        # flow_chart_tree's own identical pilot wiring already makes;
+        # never narrows it, so an already-generous canvas never shrinks.
+        canvas_w = max(canvas_w, max(row_right_edge.values(), default=0.0) + MARGIN)
 
     # Root-cause fix for a real, confirmed complaint (same bug, same fix,
     # as `_layout_flow_chart_tree`'s own identical row-centering pattern
@@ -21815,6 +21930,25 @@ def _layout_org_chart(
         fitted = (usable_w - (n - 1) * row_gap_x[level]) / n
         for node in row_nodes_for_level:
             row_node_w[node.id or node.label] = max(fitted, per_node_min[node.id or node.label])
+
+    # Graphviz (`dot`) rollout, same reasoning and wiring as `_layout_
+    # hierarchy`'s own identical addition (this kind explicitly mirrors
+    # its row-by-level positioning technique, per this function's own
+    # docstring): ask Graphviz's proven two-layer median+transpose
+    # crossing-minimization for each row's own sibling ORDER, rather than
+    # trusting `_barycenter_order`'s single, row-by-row local pass above
+    # alone. Only the resulting order is kept (sorted by Graphviz's own
+    # x) - every node's REAL x still comes from this function's own
+    # width-aware placement loop below, since several rows here give
+    # different siblings different widths (the shrink-to-fit case above)
+    # that Graphviz was never asked to respect pixel-for-pixel. `None`
+    # (missing/failed `dot`) leaves `_barycenter_order`'s own ordering
+    # above completely untouched.
+    gv_row_sizes = {level: [(row_node_w[node.id or node.label], box_h) for node in rows[level]] for level in levels}
+    graphviz_row_order = _graphviz_row_cx(rows, levels, gv_row_sizes, edges, col_gap=24.0)
+    if graphviz_row_order is not None:
+        for level in levels:
+            rows[level] = sorted(rows[level], key=lambda n: graphviz_row_order.get(n.id or n.label, 0.0))
 
     row_widths = {
         level: sum(row_node_w[node.id or node.label] for node in rows[level])

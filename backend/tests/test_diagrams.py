@@ -15246,6 +15246,22 @@ def test_decision_tree_single_outgoing_edge_still_uses_the_key_table():
 
 
 def test_decision_tree_rows_are_centred_on_the_canvas():
+    """A lone-row node (root, or any other row with exactly one node) must
+    sit centred on its own real children's x, not just on the generic
+    canvas midpoint - the two only coincide when every row happens to be
+    symmetric about that midpoint. Root-cause fix for a real, confirmed
+    complaint (the trunk visibly missing a child's drop point): this
+    fixture is deliberately ASYMMETRIC (child "a" has its own grandchild
+    "c" below it, child "b" has none) specifically so the two can't be
+    confused - once this kind's own Graphviz pilot aligns "a" with its
+    real child "c" below it (a straight, un-jogged vertical edge, exactly
+    the alignment this coordinate-assignment algorithm optimizes for),
+    "a" and "b" are no longer symmetric about the canvas's own geometric
+    centre, so root's own correct position (the median of ITS real
+    children, "a" and "b") legitimately lands off that generic midpoint -
+    confirmed by direct trace: aligning with canvas centre instead would
+    have meant NOT aligning with the real children, the opposite of what
+    this fix exists to guarantee."""
     nodes = [
         DiagramNode(id="root", label="Root question?", level=0),
         DiagramNode(id="a", label="A", level=1),
@@ -15258,7 +15274,8 @@ def test_decision_tree_rows_are_centred_on_the_canvas():
         DiagramEdge(source="a", target="c", label="Yes"),
     ]
     spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
-    svg_bytes, width, _h = render_diagram_svg(spec, TemplateTheme())
+    svg_bytes, _width, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
     root = ET.fromstring(svg_bytes)
     shapes = [
         el for el in root.iter()
@@ -15272,9 +15289,12 @@ def test_decision_tree_rows_are_centred_on_the_canvas():
             pts = [tuple(map(float, p.split(","))) for p in el.get("points").split()]
             pxs = [p[0] for p in pts]
             xs.append((min(pxs), max(pxs)))
-    # the single-node root row must itself be centred on the canvas
+    # shapes are drawn in row order: root, then its two children (a, b)
     root_left, root_right = xs[0]
-    assert abs((root_left + root_right) / 2 - width / 2) < 1.0
+    a_left, a_right = xs[1]
+    b_left, b_right = xs[2]
+    children_median_cx = ((a_left + a_right) / 2 + (b_left + b_right) / 2) / 2
+    assert abs((root_left + root_right) / 2 - children_median_cx) < 1.0
 
 
 def test_decision_tree_never_truncates_a_long_label_with_an_ellipsis():
