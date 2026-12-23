@@ -1932,6 +1932,81 @@ def test_flow_chart_tree_style_skip_chip_grows_the_box_for_a_long_target_label()
     assert "…" not in low_group and "&#8230;" not in low_group, "a long target label must never be ellipsis-truncated"
 
 
+def test_flow_chart_tree_style_skip_chip_text_clears_the_readability_floor():
+    """The in-box skip/retry reference chip's own text (see `_ideal_
+    process_box_size`'s `skip_chips` docstring for why it exists) must be
+    legible once this diagram is actually displayed at the page's real
+    content width, not just present in the markup - a real, confirmed
+    bug: the chip drew at a flat, unscaled 11.0px raw, which this
+    module's own ~0.757x page-scale (see CANVAS_WIDTH's own comment)
+    brings down to ~8.3px once shown on a real page, under even the
+    lenient 11px `MIN_READABLE_PX` floor `readability_issues` enforces
+    for every other label - and this specific font was never checked by
+    that function, since it is only ever invoked with ONE caller-chosen
+    font size at a time, never a blind scan of every font-size an SVG
+    actually draws. Hand-verified: reverting `_draw_process_box`'s own
+    `chip_font` back to 11.0 makes this fail."""
+    from app.services.diagram_render_qa import effective_font_size, MIN_READABLE_PX
+
+    nodes, edges = _three_way_branch_skip_fixture(("low",))
+    spec = DiagramSpec(kind="flow_chart", title="Incident response - chip readability", nodes=nodes, edges=edges)
+    svg_bytes, canvas_w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+    node_groups = re.findall(r'<g class="diagram-node"[^>]*>.*?</g>', text, re.S)
+    low_group = next(g for g in node_groups if 'data-node-id="low"' in g)
+    chip_text_el = next(
+        m for m in re.finditer(r'<text x="[\d.]+" y="[\d.]+" font-size="([\d.]+)"[^>]*>([^<]*(?:<tspan[^>]*>[^<]*</tspan>)*)</text>', low_group)
+        if "Skip" in m.group(0)
+    )
+    chip_raw_font = float(chip_text_el.group(1))
+    effective = effective_font_size(canvas_w, base_font_size=chip_raw_font)
+    assert effective >= MIN_READABLE_PX, (
+        f"chip text renders at only {effective:.1f}px once shown on the page "
+        f"(raw {chip_raw_font:.1f}px on a {canvas_w:.0f}px canvas) - under the "
+        f"{MIN_READABLE_PX:.0f}px readability floor"
+    )
+
+
+def test_process_box_with_a_long_label_and_a_two_line_chip_truncates_neither():
+    """Direct, fixture-independent regression test for the real bug this
+    exact combination (a label long enough to need 2+ lines of its own,
+    stacked with a chip long enough to ALSO need 2 lines) caused: see
+    `_draw_process_box`'s own `label_ratio` comment for the full trace.
+    `_ideal_process_box_size` (sizing) and `_draw_process_box` (drawing)
+    are called directly here - not through the full tree layout - so
+    both the node's own label and the chip's own text can independently
+    be forced long enough to exercise the worst case, regardless of
+    which real-world fixture happens to produce it."""
+    from app.render.diagram_renderer import _draw_process_box, _ideal_process_box_size
+
+    node = DiagramNode(id="n", label="Request additional supporting documents from the applicant")
+    skip_chips = ("\u21ba Retry 1: Run full background and credit verification again",)
+    width, height = _ideal_process_box_size(node, skip_chips=skip_chips)
+    svg = _draw_process_box(
+        node, cx=200.0, cy=300.0, width=width, height=height, theme=TemplateTheme(),
+        colors=("#ffffff", "#333333"), skip_chips=skip_chips,
+    )
+    assert "…" not in svg and "&#8230;" not in svg, "neither the label nor the chip may be ellipsis-truncated"
+    # Every word of the label must survive (not just its first line) -
+    # confirms the label itself was never shrunk/cut to fewer lines than
+    # it needs, only ever given a taller box.
+    for word in ("Request", "additional", "supporting", "documents", "applicant"):
+        assert word in svg, f"label word {word!r} missing - label was truncated or clipped"
+    for word in ("Retry", "background", "credit", "verification"):
+        assert word in svg, f"chip word {word!r} missing - chip was truncated or clipped"
+    # The chip pill's own bottom edge must stay strictly inside the box's
+    # own bottom edge - "grow the box", never let the chip hang off it.
+    chip_rect = re.search(r'<rect x="[\d.-]+" y="([\d.-]+)"[^>]*height="([\d.]+)"[^>]*fill="#fef3c7"', svg)
+    assert chip_rect is not None, "expected chip pill rect not found in the drawn SVG"
+    chip_bottom = float(chip_rect.group(1)) + float(chip_rect.group(2))
+    box_bottom = 300.0 + height / 2
+    assert chip_bottom <= box_bottom + 0.5, (
+        f"chip pill bottom ({chip_bottom:.1f}) spills past the box's own bottom edge ({box_bottom:.1f})"
+    )
+
+
 def test_flow_chart_branching_style_rotation_covers_standard_and_tree_and_is_deterministic():
     """Diagram-variety fix (same client complaint the flow_chart/smart_art/
     sequence_diagram style rotations already address): a genuine decision/
@@ -7487,6 +7562,107 @@ def test_er_diagram_entity_width_widens_for_an_ordinary_long_word_with_no_overri
     fragments = _node_label_fragments(text, "a")
     _assert_no_fragment_is_a_mid_word_break(fragments, "Containerizationability")
     assert "Containerizationability" in fragments
+
+
+def _iam_access_model_er_fixture() -> tuple[list[DiagramNode], list[DiagramEdge]]:
+    """The real-world shape `er_diagram_requires_mesh_layout`'s own
+    docstring describes as the confirmed production case it fixes: 7
+    entities, 9 relationships, several genuine cross-links (a role's own
+    trust policy points back to the user that assumes it elsewhere in
+    the chain) - a true many-to-many mesh authored under the ER kind,
+    not real ER notation (no relationship diamond/attribute oval)."""
+    nodes = [
+        DiagramNode(id="user", label="IAM User"),
+        DiagramNode(id="role", label="IAM Role"),
+        DiagramNode(id="policy", label="Access Policy"),
+        DiagramNode(id="resource", label="S3 Bucket"),
+        DiagramNode(id="group", label="IAM Group"),
+        DiagramNode(id="trust_policy", label="Trust Policy"),
+        DiagramNode(id="audit", label="Audit Log"),
+    ]
+    edges = [
+        DiagramEdge(source="user", target="role", label="assumes"),
+        DiagramEdge(source="role", target="policy", label="attached to"),
+        DiagramEdge(source="policy", target="resource", label="grants access to"),
+        DiagramEdge(source="user", target="group", label="member of"),
+        DiagramEdge(source="group", target="policy", label="attached to"),
+        DiagramEdge(source="role", target="trust_policy", label="defined by"),
+        DiagramEdge(source="trust_policy", target="user", label="trusts"),
+        DiagramEdge(source="policy", target="audit", label="logged by"),
+        DiagramEdge(source="trust_policy", target="audit", label="logged by"),
+    ]
+    return nodes, edges
+
+
+def test_er_diagram_requires_mesh_layout_fires_for_a_genuine_many_to_many_mesh():
+    """`er_diagram_requires_mesh_layout` had ZERO test coverage before
+    this - a real gap, found while auditing this module's own layout-
+    selection logic. The classifier itself must return True for the
+    documented production case, AND the real render dispatch (`kind=
+    "er_diagram"`) must actually route through it and ship clean."""
+    from app.render.diagram_renderer import er_diagram_requires_mesh_layout
+
+    nodes, edges = _iam_access_model_er_fixture()
+    assert er_diagram_requires_mesh_layout(nodes, edges)
+    spec = DiagramSpec(kind="er_diagram", title="IAM access model", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="er_diagram") == []
+
+
+def test_er_diagram_mesh_override_is_genuinely_needed_not_just_a_style_choice():
+    """Hand-verification half of the test above: forcing this exact
+    content through the OLD single-chain `_layout_er` (monkeypatching
+    the classifier to always return False) must reproduce real,
+    confirmed defects - proof the override exists to fix an actual hard
+    topological limit, not merely to pick a nicer-looking style."""
+    import app.render.diagram_renderer as dr
+
+    nodes, edges = _iam_access_model_er_fixture()
+    spec = DiagramSpec(kind="er_diagram", title="IAM access model", nodes=nodes, edges=edges)
+    original = dr.er_diagram_requires_mesh_layout
+    dr.er_diagram_requires_mesh_layout = lambda n, e: False
+    try:
+        svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+        issues = validate_rendered_svg(svg_bytes, kind="er_diagram")
+    finally:
+        dr.er_diagram_requires_mesh_layout = original
+    assert any(i.kind == "edge_crosses_node" for i in issues), (
+        "the single-chain layout should genuinely fail on this many-to-many content"
+    )
+
+
+def test_er_diagram_requires_mesh_layout_never_overrides_real_er_notation():
+    """Deliberately narrow carve-out #1 (see the classifier's own
+    docstring): content using real ER notation - a relationship diamond
+    or an attribute oval - conveys a distinct visual vocabulary
+    `_layout_network_mesh` has no equivalent for, so it must keep
+    `_layout_er` regardless of how many cross-links or how high a
+    degree any entity has."""
+    from app.render.diagram_renderer import er_diagram_requires_mesh_layout
+
+    nodes, edges = _iam_access_model_er_fixture()
+    nodes_with_relationship = nodes + [DiagramNode(id="rel", label="assigns", shape_role="relationship")]
+    assert not er_diagram_requires_mesh_layout(nodes_with_relationship, edges)
+
+
+def test_er_diagram_requires_mesh_layout_never_fires_for_a_low_degree_cycle():
+    """Deliberately narrow carve-out #2 (see the classifier's own
+    docstring): a simple 4-entity cycle (every node degree <= 2) is a
+    perfectly good chain for `_layout_er`'s own bowing - even though the
+    BFS chain-walk's own visitation order can still mis-signal 2 "skip"
+    edges by raw position difference alone, which an earlier, simpler
+    version of this classifier (skip-count only, no degree gate) would
+    have wrongly rerouted to mesh for. The degree>=3 floor keeps this on
+    the correct, already-working chain layout."""
+    from app.render.diagram_renderer import er_diagram_requires_mesh_layout
+
+    nodes = [DiagramNode(id="a", label="A"), DiagramNode(id="b", label="B"),
+             DiagramNode(id="c", label="C"), DiagramNode(id="d", label="D")]
+    edges = [
+        DiagramEdge(source="a", target="b"), DiagramEdge(source="b", target="c"),
+        DiagramEdge(source="c", target="d"), DiagramEdge(source="d", target="a"),
+    ]
+    assert not er_diagram_requires_mesh_layout(nodes, edges)
 
 
 def test_canary_deploy_box_width_widens_for_an_ordinary_long_word_with_no_override_at_all():
@@ -16988,6 +17164,102 @@ def test_org_chart_reorders_siblings_to_avoid_crossing_parent_buses():
     spec = DiagramSpec(kind="org_chart", title="t", nodes=nodes, edges=edges)
     svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
     assert validate_rendered_svg(svg_bytes, kind="org_chart") == []
+
+
+def _wide_vs_narrow_branch_fixture() -> tuple[list[DiagramNode], list[DiagramEdge]]:
+    """The real-world 13-node, 4-level org chart that first surfaced the
+    bus-lane crossing bug `_bus_lane_assignment` fixes (see its own
+    docstring for the full trace): CTO's two reports, "VP Engineering"
+    (3 reports of its own, a wide span) and "VP Product" (1 report whose
+    own x lands well past VP Engineering's own widest report) end up
+    with OVERLAPPING horizontal connector spans purely from this row-
+    based layout's own row-width mismatch between CTO's 5-sibling row
+    and its grandchildren's 4-sibling row - not from any authoring
+    mistake. COO's and CFO's own branches exist only to reproduce that
+    mismatch; this shape collapses to zero overlap without them."""
+    nodes = [
+        DiagramNode(id="ceo", label="Chief Executive Officer", detail="Overall strategy", level=0),
+        DiagramNode(id="cto", label="CTO", detail="Engineering & Product", level=1),
+        DiagramNode(id="coo", label="COO", detail="Operations", level=1),
+        DiagramNode(id="cfo", label="CFO", detail="Finance", level=1),
+        DiagramNode(id="vp_eng", label="VP Engineering", detail="Platform team", level=2),
+        DiagramNode(id="vp_product", label="VP Product", detail="Product strategy", level=2),
+        DiagramNode(id="dir_ops", label="Director of Ops", detail="Logistics", level=2),
+        DiagramNode(id="dir_support", label="Director of Support", detail="Customer success", level=2),
+        DiagramNode(id="controller", label="Controller", detail="Accounting", level=2),
+        DiagramNode(id="backend_lead", label="Backend Lead", level=3),
+        DiagramNode(id="frontend_lead", label="Frontend Lead", level=3),
+        DiagramNode(id="qa_lead", label="QA Lead", level=3),
+        DiagramNode(id="pm_lead", label="Senior PM", level=3),
+    ]
+    edges = [
+        DiagramEdge(source="ceo", target="cto"),
+        DiagramEdge(source="ceo", target="coo"),
+        DiagramEdge(source="ceo", target="cfo"),
+        DiagramEdge(source="cto", target="vp_eng"),
+        DiagramEdge(source="cto", target="vp_product"),
+        DiagramEdge(source="coo", target="dir_ops"),
+        DiagramEdge(source="coo", target="dir_support"),
+        DiagramEdge(source="cfo", target="controller"),
+        DiagramEdge(source="vp_eng", target="backend_lead"),
+        DiagramEdge(source="vp_eng", target="frontend_lead"),
+        DiagramEdge(source="vp_eng", target="qa_lead"),
+        DiagramEdge(source="vp_product", target="pm_lead"),
+    ]
+    return nodes, edges
+
+
+def test_org_chart_wide_and_narrow_sibling_branches_never_cross_or_overlap():
+    """Root-cause regression test for the bus-lane crossing bug (see
+    `_bus_lane_assignment`'s own docstring): two sibling managers whose
+    own connector spans genuinely overlap (not from interleaved sibling
+    order, already covered by the test above - from each one's own
+    report count/position) must still never draw a crossing or a
+    collinear-overlapping line into each other's family. Hand-verified:
+    monkeypatching `_bus_lane_assignment` to always return lane 0 for
+    every family (reproducing the pre-fix shared-midpoint `bus_y`)
+    renders this exact content with a `shared_edge_segment` issue."""
+    nodes, edges = _wide_vs_narrow_branch_fixture()
+    spec = DiagramSpec(kind="org_chart", title="Org chart - wide and narrow branches", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="org_chart") == []
+
+
+def test_org_chart_wide_and_narrow_sibling_branches_regresses_without_the_lane_fix():
+    """Hand-verification half of the test above: disabling `_bus_lane_
+    assignment` (forcing every family back to lane 0, the pre-fix
+    shared-midpoint `bus_y`) must reproduce a real `shared_edge_segment`
+    on this exact content - proof the test above is actually exercising
+    the fix, not passing for an unrelated reason."""
+    import app.render.diagram_renderer as dr
+
+    nodes, edges = _wide_vs_narrow_branch_fixture()
+    spec = DiagramSpec(kind="org_chart", title="Org chart - wide and narrow branches", nodes=nodes, edges=edges)
+    original = dr._bus_lane_assignment
+    dr._bus_lane_assignment = lambda families, child_top: {pid: 0 for pid, *_rest in families}
+    try:
+        svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+        issues = validate_rendered_svg(svg_bytes, kind="org_chart")
+    finally:
+        dr._bus_lane_assignment = original
+    assert any(i.kind == "shared_edge_segment" for i in issues), (
+        "disabling the lane-order fix should reproduce the original overlapping-bus bug"
+    )
+
+
+def test_hierarchy_wide_and_narrow_sibling_branches_never_cross_or_overlap():
+    """The identical bus-lane crossing bug `_layout_org_chart` had (see
+    `_bus_lane_assignment`'s own docstring), ported to `hierarchy` - same
+    content, same real row-width mismatch, same fix. `_node_block`'s own
+    per-node variable height (unlike org_chart's fixed box height) is
+    exactly what an earlier, simpler version of this fix regressed on
+    (a shorter parent's own bus_y anchored off its own bottom could land
+    inside a taller sibling's still-occupied box) - this is the fixture
+    that caught it."""
+    nodes, edges = _wide_vs_narrow_branch_fixture()
+    spec = DiagramSpec(kind="hierarchy", title="Hierarchy - wide and narrow branches", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="hierarchy") == []
 
 
 def test_org_chart_shrinks_wide_rows_instead_of_growing_the_canvas_unbounded():

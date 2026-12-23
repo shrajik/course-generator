@@ -7657,18 +7657,48 @@ def _draw_process_box(
         f'width="{width:.1f}" height="{height:.1f}" rx="10" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
     )
     label_cy = cy - height * 0.17 if extra_line.strip() else cy
-    label_h = height * 0.5 if extra_line.strip() else height * 0.7
-    chip_font = 11.0
+    label_ratio = 0.5 if extra_line.strip() else 0.7
+    label_h = height * label_ratio
+    # Diagram-correctness audit, the identical class of bug `KEY_TABLE_
+    # LABEL_SIZE`/`BRANCH_BADGE_MIN_SIZE` were both already raised to fix
+    # (see their own comments for the exact post-scale math): this
+    # chip's own text drew at a flat, unscaled 11.0 raw - at this
+    # module's own ~0.757x page scale (see CANVAS_WIDTH's own comment),
+    # that is only ~8.3px once actually shown on the page, well under
+    # even the lenient 11px MIN_READABLE_PX floor `readability_issues`
+    # enforces elsewhere - and never caught by it, since that check is
+    # only ever invoked with a specific label's OWN font size, never a
+    # blind scan of every font-size the SVG draws. Raised to 16.0, the
+    # SAME raw floor already established for exactly this "small
+    # secondary/reference text" class (raw >=15.9 clears a 12px post-
+    # scale target).
+    chip_font = _SKIP_CHIP_FONT
     chip_lines_by_chip: list[list[str]] = []
     chip_heights: list[float] = []
     chip_block_h = 0.0
     if skip_chips:
-        chip_w = width - 16.0
-        chip_lines_by_chip = [_wrap_skip_chip_lines(c, font_size=chip_font, width=chip_w) for c in skip_chips]
+        # Computed via the SAME `_skip_chip_block` helper
+        # `_ideal_process_box_size` itself calls, at this box's own
+        # FINAL `width` - the two can never disagree on wrap width,
+        # font, line count or total block height (see that helper's
+        # own docstring).
+        chip_block_h, chip_lines_by_chip = _skip_chip_block(skip_chips, box_width=width)
         chip_heights = [_chip_row_height(chip_font, len(lines)) for lines in chip_lines_by_chip]
-        chip_block_h = sum(h + 4.0 for h in chip_heights) + 6.0
         label_cy -= chip_block_h / 2
-        label_h = max(20.0, label_h - chip_block_h)
+        # Root-cause fix (real, confirmed bug a chip-font raise exposed):
+        # `_ideal_process_box_size` grows `height` by the FULL
+        # `chip_block_h` (1x), but the label's own usable area here is
+        # always a `label_ratio` FRACTION of `height` (0.7, or 0.5 when
+        # `extra_line` also claims a share) - subtracting the full,
+        # un-scaled `chip_block_h` from that fraction double-counts the
+        # chip's own reservation and starves the label by
+        # `chip_block_h * (1 - label_ratio)`, silently more so the
+        # bigger the chip block is. Scaling the subtraction by the SAME
+        # `label_ratio` instead gives the label back exactly
+        # `(height - chip_block_h) * label_ratio` - precisely the
+        # label-only height `_ideal_process_box_size` itself sized for,
+        # regardless of how large the chip block grows.
+        label_h = max(20.0, (height - chip_block_h) * label_ratio)
     parts.append(
         _fit_boxed_text(
             cx, label_cy, node.label, width=width * 0.85, height=label_h,
@@ -7685,7 +7715,7 @@ def _draw_process_box(
         )
     if skip_chips:
         chip_fill, chip_stroke, chip_text_color = _RETRY_REFERENCE_COLORS
-        chip_w = width - 16.0
+        chip_w = width - _SKIP_CHIP_PAD_W
         chip_area_top = cy + height / 2 - chip_block_h + 6.0
         running_y = chip_area_top
         for lines, pill_h in zip(chip_lines_by_chip, chip_heights):
@@ -7745,6 +7775,28 @@ def _wrap_skip_chip_lines(text: str, *, font_size: float, width: float) -> list[
     return _wrap(text, font_size=font_size, width=max(width, 40.0), max_lines=4, bold=True) or [text]
 
 
+_SKIP_CHIP_FONT = 16.0
+_SKIP_CHIP_PAD_W = 16.0
+
+
+def _skip_chip_block(skip_chips: tuple[str, ...], *, box_width: float) -> tuple[float, list[list[str]]]:
+    """The one place `skip_chips`' own wrapped lines and total stacked
+    row height ("the chip block") are computed - `_ideal_process_box_size`
+    (sizing) and `_draw_process_box` (drawing) both call this SAME
+    helper, with the SAME final box width, so the two can never drift
+    out of sync on font, wrap width, line count or block height the way
+    two independently-written copies of this arithmetic once risked
+    (see `_wrap_skip_chip_lines`'s own docstring on the same principle).
+    Returns `(chip_block_h, lines_per_chip)` - callers that only need
+    the height can ignore the second value."""
+    if not skip_chips:
+        return 0.0, []
+    chip_w = box_width - _SKIP_CHIP_PAD_W
+    lines_per_chip = [_wrap_skip_chip_lines(c, font_size=_SKIP_CHIP_FONT, width=chip_w) for c in skip_chips]
+    chip_block_h = sum(_chip_row_height(_SKIP_CHIP_FONT, len(lines)) + 4.0 for lines in lines_per_chip) + 6.0
+    return chip_block_h, lines_per_chip
+
+
 def _ideal_process_box_size(
     node: DiagramNode, *, font_size: float | None = None, extra_line: str = "",
     skip_chips: tuple[str, ...] = (),
@@ -7800,23 +7852,38 @@ def _ideal_process_box_size(
         extra_w = len(extra_line.strip()) * annotation_font * 0.62 + 24.0
         width = max(width, min(_MAX_PROCESS_BOX_W * box_scale, extra_w))
         height += annotation_font * LINE_HEIGHT + 10.0
+    chip_block_h = 0.0
     if skip_chips:
-        chip_font = 11.0
-        chip_pad_w = 16.0
-        available_w = max(width - chip_pad_w, 60.0)
-        lines_per_chip = [_wrap_skip_chip_lines(c, font_size=chip_font, width=available_w) for c in skip_chips]
-        longest_line_chars = max(len(ln) for lines in lines_per_chip for ln in lines)
-        needed_w = longest_line_chars * chip_font * _BOLD_RATIO + chip_pad_w + 12.0
+        # Root-cause fix (real, confirmed bug raising `chip_font` to 16
+        # exposed - a long chip's text now needed more lines at the same
+        # old width, pushing it past `_wrap_skip_chip_lines`'s own
+        # max_lines and truncating with an ellipsis): this used to
+        # measure `longest_line_chars` from a wrap done at the box's own
+        # CURRENT (possibly still narrow, pre-chip) width - a self-
+        # fulfilling under-estimate, since that first wrap already
+        # broke the text into several SHORT lines, and `needed_w`
+        # computed from those short lines then never grew the box wide
+        # enough to need fewer of them. Measuring at the WIDEST this box
+        # could ever grow to instead gives the true minimum achievable
+        # line count up front, so `needed_w` reflects what the chip
+        # genuinely needs, not an artifact of how narrow the box
+        # happened to start.
+        max_available_w = max(_MAX_PROCESS_BOX_W - _SKIP_CHIP_PAD_W, 60.0)
+        lines_at_max_w = [
+            _wrap_skip_chip_lines(c, font_size=_SKIP_CHIP_FONT, width=max_available_w) for c in skip_chips
+        ]
+        longest_line_chars = max(len(ln) for lines in lines_at_max_w for ln in lines)
+        needed_w = longest_line_chars * _SKIP_CHIP_FONT * _BOLD_RATIO + _SKIP_CHIP_PAD_W + 12.0
         width = max(width, min(_MAX_PROCESS_BOX_W, needed_w))
         # Re-measure at the box's own FINAL width (which may have just
-        # grown above) - growing the box can let a chip that needed 2
-        # lines at the old, narrower width fit on 1 at the new one, so
-        # sizing and drawing must both measure at the SAME final width
-        # to agree on each chip's own row count (see
-        # `_wrap_skip_chip_lines`'s own docstring).
-        available_w = max(width - chip_pad_w, 60.0)
-        lines_per_chip = [_wrap_skip_chip_lines(c, font_size=chip_font, width=available_w) for c in skip_chips]
-        height += sum(_chip_row_height(chip_font, len(lines)) + 4.0 for lines in lines_per_chip) + 6.0
+        # grown above) via the SAME `_skip_chip_block` helper
+        # `_draw_process_box` itself calls, with the box's own FINAL
+        # width, so sizing and drawing always agree on each chip's own
+        # row count and total block height (see `_skip_chip_block`'s
+        # own docstring) - growing the box can let a chip that needed 2
+        # lines at the old, narrower width fit on 1 at the new one.
+        chip_block_h, _lines_per_chip = _skip_chip_block(skip_chips, box_width=width)
+        height += chip_block_h
     return width, height
 
 
@@ -11620,6 +11687,128 @@ def _barycenter_order(
     return sorted(level_nodes, key=lambda n: (_score(n), original_index[id(n)]))
 
 
+_BUS_LANE_STEP = 16.0
+_BUS_LANE_MARGIN = 14.0
+
+
+def _bus_lane_crossings(
+    families: list[tuple[str, float, float, list[float]]], lanes: tuple[int, ...], child_top: float,
+) -> int:
+    """How many real vertical-vs-horizontal crossings this ONE candidate
+    lane assignment produces among these families' own bus/connector
+    lines - the exact segment geometry each family will actually draw
+    (entry vertical parent->bus_y, horizontal bus spanning its own
+    children's x, one drop vertical per child down to `child_top`), using
+    the identical open-interior intersection test `edge_crossing_issues`
+    itself uses, so this function's own answer of "0" is a real guarantee,
+    not an approximation."""
+    verticals: list[tuple[int, float, float, float]] = []
+    horizontals: list[tuple[int, float, float, float]] = []
+    for family_idx, ((_pid, parent_x, parent_bottom, child_xs), lane) in enumerate(zip(families, lanes)):
+        bus_y = parent_bottom + _BUS_LANE_MARGIN + lane * _BUS_LANE_STEP
+        verticals.append((family_idx, parent_x, parent_bottom, bus_y))
+        span_min = min([parent_x] + child_xs)
+        span_max = max([parent_x] + child_xs)
+        horizontals.append((family_idx, bus_y, span_min, span_max))
+        for cx in child_xs:
+            verticals.append((family_idx, cx, bus_y, child_top))
+    count = 0
+    for v_idx, x, y0, y1 in verticals:
+        for h_idx, y, x0, x1 in horizontals:
+            if v_idx == h_idx:
+                continue
+            if x0 + 1.0 < x < x1 - 1.0 and y0 + 1.0 < y < y1 - 1.0:
+                count += 1
+    return count
+
+
+def _bus_lane_assignment(
+    families: list[tuple[str, float, float, list[float]]], child_top: float,
+) -> dict[str, int]:
+    """Assigns every parent in one row-transition a 0-based "bus lane"
+    index (`bus_y = parent_bottom + _BUS_LANE_MARGIN + lane * _BUS_LANE_
+    STEP`) so that two parents whose children land in the same next row
+    never draw a crossing or collinear-overlapping connector line - real,
+    confirmed root-cause fix, caught by a realistic 13-node, 4-level org
+    chart built to stress-test the Graphviz rollout (confirmed via direct
+    render: VP Engineering's bus and VP Product's lone-child route both
+    ran along the exact same `bus_y`, overlapping for 277px -
+    `shared_edge_segment`).
+
+    Grouped by x-span overlap first (`families` outside any overlapping
+    group never need a second lane at all - returned at lane 0,
+    untouched). Within an overlapping group, this tries EVERY possible
+    lane ORDER (not just ascending x_min, confirmed insufficient on its
+    own - see below) and keeps whichever has the fewest real crossings
+    via `_bus_lane_crossings`, preferring an exact 0 the moment one is
+    found. A genuinely small, bounded search (`math.factorial(n)`) for
+    the realistic group sizes this ever sees - falls back to the simple
+    ascending-x_min order past `_LANE_PERMUTATION_CAP` members, rather
+    than let a pathological input's factorial blow up, the same "bounded
+    search, sane fallback" shape `_barycenter_order`/`_mesh_force_
+    layout` already use elsewhere in this module.
+
+    WHY the order itself matters, not just which lane each family gets a
+    DIFFERENT one from (two earlier, simpler attempts both failed
+    empirically): a family's own vertical DROP lines run the full
+    remaining depth from its bus_y down to `child_top`, so whichever
+    family sits in the SHALLOWEST lane has its verticals cross through
+    every deeper lane's own horizontal bus, for every x shared between
+    them - putting the WIDER-spanning or more centrally-positioned
+    family in a deep lane guarantees a crossing no matter how many lanes
+    exist. Confirmed directly on the real fixture: VP Engineering (3
+    children, wide span) in the shallow lane and VP Product (1 child,
+    but reaching far outside VP Engineering's own span) in the deep lane
+    produces real crossings; swapping them - VP Product shallow, VP
+    Engineering deep - has zero, since VP Product's own long reach then
+    clears VP Engineering's span entirely before VP Engineering's own
+    (now-deeper) verticals even begin."""
+    if len(families) <= 1:
+        return {families[0][0]: 0} if families else {}
+    spans = [(pid, min([px] + cxs), max([px] + cxs)) for pid, px, _pb, cxs in families]
+    order = sorted(range(len(families)), key=lambda i: spans[i][1])
+    components: list[list[int]] = []
+    current: list[int] = []
+    current_end = float("-inf")
+    for i in order:
+        _pid, x_min, x_max = spans[i]
+        if current and x_min <= current_end + 1.0:
+            current.append(i)
+            current_end = max(current_end, x_max)
+        else:
+            if current:
+                components.append(current)
+            current = [i]
+            current_end = x_max
+    if current:
+        components.append(current)
+
+    _LANE_PERMUTATION_CAP = 6
+    assignment: dict[str, int] = {}
+    for comp in components:
+        if len(comp) == 1:
+            assignment[families[comp[0]][0]] = 0
+            continue
+        comp_families = [families[i] for i in comp]
+        n = len(comp_families)
+        perms = (
+            list(itertools.permutations(range(n)))
+            if n <= _LANE_PERMUTATION_CAP
+            else [tuple(range(n))]
+        )
+        best_perm = perms[0]
+        best_crossings = None
+        for perm in perms:
+            crossings = _bus_lane_crossings(comp_families, perm, child_top)
+            if best_crossings is None or crossings < best_crossings:
+                best_crossings, best_perm = crossings, perm
+            if best_crossings == 0:
+                break
+        for (parent_id, _px, _pb, _cxs), lane in zip(comp_families, best_perm):
+            assignment[parent_id] = lane
+    return assignment
+
+
 def _graphviz_row_cx(
     rows: dict[int, list[DiagramNode]],
     levels: list[int],
@@ -11843,7 +12032,49 @@ def _layout_hierarchy(
     max_row_width = max(row_widths.values(), default=0.0)
     canvas_w = max(max_row_width + 2 * MARGIN, CANVAS_WIDTH)
 
+    # Bus-lane gap reservation (see `_bus_lane_assignment`'s own docstring
+    # for the full real-bug trace and why lane ORDER, not just distinct
+    # lanes, matters): a dry run of each row's own x (identical math the
+    # real placement loop below uses, just before real y exists) lets
+    # this decide, per row-transition, which parents genuinely need a
+    # lane other than 0 and in what order - using placeholder y values
+    # (`_pb=0.0`, a large `child_top` sentinel), since only each family's
+    # OWN x-span and which OTHER families it overlaps decides the winning
+    # permutation, never the row's actual height.
+    preds_children: dict[str, list[str]] = {}
+    for edge in edges:
+        if edge.source != edge.target:
+            preds_children.setdefault(edge.source, []).append(edge.target)
+    level_of: dict[str, int] = {}
+    for level in levels:
+        for node in rows[level]:
+            level_of[node.id or node.label] = level
+    dry_cx: dict[str, float] = {}
+    for level in levels:
+        row_width = row_widths[level]
+        x = (canvas_w - row_width) / 2
+        for node in rows[level]:
+            this_node_w = row_node_w[node.id or node.label]
+            dry_cx[node.id or node.label] = x + this_node_w / 2
+            x += this_node_w + row_gap_x[level]
+    row_gap_for_level: dict[int, float] = {}
+    bus_level_index: dict[str, int] = {}
+    for level in levels:
+        next_level = level + 1
+        dry_families: list[tuple[str, float, float, list[float]]] = []
+        for node in rows[level]:
+            node_id = node.id or node.label
+            child_ids = [c for c in preds_children.get(node_id, []) if level_of.get(c) == next_level]
+            if not child_ids:
+                continue
+            dry_families.append((node_id, dry_cx[node_id], 0.0, [dry_cx[c] for c in child_ids]))
+        assignment = _bus_lane_assignment(dry_families, child_top=100_000.0)
+        bus_level_index.update(assignment)
+        num_lanes = max(assignment.values(), default=-1) + 1
+        row_gap_for_level[level] = max(row_gap, 2 * _BUS_LANE_MARGIN + max(num_lanes - 1, 0) * _BUS_LANE_STEP)
+
     positions: dict[str, tuple[float, float, float]] = {}  # id -> (cx, top_y, bottom_y)
+    row_bottom_y: dict[int, float] = {}
     elements: list[str] = []
     elements.append(_arrow_marker("diagram-arrow", theme.accent_color))
 
@@ -11862,7 +12093,23 @@ def _layout_hierarchy(
             positions[node.id or node.label] = (cx, y, y + height)
             row_height = max(row_height, height)
             x += this_node_w + row_gap_x[level]
-        y += row_height + row_gap
+        # Every family's own bus_y anchors off this shared, row-wide
+        # bottom (the tallest node's own bottom in the row) - never off
+        # one individual parent's own `positions[...][2]` - a real,
+        # confirmed regression an earlier version of this fix hit first:
+        # `_node_block`'s own height varies per node (a longer detail
+        # line wraps taller), so a SHORTER parent's own bottom can sit
+        # well above a TALLER sibling's own box still extending down
+        # alongside it; anchoring a deep lane's bus_y off the short
+        # parent's own bottom could then land the resulting horizontal
+        # run right through that taller sibling's still-occupied space -
+        # `edge_crosses_node`. Anchoring off the row's shared tallest
+        # bottom instead restores the exact same safety property the
+        # original midpoint formula always had for free (every bus_y
+        # guaranteed below EVERY node in the row, not just its own
+        # parent).
+        row_bottom_y[level] = y + row_height
+        y += row_height + row_gap_for_level[level]
 
     # Root-cause fix (real, confirmed defect, only visible once diagram_
     # render_qa's own `_walk_path` gained real cubic-bezier support - see
@@ -11903,8 +12150,11 @@ def _layout_hierarchy(
     for source_id, child_edges in children_by_source.items():
         parent = positions[source_id]
         child_xs = [positions[e.target][0] for e in child_edges]
-        child_top = min(positions[e.target][1] for e in child_edges)
-        bus_y = (parent[2] + child_top) / 2
+        bus_y = (
+            row_bottom_y[level_of[source_id]]
+            + _BUS_LANE_MARGIN
+            + bus_level_index.get(source_id, 0) * _BUS_LANE_STEP
+        )
         if len(child_edges) > 1:
             bus_min_x = min(min(child_xs), parent[0])
             bus_max_x = max(max(child_xs), parent[0])
@@ -21958,6 +22208,44 @@ def _layout_org_chart(
     max_row_width = max(row_widths.values(), default=0.0)
     canvas_w = max(max_row_width + 2 * MARGIN, CANVAS_WIDTH)
 
+    # Bus-lane gap reservation - identical real bug, identical fix as
+    # `_layout_hierarchy`'s own matching block (see `_bus_lane_
+    # assignment`'s own docstring for the full trace); only restricted to
+    # SKIP-free child edges here (level <= source_level + 1), matching
+    # this function's own split below - a skip-level report already
+    # routes around every other row entirely via `skip_rail_x`, so it was
+    # never part of this collision in the first place.
+    preds_children: dict[str, list[str]] = {}
+    for edge in edges:
+        if edge.source != edge.target:
+            preds_children.setdefault(edge.source, []).append(edge.target)
+    level_of: dict[str, int] = {}
+    for level in levels:
+        for node in rows[level]:
+            level_of[node.id or node.label] = level
+    dry_cx: dict[str, float] = {}
+    for level in levels:
+        row_width = row_widths[level]
+        x = (canvas_w - row_width) / 2
+        for node in rows[level]:
+            this_node_w = row_node_w[node.id or node.label]
+            dry_cx[node.id or node.label] = x + this_node_w / 2
+            x += this_node_w + row_gap_x[level]
+    row_gap_for_level: dict[int, float] = {}
+    bus_level_index: dict[str, int] = {}
+    for level in levels:
+        dry_families: list[tuple[str, float, float, list[float]]] = []
+        for node in rows[level]:
+            node_id = node.id or node.label
+            child_ids = [c for c in preds_children.get(node_id, []) if level_of.get(c, -1) <= level + 1 and level_of.get(c, -1) > level]
+            if not child_ids:
+                continue
+            dry_families.append((node_id, dry_cx[node_id], 0.0, [dry_cx[c] for c in child_ids]))
+        assignment = _bus_lane_assignment(dry_families, child_top=100_000.0)
+        bus_level_index.update(assignment)
+        num_lanes = max(assignment.values(), default=-1) + 1
+        row_gap_for_level[level] = max(row_gap, 2 * _BUS_LANE_MARGIN + max(num_lanes - 1, 0) * _BUS_LANE_STEP)
+
     positions: dict[str, tuple[float, float, float]] = {}
     node_level: dict[str, int] = {}
     node_width: dict[str, float] = {}
@@ -22025,7 +22313,7 @@ def _layout_org_chart(
             row_right_edge[level] = max(row_right_edge.get(level, 0.0), x + this_node_w)
             x += this_node_w + row_gap_x[level]
         row_y_range[level] = (y, y + box_h)
-        y += box_h + row_gap
+        y += box_h + row_gap_for_level[level]
 
     # Diagram-layout audit: the identical duplicate-stub bug `_layout_
     # hierarchy` had (see its own comment above its matching block) - every
@@ -22089,8 +22377,7 @@ def _layout_org_chart(
         if not child_edges:
             continue
         child_xs = [positions[e.target][0] for e in child_edges]
-        child_top = min(positions[e.target][1] for e in child_edges)
-        bus_y = (parent[2] + child_top) / 2
+        bus_y = parent[2] + _BUS_LANE_MARGIN + bus_level_index.get(source_id, 0) * _BUS_LANE_STEP
         if len(child_edges) > 1:
             bus_min_x = min(min(child_xs), parent[0])
             bus_max_x = max(max(child_xs), parent[0])
