@@ -20,6 +20,7 @@ from typing import Callable
 from xml.sax.saxutils import escape
 
 from app.render.graph_math import nice_ticks, sample_function
+from app.render.graphviz_layout import run_dot
 from app.render.textbook_palette import resolve_color_role, stroke_width_for
 from app.schemas.diagram import (
     SHAPE_TYPES,
@@ -8691,205 +8692,263 @@ def _layout_flow_chart_tree(
     y = top
     _draw_queue: list[tuple] = []  # (node, node_cx, node_cy, w, h, level, row_y, role, colors)
     cx_by_id: dict[str, float] = {}
-    for level in levels:
-        row_nodes = rows[level]
-        sizes = row_sizes[level]
-        row_w = row_widths[level]
-        x = (canvas_w - row_w) / 2
-        row_height = max((h for _w, h in sizes), default=0.0)
-        row_top[level] = y
-        row_bottom[level] = y + row_height
-        for node, (w, h) in zip(row_nodes, sizes):
-            role = roles.get(node.id, "process")
-            colors = _node_colors(node, role)
-            node_cx, node_cy = x + w / 2, y + h / 2
-            _draw_queue.append((node, node_cx, node_cy, w, h, level, y, role, colors))
-            if node.id:
-                cx_by_id[node.id] = node_cx
-            x += w + _FLOW_TREE_COL_GAP
-        y += row_height + _row_gap
+    # Graphviz (`dot`) pilot: ask the proven, decades-mature layout engine
+    # for crossing-minimized ordering + coordinate assignment within this
+    # module's OWN already-computed row/level structure, rather than this
+    # function's own hand-rolled per-row centering plus three independent
+    # median-override post-passes (kept below, unchanged, as the fallback
+    # when Graphviz is unavailable - see `_graphviz_row_cx`'s own
+    # docstring for why each of those three passes is exactly the
+    # coordinate-assignment problem Graphviz already solves correctly and
+    # globally). `None` means the `dot` binary isn't installed or the call
+    # failed for any reason; every other decision in this function (rows,
+    # badges, roles, inline annotations) is already final and completely
+    # unaffected either way.
+    graphviz_cx = _graphviz_row_cx(rows, levels, row_sizes, edges, col_gap=_FLOW_TREE_COL_GAP)
+    if graphviz_cx is not None:
+        # Graphviz's own crossing-minimization can choose a DIFFERENT
+        # left-to-right sibling order than `_barycenter_order` already
+        # picked for `rows[level]` above - a real, confirmed regression
+        # caught on a genuine branch+loop+skip fixture (2 new edge-crosses
+        # cases that did not exist under the hand-rolled fallback): every
+        # downstream special case in this function that reasons about
+        # which sibling sits next to which (retry/skip badge placement,
+        # fan-in/fan-out bus spans) implicitly assumes `rows[level]`'s own
+        # list order already IS the final left-to-right visual order.
+        # Re-sorting both lists by Graphviz's own resulting x keeps that
+        # invariant true regardless of which engine chose the ordering.
+        for level in levels:
+            order = sorted(
+                range(len(rows[level])),
+                key=lambda i: graphviz_cx.get(rows[level][i].id, 0.0),
+            )
+            rows[level] = [rows[level][i] for i in order]
+            row_sizes[level] = [row_sizes[level][i] for i in order]
+        min_left = min(
+            graphviz_cx[node.id] - w / 2
+            for level in levels for node, (w, _h) in zip(rows[level], row_sizes[level]) if node.id
+        )
+        shift = MARGIN - min_left
+        for level in levels:
+            row_nodes = rows[level]
+            sizes = row_sizes[level]
+            row_height = max((h for _w, h in sizes), default=0.0)
+            row_top[level] = y
+            row_bottom[level] = y + row_height
+            for node, (w, h) in zip(row_nodes, sizes):
+                role = roles.get(node.id, "process")
+                colors = _node_colors(node, role)
+                node_cx = graphviz_cx[node.id] + shift if node.id else canvas_w / 2
+                node_cy = y + h / 2
+                _draw_queue.append((node, node_cx, node_cy, w, h, level, y, role, colors))
+                if node.id:
+                    cx_by_id[node.id] = node_cx
+            y += row_height + _row_gap
+        max_right = max(
+            cx_by_id[node.id] + w / 2
+            for level in levels for node, (w, _h) in zip(rows[level], row_sizes[level]) if node.id
+        )
+        canvas_w = max(canvas_w, max_right + MARGIN)
+    else:
+        for level in levels:
+            row_nodes = rows[level]
+            sizes = row_sizes[level]
+            row_w = row_widths[level]
+            x = (canvas_w - row_w) / 2
+            row_height = max((h for _w, h in sizes), default=0.0)
+            row_top[level] = y
+            row_bottom[level] = y + row_height
+            for node, (w, h) in zip(row_nodes, sizes):
+                role = roles.get(node.id, "process")
+                colors = _node_colors(node, role)
+                node_cx, node_cy = x + w / 2, y + h / 2
+                _draw_queue.append((node, node_cx, node_cy, w, h, level, y, role, colors))
+                if node.id:
+                    cx_by_id[node.id] = node_cx
+                x += w + _FLOW_TREE_COL_GAP
+            y += row_height + _row_gap
 
-    # Root-cause fix for a real, confirmed complaint: every row (including
-    # a lone decision's own row) is centred independently on the generic
-    # canvas midpoint, just above - that only happens to line up with a
-    # decision's own children when every branch box is exactly the same
-    # width. Real content never is (a branch's own label decides its box
-    # width), so the trunk this decision feeds (drawn later, `trunk_x =
-    # parent[0]`) visibly missed the MIDDLE branch's own drop point by a
-    # real, confirmed ~20px in a genuine 3-way age-bracket example - close
-    # enough to read as a rendering mistake ("the connectors aren't
-    # properly joined") rather than deliberate design, confirmed by the
-    # user's own screenshots and exact coordinate inspection. Re-centring
-    # a lone parent on the actual midpoint of its own same-row-below
-    # children's span - rather than the row-centering formula's generic
-    # canvas midpoint - costs nothing (it is still the only node in its
-    # own row, so nothing else can collide with the new position) and
-    # fixes this for any branch count or width combination, not just the
-    # 3-branch case that first exposed it.
-    for level in levels:
-        row_nodes = rows[level]
-        if len(row_nodes) != 1:
-            continue
-        parent = row_nodes[0]
-        if not parent.id:
-            continue
-        child_level = level + 1
-        child_xs = [
-            cx_by_id[edge.target] for edge in edges
-            if edge.source == parent.id and edge.target in cx_by_id
-            and _levels_by_id.get(edge.target) == child_level
-        ]
-        if len(child_xs) < 2:
-            continue
-        # The statistical MEDIAN, not the midpoint between the outer two -
-        # for an odd branch count (the common case this was built for:
-        # the 3-way age-bracket example), the median is an EXISTING
-        # child's own cx, landing the trunk exactly on that child's own
-        # drop point rather than a few px off to one side of it (real
-        # boxes have different widths, so the outer-two midpoint and the
-        # true middle child's own x are only coincidentally equal) - the
-        # precise fix for "the trunk and the middle branch don't look
-        # joined", not just a smaller version of the same gap. An even
-        # branch count still gets the natural midpoint between its own
-        # two middle children, same as before.
-        sorted_xs = sorted(child_xs)
-        mid = len(sorted_xs) // 2
-        if len(sorted_xs) % 2 == 1:
-            new_cx = sorted_xs[mid]
-        else:
-            new_cx = (sorted_xs[mid - 1] + sorted_xs[mid]) / 2
-        cx_by_id[parent.id] = new_cx
-        _draw_queue = [
-            (n, new_cx, cy, w, h, lvl, ry, role, colors) if n is parent
-            else (n, cx, cy, w, h, lvl, ry, role, colors)
-            for (n, cx, cy, w, h, lvl, ry, role, colors) in _draw_queue
-        ]
+        # Root-cause fix for a real, confirmed complaint: every row (including
+        # a lone decision's own row) is centred independently on the generic
+        # canvas midpoint, just above - that only happens to line up with a
+        # decision's own children when every branch box is exactly the same
+        # width. Real content never is (a branch's own label decides its box
+        # width), so the trunk this decision feeds (drawn later, `trunk_x =
+        # parent[0]`) visibly missed the MIDDLE branch's own drop point by a
+        # real, confirmed ~20px in a genuine 3-way age-bracket example - close
+        # enough to read as a rendering mistake ("the connectors aren't
+        # properly joined") rather than deliberate design, confirmed by the
+        # user's own screenshots and exact coordinate inspection. Re-centring
+        # a lone parent on the actual midpoint of its own same-row-below
+        # children's span - rather than the row-centering formula's generic
+        # canvas midpoint - costs nothing (it is still the only node in its
+        # own row, so nothing else can collide with the new position) and
+        # fixes this for any branch count or width combination, not just the
+        # 3-branch case that first exposed it.
+        for level in levels:
+            row_nodes = rows[level]
+            if len(row_nodes) != 1:
+                continue
+            parent = row_nodes[0]
+            if not parent.id:
+                continue
+            child_level = level + 1
+            child_xs = [
+                cx_by_id[edge.target] for edge in edges
+                if edge.source == parent.id and edge.target in cx_by_id
+                and _levels_by_id.get(edge.target) == child_level
+            ]
+            if len(child_xs) < 2:
+                continue
+            # The statistical MEDIAN, not the midpoint between the outer two -
+            # for an odd branch count (the common case this was built for:
+            # the 3-way age-bracket example), the median is an EXISTING
+            # child's own cx, landing the trunk exactly on that child's own
+            # drop point rather than a few px off to one side of it (real
+            # boxes have different widths, so the outer-two midpoint and the
+            # true middle child's own x are only coincidentally equal) - the
+            # precise fix for "the trunk and the middle branch don't look
+            # joined", not just a smaller version of the same gap. An even
+            # branch count still gets the natural midpoint between its own
+            # two middle children, same as before.
+            sorted_xs = sorted(child_xs)
+            mid = len(sorted_xs) // 2
+            if len(sorted_xs) % 2 == 1:
+                new_cx = sorted_xs[mid]
+            else:
+                new_cx = (sorted_xs[mid - 1] + sorted_xs[mid]) / 2
+            cx_by_id[parent.id] = new_cx
+            _draw_queue = [
+                (n, new_cx, cy, w, h, lvl, ry, role, colors) if n is parent
+                else (n, cx, cy, w, h, lvl, ry, role, colors)
+                for (n, cx, cy, w, h, lvl, ry, role, colors) in _draw_queue
+            ]
 
-    # Mirror-image of the fix just above, for a lone CONVERGENT target (2+
-    # same-row-above parents all merging into one shared next step, e.g.
-    # every branch of a 3-way decision reconverging on a single "Continue")
-    # - same real bug, confirmed on the identical age-bracket example once
-    # its own decision trunk was fixed: the merge bus (drawn later, in the
-    # fan-IN post-pass below) spans its real parents' own x's, but its
-    # final arrow dropping into the target used the target's generic
-    # row-centred cx - never recomputed to the bus's own true midpoint -
-    # so the last arrow (and the middle branch's own drop line feeding
-    # that bus) visibly missed the target by the same kind of gap the fix
-    # above already closed for the opposite direction. Resolved identically:
-    # re-centre a lone target on the MEDIAN of its own real (same-row-
-    # above) parents' cx, computed here from each parent's row position -
-    # never from `positions`/`convergent_targets` (computed later, after
-    # drawing has already started), since every value this needs
-    # (`_levels_by_id`, `edges`, `cx_by_id`) is already final at this point.
-    for level in levels:
-        row_nodes = rows[level]
-        if len(row_nodes) != 1:
-            continue
-        target = row_nodes[0]
-        if not target.id:
-            continue
-        parent_level = level - 1
-        parent_xs = [
-            cx_by_id[edge.source] for edge in edges
-            if edge.target == target.id and edge.source in cx_by_id
-            and _levels_by_id.get(edge.source) == parent_level
-        ]
-        if len(parent_xs) < 2:
-            continue
-        sorted_xs = sorted(parent_xs)
-        mid = len(sorted_xs) // 2
-        if len(sorted_xs) % 2 == 1:
-            new_cx = sorted_xs[mid]
-        else:
-            new_cx = (sorted_xs[mid - 1] + sorted_xs[mid]) / 2
-        cx_by_id[target.id] = new_cx
-        _draw_queue = [
-            (n, new_cx, cy, w, h, lvl, ry, role, colors) if n is target
-            else (n, cx, cy, w, h, lvl, ry, role, colors)
-            for (n, cx, cy, w, h, lvl, ry, role, colors) in _draw_queue
-        ]
+        # Mirror-image of the fix just above, for a lone CONVERGENT target (2+
+        # same-row-above parents all merging into one shared next step, e.g.
+        # every branch of a 3-way decision reconverging on a single "Continue")
+        # - same real bug, confirmed on the identical age-bracket example once
+        # its own decision trunk was fixed: the merge bus (drawn later, in the
+        # fan-IN post-pass below) spans its real parents' own x's, but its
+        # final arrow dropping into the target used the target's generic
+        # row-centred cx - never recomputed to the bus's own true midpoint -
+        # so the last arrow (and the middle branch's own drop line feeding
+        # that bus) visibly missed the target by the same kind of gap the fix
+        # above already closed for the opposite direction. Resolved identically:
+        # re-centre a lone target on the MEDIAN of its own real (same-row-
+        # above) parents' cx, computed here from each parent's row position -
+        # never from `positions`/`convergent_targets` (computed later, after
+        # drawing has already started), since every value this needs
+        # (`_levels_by_id`, `edges`, `cx_by_id`) is already final at this point.
+        for level in levels:
+            row_nodes = rows[level]
+            if len(row_nodes) != 1:
+                continue
+            target = row_nodes[0]
+            if not target.id:
+                continue
+            parent_level = level - 1
+            parent_xs = [
+                cx_by_id[edge.source] for edge in edges
+                if edge.target == target.id and edge.source in cx_by_id
+                and _levels_by_id.get(edge.source) == parent_level
+            ]
+            if len(parent_xs) < 2:
+                continue
+            sorted_xs = sorted(parent_xs)
+            mid = len(sorted_xs) // 2
+            if len(sorted_xs) % 2 == 1:
+                new_cx = sorted_xs[mid]
+            else:
+                new_cx = (sorted_xs[mid - 1] + sorted_xs[mid]) / 2
+            cx_by_id[target.id] = new_cx
+            _draw_queue = [
+                (n, new_cx, cy, w, h, lvl, ry, role, colors) if n is target
+                else (n, cx, cy, w, h, lvl, ry, role, colors)
+                for (n, cx, cy, w, h, lvl, ry, role, colors) in _draw_queue
+            ]
 
-    # A third, real gap the two fixes above don't cover - confirmed on this
-    # exact demo (user's own report: "Receive request ke niche wala arrow
-    # straight nahi hai"): a SIMPLE one-to-one link between two lone nodes
-    # that neither branches nor merges (e.g. the start pill feeding straight
-    # into a decision diamond) never goes through either override above
-    # (both require 2+ children/parents), so each still centres on its own
-    # row's independently-computed canvas midpoint - which only coincides
-    # when both boxes happen to share the same width. A 200px-wide pill
-    # above a wider diamond (confirmed: cx 440.0 vs 447.0) draws a short,
-    # ugly horizontal jog instead of one straight vertical line. Processed
-    # DEEPEST level first so an anchor set by either fix above (or by this
-    # same pass, one level down) is already final before a shallower lone
-    # node reads it - the effect correctly telescopes up through any chain
-    # of plain single-link lone nodes (a pure vertical run with no branch
-    # at all included) until it reaches whatever real branch/merge anchor,
-    # or unanchored natural centre, sits at the bottom of that chain.
-    # Guarded on BOTH ends against touching a node either fix above already
-    # anchored: a parent that is itself a convergent merge target (2+ of
-    # its own parents) keeps that anchor rather than being re-pulled toward
-    # an unrelated downstream single-link chain; a child with 2+ parents is
-    # never used as this pass's own anchor either, for the identical
-    # reason, and is left for the fan-in fix above to own exclusively.
-    for level in reversed(levels):
-        row_nodes = rows[level]
-        if len(row_nodes) != 1:
-            continue
-        parent = row_nodes[0]
-        if not parent.id:
-            continue
-        # Same real bug `child_id`'s own identical check just below closes
-        # (see its own comment): a back/skip-row edge into `parent` itself
-        # (badge-only, never a real second line) used to count as a
-        # genuine second parent here too, wrongly treating an otherwise
-        # plain chain link's own PARENT as already-anchored and skipping
-        # this whole pass for it - exactly the case that silently broke
-        # the propagation this pass depends on for a multi-link chain (a
-        # lone node several links upstream of where the real merge/skip
-        # badge actually sits).
-        parent_parents = {
-            edge.source for edge in edges
-            if edge.target == parent.id and edge.source in cx_by_id and edge.source != parent.id
-            and _levels_by_id.get(edge.source, -1) == _levels_by_id.get(parent.id, -2) - 1
-        }
-        if len(parent_parents) >= 2:
-            continue  # parent is itself a merge target already anchored by the fan-in fix above
-        forward_children = {
-            edge.target for edge in edges
-            if edge.source == parent.id and edge.target in cx_by_id
-            and _levels_by_id.get(edge.target) == level + 1
-        }
-        if len(forward_children) != 1:
-            continue  # no child, or a real branch - already owned by the fan-out fix above
-        (child_id,) = forward_children
-        if len(rows.get(level + 1, [])) != 1:
-            continue  # child shares its row with a sibling - not a simple chain link
-        # A real, confirmed bug: a back/skip-row edge into `child_id` (e.g.
-        # an earlier step's own forward-skip landing here, rendered ONLY as
-        # a compact reference badge - never an actual second line, see
-        # `_side_connector_for`'s own "not has_branch_badge" early return)
-        # still counted as a "parent" here, since this raw `edges` scan
-        # doesn't check level at all - wrongly treating `child_id` as a
-        # genuine 2-parent merge target and skipping this chain's own
-        # alignment, even though only ONE real line (`parent`'s) actually
-        # lands on it. Restricting to NORMAL (adjacent-level) parents - the
-        # same "real line vs. badge" distinction `normal_landing_sources`
-        # below already draws - fixes the small, visually crooked jog this
-        # caused on an otherwise plain one-to-one link.
-        child_parents = {
-            edge.source for edge in edges
-            if edge.target == child_id and edge.source in cx_by_id
-            and _levels_by_id.get(edge.source, -1) == _levels_by_id.get(child_id, -2) - 1
-        }
-        if len(child_parents) != 1:
-            continue  # child is a merge target - its anchor belongs to the fan-in fix above
-        new_cx = cx_by_id[child_id]
-        cx_by_id[parent.id] = new_cx
-        _draw_queue = [
-            (n, new_cx, cy, w, h, lvl, ry, role, colors) if n is parent
-            else (n, cx, cy, w, h, lvl, ry, role, colors)
-            for (n, cx, cy, w, h, lvl, ry, role, colors) in _draw_queue
-        ]
+        # A third, real gap the two fixes above don't cover - confirmed on this
+        # exact demo (user's own report: "Receive request ke niche wala arrow
+        # straight nahi hai"): a SIMPLE one-to-one link between two lone nodes
+        # that neither branches nor merges (e.g. the start pill feeding straight
+        # into a decision diamond) never goes through either override above
+        # (both require 2+ children/parents), so each still centres on its own
+        # row's independently-computed canvas midpoint - which only coincides
+        # when both boxes happen to share the same width. A 200px-wide pill
+        # above a wider diamond (confirmed: cx 440.0 vs 447.0) draws a short,
+        # ugly horizontal jog instead of one straight vertical line. Processed
+        # DEEPEST level first so an anchor set by either fix above (or by this
+        # same pass, one level down) is already final before a shallower lone
+        # node reads it - the effect correctly telescopes up through any chain
+        # of plain single-link lone nodes (a pure vertical run with no branch
+        # at all included) until it reaches whatever real branch/merge anchor,
+        # or unanchored natural centre, sits at the bottom of that chain.
+        # Guarded on BOTH ends against touching a node either fix above already
+        # anchored: a parent that is itself a convergent merge target (2+ of
+        # its own parents) keeps that anchor rather than being re-pulled toward
+        # an unrelated downstream single-link chain; a child with 2+ parents is
+        # never used as this pass's own anchor either, for the identical
+        # reason, and is left for the fan-in fix above to own exclusively.
+        for level in reversed(levels):
+            row_nodes = rows[level]
+            if len(row_nodes) != 1:
+                continue
+            parent = row_nodes[0]
+            if not parent.id:
+                continue
+            # Same real bug `child_id`'s own identical check just below closes
+            # (see its own comment): a back/skip-row edge into `parent` itself
+            # (badge-only, never a real second line) used to count as a
+            # genuine second parent here too, wrongly treating an otherwise
+            # plain chain link's own PARENT as already-anchored and skipping
+            # this whole pass for it - exactly the case that silently broke
+            # the propagation this pass depends on for a multi-link chain (a
+            # lone node several links upstream of where the real merge/skip
+            # badge actually sits).
+            parent_parents = {
+                edge.source for edge in edges
+                if edge.target == parent.id and edge.source in cx_by_id and edge.source != parent.id
+                and _levels_by_id.get(edge.source, -1) == _levels_by_id.get(parent.id, -2) - 1
+            }
+            if len(parent_parents) >= 2:
+                continue  # parent is itself a merge target already anchored by the fan-in fix above
+            forward_children = {
+                edge.target for edge in edges
+                if edge.source == parent.id and edge.target in cx_by_id
+                and _levels_by_id.get(edge.target) == level + 1
+            }
+            if len(forward_children) != 1:
+                continue  # no child, or a real branch - already owned by the fan-out fix above
+            (child_id,) = forward_children
+            if len(rows.get(level + 1, [])) != 1:
+                continue  # child shares its row with a sibling - not a simple chain link
+            # A real, confirmed bug: a back/skip-row edge into `child_id` (e.g.
+            # an earlier step's own forward-skip landing here, rendered ONLY as
+            # a compact reference badge - never an actual second line, see
+            # `_side_connector_for`'s own "not has_branch_badge" early return)
+            # still counted as a "parent" here, since this raw `edges` scan
+            # doesn't check level at all - wrongly treating `child_id` as a
+            # genuine 2-parent merge target and skipping this chain's own
+            # alignment, even though only ONE real line (`parent`'s) actually
+            # lands on it. Restricting to NORMAL (adjacent-level) parents - the
+            # same "real line vs. badge" distinction `normal_landing_sources`
+            # below already draws - fixes the small, visually crooked jog this
+            # caused on an otherwise plain one-to-one link.
+            child_parents = {
+                edge.source for edge in edges
+                if edge.target == child_id and edge.source in cx_by_id
+                and _levels_by_id.get(edge.source, -1) == _levels_by_id.get(child_id, -2) - 1
+            }
+            if len(child_parents) != 1:
+                continue  # child is a merge target - its anchor belongs to the fan-in fix above
+            new_cx = cx_by_id[child_id]
+            cx_by_id[parent.id] = new_cx
+            _draw_queue = [
+                (n, new_cx, cy, w, h, lvl, ry, role, colors) if n is parent
+                else (n, cx, cy, w, h, lvl, ry, role, colors)
+                for (n, cx, cy, w, h, lvl, ry, role, colors) in _draw_queue
+            ]
 
     for node, node_cx, node_cy, w, h, level, row_y, role, colors in _draw_queue:
         if role == "decision":
@@ -9093,6 +9152,19 @@ def _layout_flow_chart_tree(
                 badge_index = _skip_index
             target_label = by_id[edge.target].label if edge.target in by_id else edge.target
             left_edge = x1 + 24.0
+            # A sibling sharing this row (this tree style routinely holds
+            # 2+ nodes per row) can sit directly under this badge's own
+            # placement when the source isn't the row's own rightmost
+            # member (`jog1` fired, pushing the badge's own y below the
+            # WHOLE row via `_row_clear_jog`'s `row_bottom`) - a real,
+            # confirmed case: the badge then lands squarely under that
+            # sibling's own column, visually reading as if it belonged to
+            # the sibling instead of its own true source. Pushed past the
+            # row's own rightmost edge first - the same `row_right_edge`
+            # value the labelled-branch rail case below already uses for
+            # the identical "clear the whole row, not just mine" need.
+            if jog1 is not None:
+                left_edge = max(left_edge, row_right_edge.get(level_of[edge.source], left_edge) + 24.0)
             available = max(70.0, canvas_w - MARGIN - left_edge)
             _discard_svg, real_w, _real_h = _retry_reference_badge(
                 left_edge, y1, badge_index, target_label, theme=theme, max_width=available, direction=direction,
@@ -9279,21 +9351,40 @@ def _layout_flow_chart_tree(
             # disconnected connector. Always drawing it (a single aligned
             # child simply produces a zero-length, invisible line) costs
             # nothing and fixes every case at once.
-            xs = [trunk_x] + [child[0] for _, child in plain_children]
-            elements.append(
-                f'<line x1="{min(xs):.1f}" y1="{mid_y:.1f}" x2="{max(xs):.1f}" y2="{mid_y:.1f}" '
-                f'stroke="{theme.accent_color}" stroke-width="2.5"/>'
-            )
+            # A lone plain child with no landing conflict of its own (no
+            # other source also lands on it - `landing_total <= 1`) needs
+            # no bus or jog at all: the `child[0]`/`trunk_x` mismatch this
+            # exists to bridge is never a deliberate layout choice for
+            # this shape, only a few-px difference between how two
+            # DIFFERENT box widths each centre themselves - a real,
+            # confirmed case (a 262px-wide process box feeding a 200px
+            # oval end-node, 3.5px apart) rendered as a small but clearly
+            # visible kink, read as "not straight" against the client's
+            # own universal straight-line rule. Using the trunk's own x
+            # straight through, rather than jogging the last few px over
+            # to the child's own mathematical centre, removes the kink
+            # entirely - landing a few px off a wide box's exact centre is
+            # imperceptible, unlike a visible right-angle dogleg.
+            single_plain_child = len(plain_children) == 1 and landing_total.get(plain_children[0][0].target, 1) <= 1
+            if not single_plain_child:
+                xs = [trunk_x] + [child[0] for _, child in plain_children]
+                elements.append(
+                    f'<line x1="{min(xs):.1f}" y1="{mid_y:.1f}" x2="{max(xs):.1f}" y2="{mid_y:.1f}" '
+                    f'stroke="{theme.accent_color}" stroke-width="2.5"/>'
+                )
             for edge, child in plain_children:
                 total = landing_total.get(edge.target, 1)
-                land_x = child[0]
-                if total > 1:
-                    idx = landing_seen.get(edge.target, 0)
-                    landing_seen[edge.target] = idx + 1
-                    spacing = min(_DUPLICATE_LANDING_SPACING, child[3] / total)
-                    land_x += (idx - (total - 1) / 2) * spacing
+                if single_plain_child:
+                    start_x = land_x = trunk_x
+                else:
+                    start_x = land_x = child[0]
+                    if total > 1:
+                        idx = landing_seen.get(edge.target, 0)
+                        landing_seen[edge.target] = idx + 1
+                        spacing = min(_DUPLICATE_LANDING_SPACING, child[3] / total)
+                        land_x += (idx - (total - 1) / 2) * spacing
                 elements.append(
-                    f'<path d="M{child[0]:.1f},{mid_y:.1f} L{land_x:.1f},{mid_y:.1f} '
+                    f'<path d="M{start_x:.1f},{mid_y:.1f} L{land_x:.1f},{mid_y:.1f} '
                     f'L{land_x:.1f},{child[1] - 2:.1f}" '
                     f'fill="none" stroke="{theme.accent_color}" stroke-width="2.5" marker-end="url(#diagram-arrow)"/>'
                 )
@@ -9342,6 +9433,19 @@ def _layout_flow_chart_tree(
             f'<line x1="{target_pos[0]:.1f}" y1="{merge_y:.1f}" x2="{target_pos[0]:.1f}" y2="{target_pos[1] - 2:.1f}" '
             f'stroke="{theme.accent_color}" stroke-width="2.5" marker-end="url(#diagram-arrow)"/>'
         )
+
+    # A real, confirmed gap this closes: `canvas_w` above is sized purely
+    # from each row's own node widths, with no awareness that an
+    # unlabelled skip/retry badge can land well past every row's own
+    # right edge (see the sibling-overlap fix just above, on
+    # `row_right_edge`-based `left_edge` push) - never widened for it,
+    # unlike the labelled-branch rail case (`placed_rails`) this style's
+    # own sibling `_layout_standard_flowchart` already grows its canvas
+    # for. Every badge already sits AT or before its own recorded right
+    # edge (never past it), so widening to the furthest one actually
+    # placed is always sufficient.
+    if _placed_badge_rects:
+        canvas_w = max(canvas_w, max(rect[2] for rect in _placed_badge_rects) + MARGIN)
 
     bottom = y - _FLOW_TREE_ROW_GAP
     if key_entries:
@@ -11227,6 +11331,68 @@ def _barycenter_order(
     return sorted(level_nodes, key=lambda n: (_score(n), original_index[id(n)]))
 
 
+def _graphviz_row_cx(
+    rows: dict[int, list[DiagramNode]],
+    levels: list[int],
+    row_sizes: dict[int, list[tuple[float, float]]],
+    edges: list[DiagramEdge],
+    *,
+    col_gap: float,
+) -> dict[str, float] | None:
+    """Computes each node's own x-centre via Graphviz's `dot`, holding this
+    module's OWN level/row assignment fixed (`same_rank_groups`) and asking
+    Graphviz only for crossing-minimized ordering and coordinate assignment
+    WITHIN that fixed structure - never for rank assignment itself, which
+    stays this module's own (badge placement, inline-annotation demotion
+    and every other content decision in `_layout_flow_chart_tree` depend on
+    the exact row membership `_dag_longest_path_levels` already computed,
+    and must never silently drift from whatever row Graphviz might pick on
+    its own).
+
+    This is the `dot`-backed replacement for the THREE independent, hand-
+    written median-override post-passes `_layout_flow_chart_tree` used to
+    need (lone-parent-over-children, lone-convergent-target, lone-one-to-
+    one-chain) - each one a hand patch for exactly the coordinate-
+    assignment problem Graphviz's own Brandes-Koepf-style algorithm already
+    solves correctly and globally, confirmed directly: a 3-way lone-parent/
+    lone-child rank pair fed through `dot` centres perfectly with no
+    override needed at all (see `graphviz_layout.run_dot`'s own module
+    docstring and this function's test coverage).
+
+    Returns `None` (never raises) when the `dot` binary is unavailable, the
+    call fails, or its result doesn't cover every real node - callers must
+    fall back to their own existing centering/override logic in that case,
+    exactly as `graphviz_layout.run_dot` itself does for a missing binary.
+    Only ADJACENT-level edges are fed to Graphviz (a back/skip/loop-back
+    edge is never drawn as a real line in this layout - only as a compact
+    reference badge beside its source, see `_side_connector_for` - so it
+    must not influence Graphviz's own rank/x assignment either)."""
+    gv_nodes: list[tuple[str, float, float]] = []
+    for level in levels:
+        for node, (w, h) in zip(rows[level], row_sizes[level]):
+            if node.id:
+                gv_nodes.append((node.id, w, h))
+    if not gv_nodes:
+        return None
+    levels_by_id = {node.id: level for level in levels for node in rows[level] if node.id}
+    gv_edges = [
+        (edge.source, edge.target)
+        for edge in edges
+        if edge.source and edge.target and edge.source != edge.target
+        and levels_by_id.get(edge.target) == levels_by_id.get(edge.source, -2) + 1
+    ]
+    same_rank_groups = [[n.id for n in rows[level] if n.id] for level in levels if len(rows[level]) >= 2]
+    layout = run_dot(
+        gv_nodes, gv_edges, direction="TB", node_sep=col_gap / 72.0, same_rank_groups=same_rank_groups,
+    )
+    if layout is None:
+        return None
+    node_ids = {node_id for node_id, _, _ in gv_nodes}
+    if not node_ids.issubset(layout.node_positions):
+        return None
+    return {node_id: layout.node_positions[node_id][0] for node_id in node_ids}
+
+
 def _layout_hierarchy(
     nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
 ) -> tuple[list[str], float, float]:
@@ -12575,6 +12741,60 @@ def _ordered_er_main_nodes(main_nodes: list[DiagramNode], edges: list[DiagramEdg
                     queue.append(neighbour)
     ordered.extend(n for n in main_nodes if not n.id)
     return ordered
+
+
+def er_diagram_requires_mesh_layout(nodes: list[DiagramNode], edges: list[DiagramEdge]) -> bool:
+    """True when content authored under the `er_diagram` kind is really a
+    genuine many-to-many mesh, not true entity-relationship notation - the
+    same "structure overrides the model's own declared kind" precedent
+    `flow_chart_requires_tree_style` already set for a 3-way branch. A
+    single left-to-right CHAIN (`_ordered_er_main_nodes`'s own BFS walk)
+    can only ever avoid crossings when the graph is genuinely a path or
+    tree - a real, confirmed case: 7 nodes, 9 edges, several real cross-
+    links (e.g. a "trust policy" both received FROM a role and pointing
+    BACK to a user elsewhere in the chain) rendered with FOUR separate
+    edges cutting straight through unrelated entity boxes, because no
+    reordering of a single row can ever route around a node that already
+    has 3+ real connections - this is a hard topological limit of a
+    1-dimensional layout, not a heuristic-quality gap `_ordered_er_main_
+    nodes` could ever close by trying harder. `_layout_network_mesh`'s own
+    2-D force-directed placement has no such limit and already renders
+    this exact content with zero issues.
+
+    Deliberately narrow in two ways. First: only fires when nothing in the
+    spec actually uses real ER notation (a relationship diamond, an
+    attribute oval) - those convey a distinct, meaningful visual
+    vocabulary `_layout_network_mesh` has no equivalent for, so true ER
+    content always keeps `_layout_er` regardless of its own crossing
+    count, exactly as `_layout_concept_wheel` keeps a genuine single-hub
+    concept map on its wheel regardless of how many satellites it has.
+    Second: requires a node with 3+ real connections, not just "2+ skip
+    edges" by itself - `_ordered_er_main_nodes`'s own BFS queue order is
+    a perfectly good chain for a simple path OR a single cycle (every
+    node degree <= 2) even though a cycle always needs exactly one
+    "closing" skip edge and the BFS queue's own FIFO order can still
+    happen to count it twice over (confirmed directly: a 4-entity cycle,
+    one real cross-reference, degree <= 2 everywhere - `_layout_er`'s
+    existing bowing already handles it with zero issues, but BFS's own
+    visitation order alone would have mis-signalled 2 "skip" edges for
+    it). A node genuinely touched by 3+ edges is the real, unambiguous
+    sign no single row can ever seat it next to all its neighbours,
+    matching the confirmed production case this closes."""
+    if any(n.shape_role.strip().lower() in ("relationship", "attribute") for n in nodes):
+        return False
+    degree: dict[str, int] = {}
+    for e in edges:
+        degree[e.source] = degree.get(e.source, 0) + 1
+        degree[e.target] = degree.get(e.target, 0) + 1
+    if not degree or max(degree.values()) < 3:
+        return False
+    chain = _ordered_er_main_nodes(nodes, edges)
+    position = {n.id: i for i, n in enumerate(chain) if n.id}
+    skip_edges = sum(
+        1 for e in edges
+        if e.source in position and e.target in position and abs(position[e.source] - position[e.target]) > 1
+    )
+    return skip_edges >= 2
 
 
 def _layout_er(
@@ -26500,7 +26720,17 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
     elif kind in ("concept_map", "conceptual"):
         elements, canvas_w, content_h = _layout_concept_wheel(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "er_diagram":
-        elements, canvas_w, content_h = _layout_er(spec.nodes, spec.edges, theme=theme, top=top)
+        # `er_diagram_requires_mesh_layout`'s own docstring: a genuine
+        # many-to-many mesh authored under this kind cannot be fixed by
+        # reordering `_layout_er`'s single chain (a hard topological
+        # limit, not a heuristic gap) - routed to the proven force-
+        # directed `_layout_network_mesh` instead, the same "structure
+        # overrides the model's own declared kind" precedent
+        # `flow_chart_requires_tree_style` already set.
+        if er_diagram_requires_mesh_layout(spec.nodes, spec.edges):
+            elements, canvas_w, content_h = _layout_network_mesh(spec.nodes, spec.edges, theme=theme, top=top)
+        else:
+            elements, canvas_w, content_h = _layout_er(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "schematic":
         elements, content_h = _layout_schematic(spec, theme=theme, top=top)
     elif kind == "graph":
