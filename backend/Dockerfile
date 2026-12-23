@@ -8,10 +8,15 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 # tesseract-ocr: the system OCR engine `pytesseract` (in requirements.txt)
-# shells out to - CPU-only, no GPU, no large ML runtime. Installed before
-# the pip step since it never changes with application dependencies.
+# shells out to - CPU-only, no GPU, no large ML runtime. graphviz: the `dot`
+# layout engine `app/render/graphviz_layout.py` shells out to for DAG-shaped
+# diagram positioning (flow_chart tree style and onward); its absence is
+# handled gracefully (falls back to the hand-rolled layout), but installing
+# it here is what makes the proven engine the one actually used in
+# production rather than local dev only. Both installed before the pip step
+# since neither changes with application dependencies.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tesseract-ocr \
+    && apt-get install -y --no-install-recommends tesseract-ocr graphviz \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /app/requirements.txt

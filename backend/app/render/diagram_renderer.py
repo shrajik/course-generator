@@ -7489,6 +7489,7 @@ def _draw_process_box(
     node: DiagramNode, *, cx: float, cy: float, width: float, height: float, theme: TemplateTheme,
     colors: tuple[str, str], base_size: float = STANDARD_FLOWCHART_LABEL_SIZE,
     min_size: float = STANDARD_FLOWCHART_LABEL_SIZE, extra_line: str = "",
+    skip_chips: tuple[str, ...] = (),
 ) -> str:
     """An ordinary process step - a plain rounded rectangle, label only.
     Never `node.detail` inside the box - a node's full explanation belongs
@@ -7505,7 +7506,18 @@ def _draw_process_box(
     this same box - "+ also: <target>" - for a branch that structurally
     also reaches a shared downstream step another sibling already draws
     a real line into, so that fact is never silently dropped while also
-    never earning its own redundant, cluttering line on the diagram."""
+    never earning its own redundant, cluttering line on the diagram.
+
+    `skip_chips`, when given (see `_ideal_process_box_size`'s own
+    docstring for the full reasoning), draws one small reference pill per
+    entry, stacked at the bottom of this SAME box, reusing
+    `_retry_reference_badge`'s own colour convention so it still reads as
+    the same kind of "this jumps elsewhere" marker - just inside the node
+    instead of floating beside it with its own lead-in line. The label's
+    own usable area shrinks upward to make room, on top of (not
+    replacing) whatever `extra_line` already reserves - the two are never
+    expected to collide in practice, but neither is given up for the
+    other."""
     tooltip = node.label.strip()
     if node.detail.strip():
         tooltip = f"{tooltip} — {node.detail.strip()}" if tooltip else node.detail.strip()
@@ -7518,6 +7530,17 @@ def _draw_process_box(
     )
     label_cy = cy - height * 0.17 if extra_line.strip() else cy
     label_h = height * 0.5 if extra_line.strip() else height * 0.7
+    chip_font = 11.0
+    chip_lines_by_chip: list[list[str]] = []
+    chip_heights: list[float] = []
+    chip_block_h = 0.0
+    if skip_chips:
+        chip_w = width - 16.0
+        chip_lines_by_chip = [_wrap_skip_chip_lines(c, font_size=chip_font, width=chip_w) for c in skip_chips]
+        chip_heights = [_chip_row_height(chip_font, len(lines)) for lines in chip_lines_by_chip]
+        chip_block_h = sum(h + 4.0 for h in chip_heights) + 6.0
+        label_cy -= chip_block_h / 2
+        label_h = max(20.0, label_h - chip_block_h)
     parts.append(
         _fit_boxed_text(
             cx, label_cy, node.label, width=width * 0.85, height=label_h,
@@ -7528,10 +7551,38 @@ def _draw_process_box(
     if extra_line.strip():
         annotation_font = max(10.0, min_size * 0.72)
         parts.append(
-            f'<text x="{cx:.1f}" y="{cy + height * 0.32:.1f}" text-anchor="middle" '
+            f'<text x="{cx:.1f}" y="{cy + height * 0.32 - chip_block_h:.1f}" text-anchor="middle" '
             f'font-size="{annotation_font:.1f}" font-weight="700" font-style="italic" '
             f'fill="{theme.accent_color}">{escape(extra_line.strip())}</text>'
         )
+    if skip_chips:
+        chip_fill, chip_stroke, chip_text_color = _RETRY_REFERENCE_COLORS
+        chip_w = width - 16.0
+        chip_area_top = cy + height / 2 - chip_block_h + 6.0
+        running_y = chip_area_top
+        for lines, pill_h in zip(chip_lines_by_chip, chip_heights):
+            chip_cy = running_y + pill_h / 2
+            parts.append(
+                f'<rect x="{cx - chip_w / 2:.1f}" y="{chip_cy - pill_h / 2:.1f}" width="{chip_w:.1f}" '
+                f'height="{pill_h:.1f}" rx="10.0" fill="{chip_fill}" stroke="{chip_stroke}" '
+                f'stroke-width="1.2"/>'
+            )
+            # Each chip's own already-wrapped `lines` (computed once,
+            # shared with `_ideal_process_box_size`'s own sizing pass -
+            # see `_wrap_skip_chip_lines`'s own docstring for why the two
+            # must never wrap independently) is drawn directly via
+            # `_text`, the same multi-line tspan primitive
+            # `_fit_boxed_text` itself builds on - no further fitting
+            # needed since sizing already guaranteed these exact lines
+            # fit this exact pill.
+            line_gap = chip_font * LINE_HEIGHT
+            first_y = chip_cy - line_gap * (len(lines) - 1) / 2 + chip_font * 0.35
+            chip_svg, _ = _text(
+                cx, first_y, lines, font_size=chip_font, weight=700, color=chip_text_color,
+                font_family=theme.font_family,
+            )
+            parts.append(chip_svg)
+            running_y += pill_h + 4.0
     # data-node-id lets the editor's own drag-resize UI (FlowchartEditor.tsx)
     # map a clicked/dragged shape in the live SVG preview back to this
     # exact DiagramNode - inert for every other consumer (PDF/PPTX export,
@@ -7541,8 +7592,34 @@ def _draw_process_box(
     return f'<g class="diagram-node"{node_id_attr} tabindex="0" role="group">{"".join(parts)}</g>'
 
 
+def _chip_row_height(font_size: float = 11.0, line_count: int = 1) -> float:
+    """The per-chip row height `_ideal_process_box_size` grows a box by
+    and `_draw_process_box` stacks chip pills at - a single shared
+    helper so sizing and drawing can never drift out of sync with each
+    other. `line_count` > 1 accommodates `_wrap_skip_chip_lines`'s own
+    2-line wrap for a chip whose text doesn't fit on one line even at
+    this module's own process-box width cap - the same "grow, don't
+    truncate" rule every other label in this box already follows (a
+    real, confirmed bug this closes: a long target label used to get
+    silently cut off with an ellipsis mid-word, since a chip's pill was
+    always exactly one text line tall regardless of content)."""
+    return max(line_count, 1) * font_size * LINE_HEIGHT + 8.0
+
+
+def _wrap_skip_chip_lines(text: str, *, font_size: float, width: float) -> list[str]:
+    """Wraps one skip/retry reference chip's own text to at most 2 lines -
+    shared by `_ideal_process_box_size` (sizing) and `_draw_process_box`
+    (drawing) so the two always agree on each chip's own row count, even
+    though the box's own final width (which the available wrap width
+    derives from) can itself grow because of this very chip - see
+    `_ideal_process_box_size`'s own two-pass remeasurement for why that
+    growth never lets the two disagree."""
+    return _wrap(text, font_size=font_size, width=max(width, 40.0), max_lines=4, bold=True) or [text]
+
+
 def _ideal_process_box_size(
     node: DiagramNode, *, font_size: float | None = None, extra_line: str = "",
+    skip_chips: tuple[str, ...] = (),
 ) -> tuple[float, float]:
     """Sizes the box to its own label - the box grows to fit the text
     (never the other way around), the same "enlarge the shape, don't
@@ -7559,7 +7636,20 @@ def _ideal_process_box_size(
     already-wrapping label just packed more characters per line at the
     smaller font and kept the SAME ~390px box width regardless of how far
     the font shrank, making the whole shrink loop a no-op for exactly the
-    multi-word labels it most needed to help."""
+    multi-word labels it most needed to help.
+
+    `skip_chips` (`_layout_flow_chart_tree`'s own skip/retry reference
+    text, one entry per unlabelled back/forward-skip edge off this node -
+    see that function's own docstring) grows the box to also fit a small
+    chip row per entry, stacked below the label INSIDE the box - the
+    root-cause fix for a real, confirmed bug a Graphviz-computed layout
+    exposed: a FLOATING reference badge beside the source, joined by its
+    own horizontal lead-in line, lives in the same row-gap band as an
+    unrelated sibling's own ordinary drop line and can cross it once that
+    sibling's column sits far enough away. Drawing the reference INSIDE
+    the node's own box instead draws no line at all for it, so there is
+    nothing left that could ever cross anything, regardless of how far
+    Graphviz (or any future engine) spreads the row."""
     label = node.label.strip() or "—"
     requested = font_size if font_size is not None else STANDARD_FLOWCHART_LABEL_SIZE
     box_scale = min(1.0, requested / STANDARD_FLOWCHART_LABEL_SIZE)
@@ -7582,6 +7672,23 @@ def _ideal_process_box_size(
         extra_w = len(extra_line.strip()) * annotation_font * 0.62 + 24.0
         width = max(width, min(_MAX_PROCESS_BOX_W * box_scale, extra_w))
         height += annotation_font * LINE_HEIGHT + 10.0
+    if skip_chips:
+        chip_font = 11.0
+        chip_pad_w = 16.0
+        available_w = max(width - chip_pad_w, 60.0)
+        lines_per_chip = [_wrap_skip_chip_lines(c, font_size=chip_font, width=available_w) for c in skip_chips]
+        longest_line_chars = max(len(ln) for lines in lines_per_chip for ln in lines)
+        needed_w = longest_line_chars * chip_font * _BOLD_RATIO + chip_pad_w + 12.0
+        width = max(width, min(_MAX_PROCESS_BOX_W, needed_w))
+        # Re-measure at the box's own FINAL width (which may have just
+        # grown above) - growing the box can let a chip that needed 2
+        # lines at the old, narrower width fit on 1 at the new one, so
+        # sizing and drawing must both measure at the SAME final width
+        # to agree on each chip's own row count (see
+        # `_wrap_skip_chip_lines`'s own docstring).
+        available_w = max(width - chip_pad_w, 60.0)
+        lines_per_chip = [_wrap_skip_chip_lines(c, font_size=chip_font, width=available_w) for c in skip_chips]
+        height += sum(_chip_row_height(chip_font, len(lines)) + 4.0 for lines in lines_per_chip) + 6.0
     return width, height
 
 
@@ -8611,6 +8718,57 @@ def _layout_flow_chart_tree(
         src: "+ also: " + "; ".join(labels) for src, labels in _inline_labels.items()
     }
 
+    # Pre-pass: classify every unlabelled back-edge/forward-skip edge
+    # BEFORE node sizing, so a process-role source gets an in-box
+    # reference chip per such edge instead of `_side_connector_for`'s own
+    # floating badge + horizontal lead-in line. Root-cause fix for a
+    # real, confirmed bug: that lead-in line travels through the SAME
+    # row-gap a sibling's own ordinary drop line (or another badge) can
+    # also occupy, and a full-height vertical obstacle there has no
+    # "narrow band" to jog a horizontal line around (tried: pushing the
+    # badge further right, a vertical jog, dropping the badge below the
+    # next row - all three either left the collision in place or moved it
+    # onto a different node entirely, confirmed via direct SVG
+    # inspection) - a chip drawn INSIDE the source node has no line to
+    # cross anything with, by construction. `_levels_by_id` (not yet-
+    # built `level_of`, which `rows`/`levels` above was itself built
+    # from, so the two always agree) and `branch_sources` are both
+    # already final at this point. Mirrors `_side_connector_for`'s own
+    # `has_branch_badge` exclusion exactly, so a labelled branch
+    # condition keeps its unchanged rail+bead treatment, and mirrors
+    # `_retry_reference_badge`'s own glyph/index/label format exactly, so
+    # the same edge reads identically whether it ends up as an in-box
+    # chip (process-role source) or a floating badge (decision/start/end
+    # source, via `_badge_info_by_edge` below).
+    _retry_counter = 0
+    _skip_counter = 0
+    _skip_chips_by_id: dict[str, list[str]] = {}
+    _badge_info_by_edge: dict[tuple[str, str], tuple[int, str, str]] = {}
+    for edge in edges:
+        if not (edge.source and edge.target and edge.source in by_id and edge.target in by_id):
+            continue
+        source_level = _levels_by_id.get(edge.source, 0)
+        target_level = _levels_by_id.get(edge.target, 0)
+        if target_level == source_level + 1:
+            continue
+        if edge.label.strip() and edge.source in branch_sources:
+            continue
+        is_back_edge = target_level <= source_level
+        direction = "back" if is_back_edge else "forward"
+        if is_back_edge:
+            _retry_counter += 1
+            badge_index = _retry_counter
+        else:
+            _skip_counter += 1
+            badge_index = _skip_counter
+        target_label = by_id[edge.target].label if edge.target in by_id else edge.target
+        _badge_info_by_edge[(edge.source, edge.target)] = (badge_index, direction, target_label)
+        if roles.get(edge.source) == "process":
+            glyph = "\u21aa Skip" if direction == "forward" else "\u21ba Retry"
+            _skip_chips_by_id.setdefault(edge.source, []).append(
+                f"{glyph} {badge_index}: {target_label.strip()}"
+            )
+
     def size_of(node: DiagramNode, role: str) -> tuple[float, float]:
         # Same per-node width/height/font_size override the "standard"
         # single-column style already respects (_clamp_node_size_override/
@@ -8627,8 +8785,10 @@ def _layout_flow_chart_tree(
             return _PILL_W, _PILL_H
         font_size = _clamp_node_font_override(node, STANDARD_FLOWCHART_LABEL_SIZE)
         extra_line = _inline_annotation_text.get(node.id or "", "")
+        skip_chips = tuple(_skip_chips_by_id.get(node.id or "", ()))
         return _clamp_node_size_override(
-            node, *_ideal_process_box_size(node, font_size=font_size, extra_line=extra_line)
+            node,
+            *_ideal_process_box_size(node, font_size=font_size, extra_line=extra_line, skip_chips=skip_chips),
         )
 
     def _size_at(font_size: float) -> tuple[dict[int, list[tuple[float, float]]], dict[int, float], float]:
@@ -8965,6 +9125,7 @@ def _layout_flow_chart_tree(
                 node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
                 base_size=font_size, min_size=font_size,
                 extra_line=_inline_annotation_text.get(node.id or "", ""),
+                skip_chips=tuple(_skip_chips_by_id.get(node.id or "", ())),
             )
         elements.append(svg)
         if node.id:
@@ -9115,11 +9276,7 @@ def _layout_flow_chart_tree(
             x, y1, y2, _placed_badge_rects + node_rects, stroke=theme.accent_color,
         )
 
-    _retry_index = 0
-    _skip_index = 0
-
     def _side_connector_for(edge: DiagramEdge) -> None:
-        nonlocal _retry_index, _skip_index
         parent = positions[edge.source]
         x1, y1_box = parent[0] + parent[3] / 2, (parent[1] + parent[2]) / 2
         jog1 = _row_clear_jog(edge.source, y1_box, level_of[edge.target])
@@ -9128,29 +9285,33 @@ def _layout_flow_chart_tree(
         if not has_branch_badge:
             # Unlabelled back-edge/forward-skip (loops back to an earlier
             # row, or jumps ahead past one or more rows with no branch
-            # condition of its own): the client's own universal rule - a
-            # compact reference badge beside the SOURCE, never a long rail
-            # line to the target - same `_retry_reference_badge` convention
-            # `_layout_standard_flowchart`/`_layout_flow_network` already
-            # use (see that function's own docstring). This tree style's
-            # own `rail_x` used to grow unboundedly as several such edges
-            # stacked (+40px each with no canvas-bound check) - a real,
-            # confirmed bug on a realistic workflow combining a 3-way
-            # branch (forcing this tree style), a retry loop AND a forward
-            # skip in one diagram, where the rail ran straight off the
-            # right edge of the canvas. A LABELLED branch condition
-            # (`has_branch_badge`) stays on the rail+bead path below,
-            # unchanged, since its own condition already needs a badge
-            # there and that shape already renders cleanly today.
-            is_back_edge = level_of[edge.target] <= level_of[edge.source]
-            direction = "back" if is_back_edge else "forward"
-            if is_back_edge:
-                _retry_index += 1
-                badge_index = _retry_index
-            else:
-                _skip_index += 1
-                badge_index = _skip_index
-            target_label = by_id[edge.target].label if edge.target in by_id else edge.target
+            # condition of its own). A process-role source already drew
+            # this reference as an in-box chip (see the pre-pass above,
+            # `_skip_chips_by_id`/`_ideal_process_box_size`'s own
+            # `skip_chips` docstring for the full reasoning) - no badge,
+            # no lead-in line, nothing left to draw here; drawing one
+            # anyway would duplicate the reference AND reintroduce the
+            # exact lead-in-line-crosses-a-sibling's-drop-line bug the
+            # chip was built to eliminate.
+            if roles.get(edge.source) == "process":
+                return
+            # A decision/start/end source has no label row to hold a
+            # chip, so it keeps the client's own universal rule - a
+            # compact reference badge beside the SOURCE, never a long
+            # rail line to the target - same `_retry_reference_badge`
+            # convention `_layout_standard_flowchart`/`_layout_flow_
+            # network` already use (see that function's own docstring).
+            # This tree style's own `rail_x` used to grow unboundedly as
+            # several such edges stacked (+40px each with no canvas-
+            # bound check) - a real, confirmed bug on a realistic
+            # workflow combining a 3-way branch (forcing this tree
+            # style), a retry loop AND a forward skip in one diagram,
+            # where the rail ran straight off the right edge of the
+            # canvas. A LABELLED branch condition (`has_branch_badge`)
+            # stays on the rail+bead path below, unchanged, since its
+            # own condition already needs a badge there and that shape
+            # already renders cleanly today.
+            badge_index, direction, target_label = _badge_info_by_edge[(edge.source, edge.target)]
             left_edge = x1 + 24.0
             # A sibling sharing this row (this tree style routinely holds
             # 2+ nodes per row) can sit directly under this badge's own

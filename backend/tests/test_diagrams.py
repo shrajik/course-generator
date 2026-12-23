@@ -1774,6 +1774,163 @@ def test_flow_chart_tree_loop_back_branch_gets_a_real_badge_not_just_its_sibling
     assert key_arrow not in text, "the loop-back branch's condition leaked into the plain Key table"
 
 
+def _three_way_branch_skip_fixture(
+    skip_siblings: tuple[str, ...], *, close_label: str = "Close incident",
+) -> tuple[list[DiagramNode], list[DiagramEdge]]:
+    """The exact real-world shape of the skip-badge-sweep bug fixed via an
+    in-box reference chip (see `_ideal_process_box_size`'s own
+    `skip_chips` docstring): a genuine 3-way branch (forces tree style,
+    `flow_chart_requires_tree_style`) where `skip_siblings` names which
+    of "low"/"medium"/"high" short-circuit straight to `close` with an
+    UNLABELLED edge - a fast path skipping its own normal handling step
+    entirely - while every other sibling keeps its normal 2-hop chain
+    through a dedicated handling step and `verify`. This is `low`'s own
+    real shape in `_demo_18_complex_incident_flow` (the fixture that
+    first surfaced the bug: the skip edge's lead-in line crossed a
+    sibling's own ordinary drop line through the same row-gap)."""
+    nodes = [
+        DiagramNode(id="start", label="Incident detected"),
+        DiagramNode(id="triage", label="Triage severity"),
+        DiagramNode(id="low", label="Low severity"),
+        DiagramNode(id="medium", label="Medium severity"),
+        DiagramNode(id="high", label="High severity"),
+        DiagramNode(id="verify", label="Verify resolution"),
+        DiagramNode(id="close", label=close_label),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="triage"),
+        DiagramEdge(source="triage", target="low", label="Low"),
+        DiagramEdge(source="triage", target="medium", label="Medium"),
+        DiagramEdge(source="triage", target="high", label="High"),
+    ]
+    for sibling, handle_label in (("low", "Monitor"), ("medium", "Mitigate"), ("high", "Escalate")):
+        if sibling in skip_siblings:
+            edges.append(DiagramEdge(source=sibling, target="close"))
+        else:
+            handle_id = f"handle_{sibling}"
+            nodes.append(DiagramNode(id=handle_id, label=f"{handle_label} {sibling}"))
+            edges.append(DiagramEdge(source=sibling, target=handle_id))
+            edges.append(DiagramEdge(source=handle_id, target="verify"))
+    edges.append(DiagramEdge(source="verify", target="close"))
+    return nodes, edges
+
+
+@pytest.mark.parametrize("skip_sibling", ["low", "medium", "high"])
+def test_flow_chart_tree_style_skip_edge_renders_as_an_in_box_chip_not_a_crossing_line(skip_sibling):
+    """Root-cause fix for a real, confirmed bug: an unlabelled skip/retry
+    edge used to draw a floating badge beside its source PLUS a
+    horizontal lead-in line through the row-gap, and that line could
+    cross a sibling's own ordinary drop line sharing the same row-gap -
+    a full-height vertical obstacle no horizontal-line jog can route
+    around (three routing attempts confirmed this: pushing the badge
+    right, a vertical jog, dropping below the next row all either left
+    the collision or moved it onto a different node). The fix sidesteps
+    the whole crossing-geometry problem by construction: a process-role
+    source now draws the reference as a small chip INSIDE its own box -
+    no badge, no lead-in line, nothing left to cross anything with -
+    regardless of which of the three siblings in a genuine 3-way branch
+    owns the skip edge."""
+    nodes, edges = _three_way_branch_skip_fixture((skip_sibling,))
+    spec = DiagramSpec(kind="flow_chart", title=f"Incident response - {skip_sibling} fast path", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+    node_groups = re.findall(r'<g class="diagram-node"[^>]*>.*?</g>', text, re.S)
+    chip_owner = [g for g in node_groups if f'data-node-id="{skip_sibling}"' in g]
+    assert len(chip_owner) == 1
+    assert re.search(r"Skip \d+: Close incident", chip_owner[0]), (
+        "the skip reference must render as a chip INSIDE its own source node's group, not a floating badge"
+    )
+
+
+def test_flow_chart_tree_style_two_different_siblings_each_get_their_own_skip_chip():
+    """Two siblings in the SAME 3-way branch can each independently skip
+    their own normal handling step - both must get their own chip in
+    their own box, never sharing or dropping either reference."""
+    nodes, edges = _three_way_branch_skip_fixture(("low", "high"))
+    spec = DiagramSpec(kind="flow_chart", title="Incident response - two fast paths", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+    node_groups = re.findall(r'<g class="diagram-node"[^>]*>.*?</g>', text, re.S)
+    low_group = next(g for g in node_groups if 'data-node-id="low"' in g)
+    high_group = next(g for g in node_groups if 'data-node-id="high"' in g)
+    assert re.search(r"Skip \d+: Close incident", low_group)
+    assert re.search(r"Skip \d+: Close incident", high_group)
+
+
+def test_flow_chart_tree_style_one_sibling_with_two_skip_edges_gets_two_stacked_chips():
+    """A single sibling can skip ahead to TWO different distant targets
+    (e.g. closing the incident AND separately notifying the lead) - both
+    references must render as their own chip, stacked in the SAME box,
+    never one overwriting or displacing the other. `role="process"` is
+    an explicit override here (the same one the flowchart editor's own
+    "Edit Visuals" UI sets - see `_flowchart_role`'s own docstring):
+    2+ raw outgoing edges is a DECISION by construction regardless of
+    content, so a plain process step with two skip-forward references
+    and no real branch condition needs it to keep its own process-box
+    shape (and therefore its own chip) instead of becoming a diamond."""
+    nodes = [
+        DiagramNode(id="start", label="Incident detected"),
+        DiagramNode(id="triage", label="Triage severity"),
+        DiagramNode(id="low", label="Low severity", role="process"),
+        DiagramNode(id="medium", label="Medium severity"),
+        DiagramNode(id="high", label="High severity"),
+        DiagramNode(id="handle_medium", label="Mitigate medium"),
+        DiagramNode(id="handle_high", label="Escalate high"),
+        DiagramNode(id="verify", label="Verify resolution"),
+        DiagramNode(id="notify_lead", label="Notify incident lead"),
+        DiagramNode(id="close", label="Close incident"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="triage"),
+        DiagramEdge(source="triage", target="low", label="Low"),
+        DiagramEdge(source="triage", target="medium", label="Medium"),
+        DiagramEdge(source="triage", target="high", label="High"),
+        DiagramEdge(source="low", target="close"),
+        DiagramEdge(source="low", target="notify_lead"),
+        DiagramEdge(source="medium", target="handle_medium"),
+        DiagramEdge(source="high", target="handle_high"),
+        DiagramEdge(source="handle_medium", target="verify"),
+        DiagramEdge(source="handle_high", target="verify"),
+        DiagramEdge(source="verify", target="notify_lead"),
+        DiagramEdge(source="notify_lead", target="close"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", title="Incident response - low has two fast paths", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+    node_groups = re.findall(r'<g class="diagram-node"[^>]*>.*?</g>', text, re.S)
+    low_group = next(g for g in node_groups if 'data-node-id="low"' in g)
+    assert low_group.count("Skip ") == 2, "both of low's own skip edges must each get their own chip in the SAME box"
+    assert "Close incident" in low_group
+    # "Notify incident lead" may itself wrap across two <tspan>s inside
+    # its own chip - checked piecewise rather than as one contiguous
+    # substring for that reason.
+    assert "Notify incident" in low_group and "lead" in low_group
+
+
+def test_flow_chart_tree_style_skip_chip_grows_the_box_for_a_long_target_label():
+    """A long target label must grow the chip's own box rather than being
+    silently truncated or overflowing it - the same "grow, don't clip"
+    rule `_ideal_process_box_size` already applies to the main label."""
+    long_label = "Close incident after full post-mortem review and stakeholder sign-off"
+    nodes, edges = _three_way_branch_skip_fixture(("low",), close_label=long_label)
+    spec = DiagramSpec(kind="flow_chart", title="Incident response - long target label", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+    node_groups = re.findall(r'<g class="diagram-node"[^>]*>.*?</g>', text, re.S)
+    low_group = next(g for g in node_groups if 'data-node-id="low"' in g)
+    assert "post-mortem" in low_group, "a long target label must grow the chip's box, not get truncated away"
+    assert "sign-off" in low_group, "the END of a long target label must survive too, not just its first line"
+    assert "…" not in low_group and "&#8230;" not in low_group, "a long target label must never be ellipsis-truncated"
+
+
 def test_flow_chart_branching_style_rotation_covers_standard_and_tree_and_is_deterministic():
     """Diagram-variety fix (same client complaint the flow_chart/smart_art/
     sequence_diagram style rotations already address): a genuine decision/
