@@ -454,6 +454,47 @@ async def test_case3_a_genuinely_unusable_spec_still_withholds(monkeypatch):
     assert not any(f["resolution"] == "rendered_with_unresolved_issues" for f in findings)
 
 
+async def test_case3b_an_oversized_genuinely_branching_flow_chart_ships_as_a_table_not_withheld(monkeypatch):
+    """`_branching_table_fallback`'s own wiring into the `is_usable()`-fail
+    path: 15 labelled nodes with a real branch (one node has 2 outgoing
+    edges) exceeds even the branching exception's loosened 14-node cap, and
+    the branch means `_linear_chain_split` refuses to touch it (its own
+    docstring: splitting by node position would silently drop whichever
+    edge crosses a cut). Before this wiring, this fell straight through to
+    the ordinary withhold - now it ships as a "Step | Action | Next" table
+    instead, carrying every one of the model's own edges, never dropped."""
+    def oversized_branching_builder(user: str) -> dict:
+        nodes = [{"id": f"n{i}", "label": f"Step {i}"} for i in range(15)]
+        edges = [{"source": f"n{i}", "target": f"n{i + 1}", "label": ""} for i in range(14)]
+        edges.append({"source": "n0", "target": "n5", "label": "Shortcut"})  # the real branch
+        return {"kind": "flow_chart", "title": "Oversized branching procedure", "nodes": nodes, "edges": edges}
+
+    monkeypatch.setitem(mock_ai_module._BUILDERS, "DiagramSpec", oversized_branching_builder)
+
+    rendered: dict = {}
+    real_render = diagram_service_module.render_diagram_svg
+
+    def spying_render(spec, theme):
+        rendered["spec"] = spec
+        return real_render(spec, theme)
+
+    monkeypatch.setattr(diagram_service_module, "render_diagram_svg", spying_render)
+
+    settings = get_settings()
+    svc = DiagramService(ai=MockAIClient(settings), settings=settings)
+    block = _diagram_block(purpose="A big branching procedure", diagram_kind="flow_chart")
+    template = load_template("technical")
+
+    ok = await svc.generate_for_block(
+        course_id="course_diagram_case3b", block=block, template=template, course_title="Biology",
+    )
+    assert ok is True
+    assert block.content.get("path") is not None
+    assert block.content.get("omitted_after_qa_failure") is False
+    assert rendered["spec"].render_as_table is True
+    assert len(rendered["spec"].edges) == 15  # every edge kept - none dropped by the fallback
+
+
 async def test_case4_a_confirmed_source_text_contradiction_still_ships_flagged(monkeypatch):
     """Documents CURRENT, deliberately UNCHANGED behaviour - reported as a
     finding needing the user's own decision, not silently altered here: no
@@ -570,6 +611,71 @@ async def test_case7_a_critical_and_cosmetic_issue_together_still_withholds(monk
     findings = block.content.get("visual_qa_findings")
     assert not any(f["resolution"] == "rendered_with_unresolved_issues" for f in findings)
     assert any(f["type"] == "edge_crosses_node" for f in findings)
+
+
+async def test_case7b_edges_cross_withholds_for_a_crossing_minimized_kind(monkeypatch):
+    """Phase C item 2: `edges_cross` is a FOURTH critical kind, but only
+    CONDITIONALLY - for a kind whose own layout deliberately tries to avoid
+    crossings (flow_chart's tree-forcing/barycenter-ordered kinds - see
+    `CROSSING_MINIMIZED_KINDS`), a surviving crossing is the same "something
+    is wrong with the RESULT" signal `edge_crosses_node` already treats as
+    critical, not content forcing an unavoidable one."""
+    monkeypatch.setitem(mock_ai_module._BUILDERS, "DiagramSpec", _simple_flow_chart_builder)
+    monkeypatch.setattr(
+        diagram_service_module, "validate_rendered_svg",
+        lambda svg, kind: [RenderQAIssue("edges_cross", "two edges cross in open space")],
+    )
+
+    settings = get_settings()
+    svc = DiagramService(ai=MockAIClient(settings), settings=settings)
+    block = _diagram_block(purpose="A simple process", diagram_kind="flow_chart")
+    template = load_template("technical")
+
+    ok = await svc.generate_for_block(
+        course_id="course_diagram_case7b", block=block, template=template, course_title="Biology",
+    )
+    assert ok is True
+    assert block.content.get("omitted_after_qa_failure") is True
+    findings = block.content.get("visual_qa_findings")
+    assert any(f["type"] == "edges_cross" for f in findings)
+    assert not any(f["resolution"] == "rendered_with_unresolved_issues" for f in findings)
+
+
+async def test_case7c_edges_cross_stays_cosmetic_for_a_non_crossing_minimized_kind(monkeypatch):
+    """The other half of Phase C item 2's condition: concept_map's own node
+    order never runs through any crossing-reduction pass (see
+    `CROSSING_MINIMIZED_KINDS`'s own comment), so a crossing there can be an
+    unavoidable consequence of the real content - `edges_cross` must stay
+    the existing, unchanged "ship anyway, flagged" cosmetic treatment,
+    exactly as it already was for every kind before this change."""
+
+    def _concept_map_builder(user: str) -> dict:
+        return {
+            "kind": "concept_map",
+            "title": "Simple",
+            "nodes": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+            "edges": [{"source": "a", "target": "b", "label": "relates to"}],
+        }
+
+    monkeypatch.setitem(mock_ai_module._BUILDERS, "DiagramSpec", _concept_map_builder)
+    monkeypatch.setattr(
+        diagram_service_module, "validate_rendered_svg",
+        lambda svg, kind: [RenderQAIssue("edges_cross", "two edges cross in open space")],
+    )
+
+    settings = get_settings()
+    svc = DiagramService(ai=MockAIClient(settings), settings=settings)
+    block = _diagram_block(purpose="A simple relationship", diagram_kind="concept_map")
+    template = load_template("technical")
+
+    ok = await svc.generate_for_block(
+        course_id="course_diagram_case7c", block=block, template=template, course_title="Biology",
+    )
+    assert ok is True
+    assert block.content.get("omitted_after_qa_failure") is False
+    assert block.content.get("path") is not None
+    findings = block.content.get("visual_qa_findings")
+    assert any(f["type"] == "edges_cross" and f["resolution"] == "rendered_with_unresolved_issues" for f in findings)
 
 
 async def test_case8_citation_leaked_into_label_still_withholds(monkeypatch):

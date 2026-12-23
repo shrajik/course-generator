@@ -17,6 +17,7 @@ anything), so this is a genuine "render output" check, not a proxy for one.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
@@ -530,6 +531,33 @@ def ellipsis_truncation_issues(root: ET.Element) -> list[RenderQAIssue]:
     return issues
 
 
+def empty_node_issues(root: ET.Element) -> list[RenderQAIssue]:
+    """Every `<g class="diagram-node">` group with no non-whitespace
+    `<tspan>` text anywhere inside it. A real, confirmed quality gap for
+    the layout-router work: `DiagramNode.label` has no min-length
+    constraint (`label: str = ""`), so a blank or whitespace-only label
+    reaches rendering untouched - a reader sees an empty box with nothing
+    explaining what it represents, exactly the kind of defect `diagram_
+    content_qa`'s pre-render checks (garbled text, leaked citations/prompt
+    instructions) don't catch, since an EMPTY string isn't garbled or
+    leaked, it's simply absent. Scoped to flow_chart/process/decision_tree
+    only at this check's own call site below, not applied kind-
+    agnostically - several other kinds' own decorative/icon-only shapes
+    (e.g. a `class="diagram-decoration"` background element that also
+    happens to sit inside a `diagram-node` wrapper) may legitimately carry
+    no text of their own, which this check has not been audited against."""
+    issues: list[RenderQAIssue] = []
+    for group in root.iter():
+        if _local(group.tag) != "g" or "diagram-node" not in (group.get("class") or "").split():
+            continue
+        has_text = any(
+            _local(el.tag) == "tspan" and (el.text or "").strip() for el in group.iter()
+        )
+        if not has_text:
+            issues.append(RenderQAIssue("empty_node", "a node renders with no visible label text"))
+    return issues
+
+
 def text_overflow_issues(root: ET.Element) -> list[RenderQAIssue]:
     """Every `<g class="diagram-node">` group's own text, checked against
     its own `diagram-box` shape's right edge - using the SAME character-
@@ -736,6 +764,27 @@ _CROSSING_ENDPOINT_TOLERANCE = 6.0
 # tolerance" one. Below this floor, nothing is reported at all.
 _MIN_CROSSINGS_TO_FLAG = 2
 
+# The kinds whose own layout algorithm deliberately avoids edge-edge
+# crossings (barycenter-ordered DAG rows / tree-forcing for the first 8, a
+# genuine crossing-free verification with a table fallback for
+# network_mesh) rather than simply accepting whatever order the content
+# happens to imply - exactly the kinds `validate_rendered_svg` below gates
+# `edge_crossing_issues`/`diagonal_edge_crossing_issues` to (must stay their
+# union; see the comments at each of those two call sites). `DiagramService`
+# imports this to decide which kinds get an `edges_cross` issue PROMOTED
+# from cosmetic to critical/retry: for these kinds a surviving crossing is
+# a real, actionable layout defect (the same reasoning `edge_crosses_node`
+# already uses for every kind), not content forcing an unavoidable one -
+# so a retry has a genuine chance of actually fixing it, unlike a kind
+# whose own order is never reduced for crossings at all (concept_map,
+# er_diagram, class_diagram), where retrying the same way would just as
+# likely reproduce the same crossing.
+CROSSING_MINIMIZED_KINDS = (
+    "flow_chart", "process", "decision_tree", "fishbone",
+    "data_flow_diagram", "org_chart", "hierarchy", "flow_network",
+    "network_mesh",
+)
+
 
 def edge_crossing_issues(root: ET.Element) -> list[RenderQAIssue]:
     """Two DIFFERENT edges' lines crossing each other in open space - a
@@ -790,6 +839,69 @@ def edge_crossing_issues(root: ET.Element) -> list[RenderQAIssue]:
                 f"horizontal run (y={y:.1f}) at ({x:.1f}, {y:.1f})",
             ))
     return issues if len(issues) >= _MIN_CROSSINGS_TO_FLAG else []
+
+
+def _segment_intersection_point(
+    p0: tuple[float, float], p1: tuple[float, float],
+    q0: tuple[float, float], q1: tuple[float, float],
+) -> tuple[float, float] | None:
+    """Where segment p0-p1 and segment q0-q1 cross, strictly inside both -
+    the general line-intersection formula, unlike `edge_crossing_issues`
+    above which only ever handles an axis-aligned horizontal/vertical
+    pair. `None` for parallel/collinear segments or a crossing that falls
+    outside either segment's own span."""
+    x1, y1 = p0
+    x2, y2 = p1
+    x3, y3 = q0
+    x4, y4 = q1
+    denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
+    if abs(denom) < 1e-9:
+        return None
+    t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom
+    u = ((x1 - x3) * (y1 - y2) - (y1 - y3) * (x1 - x2)) / denom
+    if not (0.0 < t < 1.0 and 0.0 < u < 1.0):
+        return None
+    return x1 + t * (x2 - x1), y1 + t * (y2 - y1)
+
+
+def diagonal_edge_crossing_issues(root: ET.Element) -> list[RenderQAIssue]:
+    """Two DIFFERENT edges' own straight segments crossing each other at a
+    genuine interior point - for a kind (currently only network_mesh)
+    whose own layout deliberately guarantees a crossing-free arrangement
+    BEFORE a diagram ever reaches this check (`_reduce_mesh_crossings`'s
+    exhaustive ring-order search, app.render.diagram_renderer, falls
+    through to a lossless table instead whenever no crossing-free order
+    exists) - so, unlike `edge_crossing_issues` above, any crossing found
+    here is a genuine renderer defect, never a structurally-necessary
+    consequence of real content, and is always flagged (no
+    `_MIN_CROSSINGS_TO_FLAG` floor the way that check has).
+
+    `edge_crossing_issues` only ever detects an orthogonal (horizontal-
+    vs-vertical) crossing, since every DAG/tree kind it covers only ever
+    draws right-angle segments - it is structurally blind to two DIAGONAL
+    lines crossing, exactly what a ring layout's own chords are. This
+    uses the general segment-intersection test instead, with the same
+    `_CROSSING_ENDPOINT_TOLERANCE` so two edges legitimately meeting at a
+    shared node is never misread as a crossing in open space."""
+    segments = _edge_segments(root)
+    issues: list[RenderQAIssue] = []
+    for i in range(len(segments)):
+        for j in range(i + 1, len(segments)):
+            for a0, a1 in zip(segments[i], segments[i][1:]):
+                for b0, b1 in zip(segments[j], segments[j][1:]):
+                    point = _segment_intersection_point(a0, a1, b0, b1)
+                    if point is None:
+                        continue
+                    if any(
+                        math.hypot(point[0] - ex, point[1] - ey) < _CROSSING_ENDPOINT_TOLERANCE
+                        for ex, ey in (a0, a1, b0, b1)
+                    ):
+                        continue
+                    issues.append(RenderQAIssue(
+                        "edges_cross",
+                        f"edge {i} crosses edge {j} at ({point[0]:.1f}, {point[1]:.1f})",
+                    ))
+    return issues
 
 
 # Complexity safeguard, not a crossing check: `_layout_standard_flowchart`'s
@@ -1345,19 +1457,50 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         *readability_issues(canvas_w, base_font_size=label_base_size),
         # See edge_crossing_issues' own docstring for why this is gated to
         # the DAG/tree-shaped kinds the client's report was about, rather
-        # than every kind: network_mesh/er_diagram/class_diagram can have
-        # a crossing that's a necessary consequence of their own real
-        # content, not a fixable layout defect.
+        # than every kind: er_diagram/class_diagram can have a crossing
+        # that's a necessary consequence of their own real content, not a
+        # fixable layout defect (neither one's own node order ever runs
+        # through a crossing-reduction pass). `flow_network` joined this
+        # gate once its own node ORDER within a row started going through
+        # the same barycenter crossing-reduction `_layout_hierarchy` uses
+        # (see `_barycenter_order`) - its main connectors are the same
+        # kind of orthogonal elbow path (`M...L...L...L...`) every other
+        # kind in this tuple already draws, so a crossing here is now a
+        # genuine, actionable layout defect rather than content-forced.
+        # See CROSSING_MINIMIZED_KINDS (this module's own, used by
+        # `DiagramService` to decide which kinds also get edges_cross
+        # promoted to a critical/retry issue) - must stay the union of
+        # this tuple and the network_mesh one just below.
         *(
             edge_crossing_issues(root)
-            if kind in (*_STANDARD_FLOWCHART_KINDS, "data_flow_diagram", "org_chart")
+            if kind in (*_STANDARD_FLOWCHART_KINDS, "data_flow_diagram", "org_chart", "hierarchy", "flow_network")
             else []
         ),
+        # network_mesh's own layout guarantees a crossing-free ring order
+        # (or falls through to a table instead) BEFORE this ever runs - a
+        # STRONGER guarantee than the barycenter-ordered kinds above (those
+        # only reduce crossings; this one verifies zero or falls back) -
+        # see `diagonal_edge_crossing_issues`' own docstring for why it
+        # needs its own, non-orthogonal check rather than reusing
+        # `edge_crossing_issues` above, which is structurally blind to
+        # diagonal ring chords.
+        *(diagonal_edge_crossing_issues(root) if kind == "network_mesh" else []),
         # Only `_layout_standard_flowchart` (flow_chart/process) ever
         # writes the `data-side-rail-count` marker this reads - see
         # `excessive_side_rail_issues`' own docstring - so gating here is
         # purely to skip an iteration over `root` for every other kind.
         *(excessive_side_rail_issues(root) if kind in ("flow_chart", "process") else []),
+        # Scoped to the Phase-1 layout-router kinds only, per the audit's
+        # own narrow-scoping convention for new/risky checks (see
+        # `font_size_issues`/`label_overlaps_node_issues` below) - several
+        # other kinds' `diagram-node` groups legitimately wrap a purely
+        # decorative shape with no text of its own, which this check has
+        # not been audited against.
+        *(
+            empty_node_issues(root)
+            if kind in ("flow_chart", "process", "decision_tree")
+            else []
+        ),
         # sequence_diagram joins this exemption for a structural reason no
         # other kind has: `occupancy_ratio` only measures the bounding box
         # of `class="diagram-box"` elements, but this kind's own boxes (the
@@ -1387,20 +1530,39 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         # the render-QA gate. Verified clean against `test_diagrams.py`'s
         # existing er_diagram fixtures plus real rendered-ER screenshots
         # before trusting it, per this comment's own cautionary note.
-        *(label_overlaps_node_issues(root) if kind in ("concept_map", "conceptual", "er_diagram") else []),
-        *(label_overlaps_label_issues(root) if kind in ("concept_map", "conceptual", "er_diagram") else []),
+        # network_mesh added (diagram-correctness redesign, client
+        # reference): it now draws a real inline pill per labelled edge
+        # the same way concept_map/er_diagram do (see `diagram_renderer.
+        # _layout_network_mesh`'s own `_edge_label` call), so it carries
+        # the exact same overlap risk these two checks already exist for.
+        *(
+            label_overlaps_node_issues(root)
+            if kind in ("concept_map", "conceptual", "er_diagram", "network_mesh")
+            else []
+        ),
+        *(
+            label_overlaps_label_issues(root)
+            if kind in ("concept_map", "conceptual", "er_diagram", "network_mesh")
+            else []
+        ),
         # Edge labels can now legitimately shrink their own font below the
         # diagram's main node-label size (see `diagram_renderer._edge_
         # label_layout`'s shrink fallback) - `readability_issues` above
         # only ever checks ONE representative, node-circle font size, so
         # it can no longer be relied on to catch an edge label that
         # shrank below readability on its own. Gated to concept_map/
-        # conceptual, the only kind whose edge labels are currently known
-        # to shrink this way - not the full `font_size_issues` (which
-        # also re-checks node-circle titles against a box-structure floor
-        # that's wrong for ring-style circles, a real, confirmed false
-        # positive), only its edge-label-only half.
-        *(edge_label_font_size_issues(root, canvas_w) if kind in ("concept_map", "conceptual") else []),
+        # conceptual/network_mesh, the only kinds whose edge labels are
+        # currently known to shrink this way (network_mesh's own
+        # `_edge_label_layout` call passes the identical `allow_shrink=
+        # True`) - not the full `font_size_issues` (which also re-checks
+        # node-circle titles against a box-structure floor that's wrong
+        # for ring-style circles, a real, confirmed false positive), only
+        # its edge-label-only half.
+        *(
+            edge_label_font_size_issues(root, canvas_w)
+            if kind in ("concept_map", "conceptual", "network_mesh")
+            else []
+        ),
         # Same reasoning as the edge_crosses_node exemption just below:
         # gantt_chart's tick gridlines are DESIGNED to run collinear with
         # (behind) every task bar in their column - that's the standard
@@ -1410,17 +1572,18 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         # quadrant_bubble_chart) are a background reference grid every
         # bubble legitimately sits on top of, not a connector.
         *(border_collinear_issues(root) if kind not in ("gantt_chart", "quadrant_bubble_chart") else []),
-        # network_mesh draws genuinely undirected connections - plain,
-        # 65%-opacity lines/curves, never an arrowhead marker (see
-        # _layout_network_mesh) - so even a close landing there is a much
-        # smaller visual risk than two actual ARROWHEADS converging (this
-        # check's own motivating case). A real, dense topology (9 edges
-        # across 6 nodes - well past the "2-8 nodes" guidance, closer to a
-        # complete graph than typical real content) can still produce an
-        # occasional few-px-apart landing even after _DUPLICATE_LANDING_
-        # TOLERANCE's fix for the unrelated ER false-positive below -
-        # exempting this kind specifically keeps that fix from also
-        # re-litigating an already-verified-clean network render.
+        # network_mesh now draws a directed arrowhead on every connector
+        # too (diagram-correctness redesign, client reference - see
+        # _layout_network_mesh's own docstring), but the exemption below
+        # is unchanged: it was never really about whether an arrowhead is
+        # drawn, only about how DENSE this kind's own topology can get. A
+        # real, dense topology (9 edges across 6 nodes - well past the
+        # "2-8 nodes" guidance, closer to a complete graph than typical
+        # real content) can still produce an occasional few-px-apart
+        # landing even after _DUPLICATE_LANDING_TOLERANCE's fix for the
+        # unrelated ER false-positive below - exempting this kind
+        # specifically keeps that fix from also re-litigating an
+        # already-verified-clean network render.
         # donut_segments/pie_wedge/flower_petal/bridge_process join for
         # the same reason as their own edge_crosses_node exemption above -
         # this check's `_edge_segments` input picks up each one's own

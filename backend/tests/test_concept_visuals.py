@@ -3829,10 +3829,13 @@ class TestHierarchyTreeRenderer:
         (see `test_a_small_web_with_no_single_hub_renders_as_a_flow_network_svg_not_a_crash`'s
         own docstring for why this is a card grid no longer). a -> b -> c
         -> a is a pure 3-node cycle; `flow_network`'s own back-edge
-        handling (see `_layout_flow_network`'s docstring) draws c -> a as
-        its own muted, dashed "loops back" return arrow and names it in
-        the Key table below, rather than a long line crossing back up
-        through the chart. Still never a crash."""
+        handling (see `_layout_flow_network`'s docstring) never draws a
+        line anywhere near c's own target (a) at all - a real, confirmed
+        client complaint about long routed return lines being confusing -
+        and instead shows a short "Retry 1: a" reference badge beside c,
+        reusing `_retry_reference_badge` (the same convention already
+        used/approved for `flow_chart`'s own back-edges). Still never a
+        crash."""
         entities = [VisualEntity(id=eid, label=eid) for eid in ("a", "b", "c")]
         relationships = [
             SchematicRelationship(source="a", type="contains", target="b"),
@@ -3851,7 +3854,7 @@ class TestHierarchyTreeRenderer:
         plain = " ".join(plain.split())
         for eid in ("a", "b", "c"):
             assert body.count(f"<title>{eid}</title>") == 1
-        assert "loops back" in plain  # c->a named as the one back-edge
+        assert "Retry 1: a" in plain  # c->a shown as a reference badge, not a routed line
 
 
 class TestNewRepresentationsPixelSizeEstimation:

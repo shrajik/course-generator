@@ -469,6 +469,14 @@ _SOURCE_GROUNDING_FINDING_TYPES = frozenset({"contradicts_source_text", "source_
 # than falling through to the resolution-based legacy inference (which
 # would mislabel it "diagram_qa", a module this check never touches).
 _NUMERIC_CONSISTENCY_FINDING_TYPES = frozenset({"numeric_contradicts_source_text"})
+# Phase D content-correctness audit, Layer 1: `diagram_terminology_
+# unsupported` (app.services.diagram_content_qa.diagram_content_support_
+# issues) is the SAME shape of dedicated, deterministic, non-LLM check as
+# `numeric_contradicts_source_text` just above, for the same reason - a
+# token-containment heuristic, not an LLM's own judgment call, so it must
+# not share `_SOURCE_GROUNDING_FINDING_TYPES`'s source value even though
+# both concern source-text support.
+_DIAGRAM_TERMINOLOGY_FINDING_TYPES = frozenset({"diagram_terminology_unsupported"})
 # Visual-generation policy fix: the one-shot `genuinely_educational`/
 # `on_topic` check ImageService now runs on its own deliberately-generic
 # content-safety fallback image - a distinct ImageService decision, not the
@@ -494,6 +502,8 @@ def _visual_qa_source(entry_type: str, resolution: str) -> str:
         return "source_grounding_qa"
     if entry_type in _NUMERIC_CONSISTENCY_FINDING_TYPES:
         return "numeric_consistency_qa"
+    if entry_type in _DIAGRAM_TERMINOLOGY_FINDING_TYPES:
+        return "diagram_content_qa"
     if entry_type in _SAFETY_FALLBACK_FINDING_TYPES:
         return "image_service"
     # Legacy inference, unchanged for every entry type this already covered

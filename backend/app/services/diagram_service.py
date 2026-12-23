@@ -104,7 +104,7 @@ from app.services.diagram_content_qa import (
 )
 from app.services.diagram_label_casing import apply_sentence_case
 from app.services.diagram_qa import DiagramQAResult, evaluate_blueprint, evaluate_schematic
-from app.services.diagram_render_qa import validate_rendered_svg
+from app.services.diagram_render_qa import CROSSING_MINIMIZED_KINDS, RenderQAIssue, validate_rendered_svg
 from app.services.memory_service import MemoryService, get_memory_service
 from app.services.openai_service import AIClient, get_ai_client
 from app.services.quality_framework import visual_qa_finding_entries
@@ -126,7 +126,7 @@ _MAX_CONTENT_QA_RETRIES = 2
 # illustration path's same-day fix): most of `validate_rendered_svg`'s
 # issue kinds are genuine but COSMETIC - a reader can still correctly tell
 # which label belongs to which node/edge, just with imperfect visual
-# polish (`shared_edge_segment`, `edges_cross`, `label_overlaps_node`/
+# polish (`shared_edge_segment`, `label_overlaps_node`/
 # `label_overlaps_label`, `duplicate_arrowhead_side`, `text_overflows_
 # node`, `font_below_minimum`, `text_too_small_after_scaling`,
 # `excessive_whitespace`, `edge_collinear_with_node_border`,
@@ -145,7 +145,28 @@ _MAX_CONTENT_QA_RETRIES = 2
 # three force withholding after the existing corrective retry, the same
 # way `is_usable()`/confirmed garbled text already do - never downgraded
 # to a quality flag.
+#
+# `edges_cross` is a FOURTH, conditionally critical: cosmetic for most
+# relationship kinds (concept_map/er_diagram/class_diagram never run a
+# crossing-reduction pass on their own node order, so a surviving crossing
+# there is often just an unavoidable consequence of the real content - see
+# `CROSSING_MINIMIZED_KINDS`'s own comment), but for a kind whose layout
+# deliberately tries to avoid crossings (barycenter-ordered DAG rows,
+# tree-forcing, or network_mesh's own crossing-free-or-table guarantee), a
+# surviving one is the exact same "something is wrong with the RESULT, not
+# the content" signal `edge_crosses_node` already treats as critical for
+# every kind - and, unlike those other kinds, a retry has a genuine chance
+# of actually fixing it (a different node order/structure can remove it).
 _CRITICAL_RENDER_ISSUE_KINDS = frozenset({"edge_crosses_node", "out_of_canvas", "unparseable_svg"})
+
+
+def _is_critical_render_issue(issue: RenderQAIssue, kind: str) -> bool:
+    """Whether `issue` should withhold the diagram rather than ship with a
+    `rendered_with_unresolved_issues` flag - see `_CRITICAL_RENDER_ISSUE_
+    KINDS`'s own comment for why `edges_cross` alone depends on `kind`."""
+    if issue.kind in _CRITICAL_RENDER_ISSUE_KINDS:
+        return True
+    return issue.kind == "edges_cross" and kind in CROSSING_MINIMIZED_KINDS
 
 DIAGRAM_SYSTEM = """\
 You are two experts working as one: a professor who is a genuine
@@ -2163,6 +2184,38 @@ def _linear_chain_split(spec: DiagramSpec) -> list[DiagramSpec] | None:
     return parts
 
 
+def _branching_table_fallback(spec: DiagramSpec) -> DiagramSpec | None:
+    """The client's LIMITS requirement's own final fallback ("Split se
+    parts chhote na banein toh From | To | Condition table"), for exactly
+    the gap `_linear_chain_split` just above explicitly refuses to touch:
+    a genuinely BRANCHING flow_chart/process/decision_tree still over its
+    own node cap even after `DiagramSpec.is_usable()`'s own branching
+    exception already loosens that cap to 14 (see that method's own "a
+    real decision/branch always reads as structurally varied" comment) -
+    a rare, genuinely oversized case, not the ordinary 9-node ceiling most
+    diagrams hit. `_linear_chain_split` can't rescue it (cutting a
+    branching graph by node POSITION would silently drop whichever edge
+    crosses a cut, exactly why that function refuses to touch one), so the
+    only way to keep every edge the model actually connected - never
+    drop one - is to stop drawing boxes-and-arrows at all: returns a copy
+    of `spec` with `render_as_table=True` (see that field's own docstring
+    and `app.render.diagram_renderer._layout_edge_table`), a "Step |
+    Action | Next" table with one row per node and every one of its
+    outgoing edges as a chip in "Next" - scaling to any node/edge count a
+    reader can still scan top to bottom even once it's far too dense to
+    read as a picture.
+
+    `None` whenever this doesn't apply: the wrong kind (this fallback is
+    only meaningful for the 3 kinds the structure-based layout router
+    covers), or no edges at all (an edgeless table would just be an empty
+    box, no better than the ordinary withhold this replaces)."""
+    if spec.normalised_kind() not in ("flow_chart", "process", "decision_tree"):
+        return None
+    if not spec.edges:
+        return None
+    return spec.model_copy(deep=True, update={"render_as_table": True})
+
+
 # Retry-before-withhold for `is_usable()`'s own per-kind requirements beyond
 # node count (diagram quality audit follow-up): node count already gets a
 # real retry chance via `needs_consolidation`/`_complexity_mismatch_issue`
@@ -2951,7 +3004,7 @@ class DiagramService:
                         # normal QA treatment below (it's simply `spec` from
                         # here on).
                         if any(
-                            issue.kind in _CRITICAL_RENDER_ISSUE_KINDS
+                            _is_critical_render_issue(issue, later_part.normalised_kind())
                             for issue in validate_rendered_svg(later_svg, kind=later_part.normalised_kind())
                         ):
                             parts = None
@@ -2978,19 +3031,28 @@ class DiagramService:
                     for later_part, later_svg, later_width, later_height in rendered_later_parts
                 ]
             else:
-                log.info(
-                    "Diagram spec for %s (kind=%s) is not usable (%s nodes, %s edges) - withholding "
-                    "rather than falling back to an unrelated AI illustration",
-                    block.id, spec.normalised_kind(), len(spec.nodes), len(spec.edges),
-                )
-                _withhold_structured_diagram(
-                    block,
-                    detail=(
-                        f"The generated {spec.normalised_kind()} diagram did not have enough usable "
-                        "structure (labelled nodes/edges) to render."
-                    ),
-                )
-                return True
+                table_spec = _branching_table_fallback(spec)
+                if table_spec is not None:
+                    log.info(
+                        "Diagram for %s (kind=%s) had %s nodes/%s edges, over the usable cap and not a "
+                        "linear chain - rendering as a Step/Action/Next table instead of withholding",
+                        block.id, spec.normalised_kind(), len(spec.nodes), len(spec.edges),
+                    )
+                    spec = table_spec
+                else:
+                    log.info(
+                        "Diagram spec for %s (kind=%s) is not usable (%s nodes, %s edges) - withholding "
+                        "rather than falling back to an unrelated AI illustration",
+                        block.id, spec.normalised_kind(), len(spec.nodes), len(spec.edges),
+                    )
+                    _withhold_structured_diagram(
+                        block,
+                        detail=(
+                            f"The generated {spec.normalised_kind()} diagram did not have enough usable "
+                            "structure (labelled nodes/edges) to render."
+                        ),
+                    )
+                    return True
 
         # Structural usability (right number of labelled nodes/edges) says
         # nothing about whether the content is actually ABOUT the brief -
@@ -3265,8 +3327,8 @@ class DiagramService:
         # comment) and cosmetic. Critical issues withhold, the same
         # treatment `is_usable()`/confirmed-garbled-text already get -
         # structurally unable to be downgraded to a quality flag.
-        critical_render_issues = [issue for issue in issues if issue.kind in _CRITICAL_RENDER_ISSUE_KINDS]
-        issues = [issue for issue in issues if issue.kind not in _CRITICAL_RENDER_ISSUE_KINDS]
+        critical_render_issues = [issue for issue in issues if _is_critical_render_issue(issue, spec.normalised_kind())]
+        issues = [issue for issue in issues if not _is_critical_render_issue(issue, spec.normalised_kind())]
         if critical_render_issues:
             # Universal kind-fallback safety net: this kind's own layout
             # geometry failed CRITICALLY twice in a row now (the initial
@@ -3312,14 +3374,19 @@ class DiagramService:
                         [] if fallback_spec.normalised_kind() in _exempt_kinds
                         else validate_rendered_svg(fallback_svg, kind=fallback_spec.normalised_kind())
                     )
-                    fallback_critical = [i for i in fallback_issues if i.kind in _CRITICAL_RENDER_ISSUE_KINDS]
+                    fallback_critical = [
+                        i for i in fallback_issues if _is_critical_render_issue(i, fallback_spec.normalised_kind())
+                    ]
                     if not fallback_critical:
                         log.info(
                             "Diagram for %s recovered via a different kind (%s -> %s) after a critical "
                             "rendered-geometry issue", block.id, spec.normalised_kind(), fallback_spec.normalised_kind(),
                         )
                         spec, svg_bytes, width, height = fallback_spec, fallback_svg, fallback_w, fallback_h
-                        issues = [i for i in fallback_issues if i.kind not in _CRITICAL_RENDER_ISSUE_KINDS]
+                        issues = [
+                            i for i in fallback_issues
+                            if not _is_critical_render_issue(i, fallback_spec.normalised_kind())
+                        ]
                         critical_render_issues = []
             except Exception as exc:  # noqa: BLE001 - keep the original failure, don't fail the block
                 log.warning("Diagram kind-fallback retry failed for %s: %s", block.id, exc)

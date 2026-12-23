@@ -58,7 +58,9 @@ from collections.abc import Sequence
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import Settings, get_settings
-from app.schemas.diagram import DiagramSpec
+from app.course.fact_check import normalise_numbers
+from app.ingestion.retrieval import tokenize
+from app.schemas.diagram import DIAGRAM_KINDS, DiagramSpec
 from app.services.diagram_qa import DiagramQAIssue, DiagramQAResult, _looks_garbled
 from app.services.numeric_consistency_qa import (
     IDENTIFIER_VALUE_NEEDS_REVIEW,
@@ -137,6 +139,17 @@ PROMPT_INSTRUCTION_LEAKED_INTO_LABEL = "prompt_instruction_leaked_into_label"
 # diagram-specific duplicate.
 CONTRADICTS_SOURCE_TEXT = "contradicts_source_text"
 SOURCE_GROUNDING_UNSUPPORTED = "source_grounding_unsupported"
+# Phase D content-correctness audit, Layer 1: a FREE, deterministic,
+# zero-extra-API-call counterpart to the LLM-judged `source_grounding_
+# unsupported` just above - see `diagram_content_support_issues`'s own
+# docstring. Distinct reason string, same precedent `numeric_contradicts_
+# source_text` (app.services.numeric_consistency_qa) already sets for a
+# deterministic check living alongside this module's AI-judged ones:
+# `quality_framework._visual_qa_source` dispatches by an explicit
+# reason-string set, so reusing `SOURCE_GROUNDING_UNSUPPORTED` here would
+# blur a token-containment heuristic with an LLM's own judgment call,
+# genuinely ambiguous to that dispatch, not merely a style mismatch.
+UNVERIFIED_DIAGRAM_TERMINOLOGY = "diagram_terminology_unsupported"
 # Learning-effectiveness follow-up (diagram quality audit, Phase 2/6 of the
 # "big 5" deferred items): two new judgments piggybacked onto this SAME
 # existing content-critique call (no new LLM call, no new dependency, same
@@ -151,26 +164,33 @@ SOURCE_GROUNDING_UNSUPPORTED = "source_grounding_unsupported"
 AUDIENCE_MISMATCH = "diagram_audience_mismatch"
 UNNECESSARILY_COMPLEX = "diagram_unnecessarily_complex"
 
-# Kinds this module ever grades - every other normalised_kind() (schematic,
-# concept_experience) already has its own dedicated semantic check and is a
-# deliberate no-op here, never a silent double-charge of two LLM calls for
-# the same spec. `periodic_table` joins that deliberate-no-op set for a
-# different reason: its grid is real, hardcoded ground truth (app.render.
-# periodic_table_data), never model-authored - there is nothing for an LLM
-# to grade, and asking one to "verify" a fixed, already-correct dataset only
-# risks a false content-QA complaint about something that was never wrong.
-_GRADED_KINDS = frozenset(
-    {
-        "flow_chart", "process", "cycle", "hierarchy", "comparison", "smart_art",
-        "concept_map", "data_flow_diagram", "er_diagram", "swimlane",
-        "pyramid", "matrix", "radial_mindmap", "venn", "chevron_process", "timeline", "staircase_process",
-        "balance_comparison", "nested_circles", "network_mesh", "decision_tree", "fishbone",
-        "layered_diagram", "gantt_chart", "funnel", "honeycomb", "puzzle_pieces", "gears_process",
-        "donut_segments", "pie_wedge", "wavy_journey_path", "progress_rings", "orbit_diagram",
-        "bridge_process", "chain_links", "flower_petal", "hourglass_diagram", "org_chart",
-        "circuit_schematic",
-    }
-)
+# Kinds this module ever grades - every `DIAGRAM_KINDS` entry EXCEPT the
+# small, explicitly-reasoned exclusion set below, never a hand-maintained
+# allowlist. Phase D content-correctness audit (real, confirmed gap): the
+# allowlist this replaced was written once, early, and never kept in step
+# as new kinds were added over this project's life - `flow_network`,
+# `class_diagram`, `sequence_diagram`, `architecture_diagram` and ~30
+# others (every RELATIONSHIP_KINDS/SEQUENTIAL_KINDS member not explicitly
+# excluded below) had silently NEVER been graded for on-topic/specific/
+# source-grounding content at all, including this exact session's own
+# `flow_network` work - any label or edge it ever generates could
+# contradict a chapter's own source text and nothing in the pipeline would
+# ever catch it. Deriving this from `DIAGRAM_KINDS` itself means a FUTURE
+# new kind is graded by default too, unless it earns its own exclusion
+# below - the same failure mode can't quietly recur.
+#
+# `schematic`/`concept_experience` already have their own dedicated
+# semantic check (`diagram_qa`/`concept_qa`) - grading them again here
+# would be a silent double-charge of two LLM calls for the same spec, not
+# an additional safeguard. `periodic_table` is real, hardcoded ground
+# truth (app.render.periodic_table_data), never model-authored - there is
+# nothing for an LLM to grade, and asking one to "verify" a fixed,
+# already-correct dataset only risks a false content-QA complaint about
+# something that was never wrong. `graph` is the same shape of exclusion:
+# its real content is numeric (`DiagramNode`-free `functions`/`categories`/
+# `series` data - see `DiagramSpec.is_usable()`'s own `graph` branch), not
+# the node/edge LABELS this module's `ContentCritique` was built to judge.
+_GRADED_KINDS = frozenset(DIAGRAM_KINDS) - {"schematic", "concept_experience", "periodic_table", "graph"}
 
 
 class ContentCritique(BaseModel):
@@ -503,6 +523,103 @@ def _cited_source_title_leak_issues(spec: DiagramSpec, cited_source_titles: Sequ
     )]
 
 
+# A label needs at least this many distinct, non-stopword tokens (after
+# `tokenize`) to be judged at all - the short-label analogue of `app.course.
+# fact_check.is_candidate`'s own "too short to be a meaningful claim"
+# floor (that one uses `MIN_CONTENT_TOKENS=5`, sized for whole prose
+# sentences; a diagram label is typically 2-5 WORDS total, most of them
+# stopwords once tokenized, so the same floor would silently skip nearly
+# every real label). Below this, a bare structural label ("Step 1",
+# "Input", "Start", "Yes") is skipped rather than flagged - it makes no
+# claim at all for a reader to verify, so there is nothing here to check.
+_MIN_CLAIM_CONTENT_TOKENS = 2
+
+
+def diagram_content_support_issues(spec: DiagramSpec, source_excerpt: str) -> list[DiagramQAIssue]:
+    """Phase D content-correctness audit, Layer 1: a FREE, deterministic,
+    zero-extra-API-call counterpart to `_GROUNDING_QUESTION`'s own LLM
+    judgment (see `UNVERIFIED_DIAGRAM_TERMINOLOGY`'s own comment on why it
+    gets a distinct reason string) - reuses `app.course.fact_check`'s own
+    token-containment primitives (`tokenize`/`normalise_numbers`, the EXACT
+    same ones the text-only fact-checker already runs against the course's
+    uploaded source library) applied here to a diagram's own node/edge
+    labels against the chapter's own `source_excerpt` instead. A no-op
+    whenever there's no `source_excerpt` to check against - same "absence
+    of an excerpt is never itself a reason to flag anything" contract
+    `_numeric_contradiction_issues` already keeps.
+
+    Deliberately an AMBIGUOUS finding (`deterministic=False`, the same
+    treatment `IDENTIFIER_VALUE_NEEDS_REVIEW` already gets), never a
+    CONFIRMED short-circuit: token overlap is a crude, lexical proxy for
+    "this is genuinely unsupported", not proof of it - a legitimate
+    paraphrase, an abbreviation (e.g. "IAM" for "Identity and Access
+    Management"), or equivalent terminology the source text simply
+    expresses differently would share zero raw tokens with the source
+    while being entirely correct, exactly the false-positive risk the
+    request this closes explicitly warned against. This never withholds or
+    short-circuits anything on its own - it only ever ADDS a candidate for
+    the existing LLM critique call (which already runs for every graded
+    kind regardless, so this costs no extra API call of its own) to
+    separately confirm or dismiss, and rides into the same bounded retry
+    loop every other content-QA issue already uses.
+
+    Flags a label only when it shares NOT EVEN ONE real token with the
+    source text - any shared term at all, even one word of a multi-word
+    phrase, is treated as support. This generous, false-positive-averse
+    bias is deliberate: the request this closes explicitly says "do not
+    flag every individual word as an unsupported claim" and "avoid false
+    positives for legitimate paraphrasing... and equivalent terminology" -
+    a near-miss on wording is exactly what the separate LLM judgment
+    (which understands meaning, not just tokens) is for; this layer's own
+    job is only to flag the much narrower, much safer case of a label that
+    is a complete lexical stranger to the chapter's own text."""
+    if not source_excerpt.strip():
+        return []
+    source_tokens = set(tokenize(normalise_numbers(source_excerpt)))
+    if not source_tokens:
+        return []
+
+    unsupported: list[str] = []
+    seen: set[str] = set()
+
+    def _check(label: str) -> None:
+        plain = label.strip()
+        if not plain or plain.lower() in seen:
+            return
+        claim_tokens = tokenize(normalise_numbers(plain))
+        # A bare digit ("Step 1", "Phase 2") is a sequence marker, not
+        # terminology - doesn't count toward "this label makes a real
+        # claim" (numeric mismatches have their own dedicated, far more
+        # precise check just below: `_numeric_contradiction_issues`).
+        meaningful_tokens = [t for t in claim_tokens if not t.isdigit()]
+        if len(set(meaningful_tokens)) < _MIN_CLAIM_CONTENT_TOKENS:
+            return
+        if any(token in source_tokens for token in claim_tokens):
+            return
+        seen.add(plain.lower())
+        unsupported.append(plain)
+
+    for node in spec.nodes:
+        _check(node.label)
+        if node.detail.strip():
+            _check(node.detail)
+    for edge in spec.edges:
+        if edge.label.strip():
+            _check(edge.label)
+
+    if not unsupported:
+        return []
+    examples = "; ".join(unsupported[:5])
+    return [DiagramQAIssue(
+        UNVERIFIED_DIAGRAM_TERMINOLOGY,
+        "These labels share no word at all with the course's own text, so a reviewer should confirm "
+        f"they genuinely belong here: {examples}. If they're correct, consider rephrasing using the "
+        "chapter's own terminology where a natural equivalent exists; a reasonable illustrative "
+        "label that simply isn't phrased identically to the source text is fine as-is.",
+        deterministic=False,
+    )]
+
+
 def _numeric_contradiction_issues(spec: DiagramSpec, source_excerpt: str) -> tuple[list[DiagramQAIssue], list[DiagramQAIssue]]:
     """Layer 0 (Canonical Visual Spec milestone): the same deterministic,
     zero-API-call reasoning `_garbled_label_issues` already uses above,
@@ -705,4 +822,5 @@ async def evaluate_content(
     # issues`'s own docstring on why an ambiguous short-identifier finding
     # must still let this LLM critique run, rather than replacing it.
     issues.extend(numeric_review)
+    issues.extend(diagram_content_support_issues(spec, source_excerpt))
     return DiagramQAResult(issues=issues)

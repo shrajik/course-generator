@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import heapq
+import itertools
 import math
 import re
 import uuid
@@ -97,6 +98,21 @@ RING_LABEL_SIZE = 19.0
 # this module can already tell will fail that check.
 _RING_LABEL_MAX_CANVAS_WIDTH = CONTENT_WIDTH * RING_LABEL_SIZE / 11.0
 KEY_TABLE_LABEL_SIZE = 16.0  # diagram-correctness audit: raised to clear this module's own >=12px post-scale detail-line target (raw >=15.9)
+# Diagram-correctness audit, same class of bug this module's own
+# KEY_TABLE_LABEL_SIZE fix above already caught once: `_decision_branch_
+# badge` (base_size=11.0, min_size=8.5) and `_status_badge_pill`
+# (hardcoded, unscaled font-size="11") both drew well under this module's
+# own >=12px post-scale target - confirmed directly in a real dense
+# side-rail render (a live `_demo_4_dense_side_rails` branch badge shrank
+# to 10.8px raw, ~8.2px once actually placed on a page), and the status
+# pill's hardcoded "11" never had ANY shrink-to-fit protection at all, so
+# every single one always rendered under floor. `BRANCH_BADGE_MIN_SIZE`
+# reuses KEY_TABLE_LABEL_SIZE itself (16.0, raw >=15.9 for the identical
+# target) rather than a near-duplicate constant; `_fit_boxed_text`'s own
+# last resort (ellipsis truncation) takes over for a label that genuinely
+# can't fit even at this floor, never shrinking the font itself below it.
+BRANCH_BADGE_BASE_SIZE = 17.0
+BRANCH_BADGE_MIN_SIZE = KEY_TABLE_LABEL_SIZE
 BADGE_RADIUS = 15.0
 _SANS_RATIO = 0.56
 # Bold glyphs are noticeably wider than the plain-weight ratio above
@@ -5822,18 +5838,27 @@ def _status_badge_pill(cx_left: float, cy: float, label: str) -> str:
     real textbook decision-flow diagram uses, reusing this module's own
     shadow/sheen polish (see _SHADOW_FILTER_ID) for consistency with every
     other badge/box this file now draws. Returns (svg, width) so the
-    caller can reserve exactly the room this pill actually used."""
+    caller can reserve exactly the room this pill actually used.
+
+    Diagram-correctness audit: the font size here used to be a hardcoded,
+    unscaled "11" - no `_scaled_font_size`, no shrink-to-fit, nothing -
+    rendering at ~8.3px once actually placed on a page, well under this
+    module's own >=12px post-scale target (see KEY_TABLE_LABEL_SIZE's own
+    comment for that derivation), every single time this badge was ever
+    drawn. Now matches its own row neighbours (`row_font`/`detail_font`
+    just above in `_key_table_rows`, which already use this exact size)."""
     fill, stroke, text_color = _STATUS_BADGE_COLORS[_status_badge_kind(label)]
     text = label.strip().upper()
-    pill_w = max(44.0, len(text) * 7.2 + 16.0)
-    pill_h = 20.0
+    font_size = _scaled_font_size(KEY_TABLE_LABEL_SIZE)
+    pill_w = max(64.0, len(text) * (KEY_TABLE_LABEL_SIZE * _BOLD_RATIO) + 16.0)
+    pill_h = 24.0
     x = cx_left
     y = cy - pill_h / 2
     return (
         f'<rect x="{x:.1f}" y="{y:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" rx="{pill_h / 2:.1f}" '
         f'fill="{fill}" stroke="{stroke}" stroke-width="1.5" filter="url(#{_SHADOW_FILTER_ID})"/>'
-        f'<text x="{x + pill_w / 2:.1f}" y="{cy + 4.0:.1f}" font-size="11" font-weight="700" '
-        f'fill="{text_color}" text-anchor="middle">{escape(text)}</text>'
+        f'<text x="{x + pill_w / 2:.1f}" y="{cy + font_size * 0.32:.1f}" font-size="{font_size:.1f}" '
+        f'font-weight="700" fill="{text_color}" text-anchor="middle">{escape(text)}</text>'
     ), pill_w
 
 
@@ -5898,12 +5923,40 @@ def _decision_branch_badge(
     fill, stroke, text_color = _STATUS_BADGE_COLORS.get(kind, _NEUTRAL_BRANCH_BADGE_COLORS)
     text = label.strip()
     text = text if kind else (text[:1].upper() + text[1:] if text else text)
-    pill_h = 22.0 if height_override is None else min(_MAX_BADGE_OVERRIDE_H, max(_MIN_BADGE_OVERRIDE_H, height_override))
-    pill_w = max(46.0, len(text) * 6.6 + 18.0)
+    _badge_padding = 5.0
+    pill_w = max(71.0, len(text) * (BRANCH_BADGE_BASE_SIZE * _BOLD_RATIO) + 18.0)
     if width_override is not None:
         pill_w = min(_MAX_BADGE_OVERRIDE_W, max(_MIN_BADGE_OVERRIDE_W, width_override))
     elif max_width is not None:
         pill_w = min(pill_w, max(40.0, max_width))
+    if height_override is None:
+        # Diagram-correctness audit, continued: raising the font floor
+        # above means a longer condition no longer fits on the single
+        # line this pill used to force at any cost by shrinking the font
+        # arbitrarily small - two SIMILAR-sounding sibling branches (e.g.
+        # "weak, non-degenerate" vs "weak, degenerate") would otherwise
+        # both truncate down to the same ambiguous "weak,…", genuinely
+        # losing the one word that told them apart. Pre-measuring at the
+        # FULL base size (never the shrunk floor - the floor only ever
+        # needs FEWER lines, so base is the real worst case) and growing
+        # to a second line when needed keeps the badge at its full,
+        # comfortably readable size instead of shrinking OR truncating;
+        # a label needing even more than 2 lines still falls back to
+        # `_fit_boxed_text`'s own ellipsis truncation on the 2nd line,
+        # same safety net as always, just a more generous one. The
+        # common one-line case (the overwhelming majority of real
+        # labels - "Yes"/"No"/"If cache hit") keeps today's unchanged
+        # 22.0 pill, since this caller's own gap-widening logic (see
+        # `_layout_decision_tree`'s `extra_gap_for_badge`) already reacts
+        # correctly to a taller `real_h` only when one is actually
+        # returned.
+        _usable_w_for_lines = max(pill_w - 2 * _badge_padding, 10.0)
+        _needed_lines = len(
+            _wrap(text, font_size=BRANCH_BADGE_BASE_SIZE, width=_usable_w_for_lines, max_lines=2, bold=True)
+        ) or 1
+        pill_h = 22.0 if _needed_lines <= 1 else (2 * BRANCH_BADGE_BASE_SIZE * LINE_HEIGHT + 2 * _badge_padding)
+    else:
+        pill_h = min(_MAX_BADGE_OVERRIDE_H, max(_MIN_BADGE_OVERRIDE_H, height_override))
     x = cx - pill_w / 2
     y = cy - pill_h / 2
     # The "diagram-box" class (which the frontend's `measureNodeBox` looks
@@ -5934,11 +5987,108 @@ def _decision_branch_badge(
         f'filter="url(#{_SHADOW_FILTER_ID})"/>'
         + _fit_boxed_text(
             cx, cy, text, width=pill_w, height=pill_h, color=text_color, theme=theme,
-            base_size=11.0, min_size=8.5, padding=5.0,
+            base_size=BRANCH_BADGE_BASE_SIZE, min_size=BRANCH_BADGE_MIN_SIZE, padding=5.0,
         )
     )
     if badge_id:
         svg = f'<g class="diagram-node diagram-badge" data-node-id="{escape(badge_id)}" tabindex="0" role="group">{svg}</g>'
+    return svg, pill_w, pill_h
+
+
+# A dedicated, warm colour for a retry/loop-back REFERENCE pill (never the
+# generic grey/slate `_NEUTRAL_BRANCH_BADGE_COLORS`, and never a status
+# green/red - this isn't a yes/no condition, it is a "goes back to an
+# earlier step" pointer) - matches the amber convention the client's own
+# reference example used for exactly this shape.
+_RETRY_REFERENCE_COLORS = ("#fef3c7", "#b45309", "#78350f")  # fill, stroke, text
+
+
+def _retry_reference_badge(
+    cx: float, cy: float, index: int, target_label: str, *, theme: TemplateTheme, max_width: float | None = None,
+    direction: str = "back",
+) -> tuple[str, float, float]:
+    """A short, self-contained "this loops back to an earlier step" pill -
+    "\u21ba Retry N: <target's own label>" - standing in for a long rail
+    connector on a genuine back edge (`ti <= si` in `_layout_standard_
+    flowchart`'s own index space - a real "reassess"/retry loop, never a
+    forward skip-ahead). Root-cause fix for a real, confirmed complaint:
+    several back edges with overlapping-but-not-nested spans (a real
+    "validate -> escalate -> retry" workflow, exactly the client's own
+    reference example) can NOT all be drawn crossing-free by any lane
+    ordering - two spans that partially overlap without one fully
+    containing the other inevitably put one rail's short entry/exit stub
+    across the other's own vertical run, whichever lane order is chosen
+    (confirmed: `_layout_standard_flowchart`'s own narrowest-first lane
+    fix, which DOES eliminate every crossing for genuinely NESTED spans,
+    still left several `edges_cross` issues on this exact shape). Rather
+    than attempt an ever more elaborate routing scheme for a case no
+    simple lane assignment can ever fully solve, this sidesteps it
+    entirely: a back edge never claims a rail lane or draws a line anywhere
+    near the target at all, just this short, clearly-labelled pointer
+    beside the node that loops back - the same "off-page reference" /
+    "connector label" convention real flowcharting tools use for exactly
+    this shape, and the client's own pasted reference design for this
+    workflow. The target itself needs no matching visual change - a
+    reader already reads "Retry N: Validate" as "control returns to the
+    step literally labelled Validate", without tracing a physical line
+    back to it.
+
+    Diagram-correctness audit: base_size=13.0/min_size=10.0 both rendered
+    under this module's own >=12px post-scale target (see
+    BRANCH_BADGE_BASE_SIZE's own comment for the exact derivation and the
+    live, confirmed case that caught this whole class of bug) - raised to
+    match. `real_h` is never used by this badge's own caller (unlike
+    `_decision_branch_badge`'s, which IS load-bearing for row spacing), so
+    the pill can safely grow a little taller too, rather than cramming a
+    bigger font into the old fixed height.
+
+    `direction="forward"` is the same pill for the OTHER case a long rail
+    used to draw: a genuine, unlabelled forward skip-ahead (a "fast path"
+    that jumps past one or more intermediate steps straight to a later one
+    already on the spine, `ti > si + 1` with no branch condition of its own
+    - see the client's own explicit rule, "a branch that skips ahead...
+    never draw a long line, show a badge instead"). Reuses the exact same
+    pointer-not-a-line convention, just a different glyph/verb
+    ("\u21aa Skip N: <target>") so a reader never confuses "control jumps
+    forward to" with "control loops back to". A labelled branch's own
+    side-rail (its condition needs its own badge anyway, drawn separately -
+    see `has_branch_badge` below) is deliberately left on the rail path,
+    unchanged, to avoid touching diagrams that already render and pass."""
+    fill, stroke, text_color = _RETRY_REFERENCE_COLORS
+    glyph = "\u21aa Skip" if direction == "forward" else "\u21ba Retry"
+    label = f"{glyph} {index}: {target_label.strip()}"
+    pill_w = max(92.0, len(label) * (BRANCH_BADGE_BASE_SIZE * _BOLD_RATIO) + 22.0)
+    if max_width is not None:
+        pill_w = min(pill_w, max(92.0, max_width))
+    # Diagram-correctness audit: a narrow `max_width` (a forward skip whose
+    # source sits well into the canvas, little room left before the right
+    # margin - a real, confirmed case: `bad -> done` right beside an
+    # already-wide "Invalid" branch badge) used to force this pill's fixed
+    # single-line 30px height to truncate the target's own label down to
+    # "…", exactly the "never silently drop a real connection" rule this
+    # whole badge exists to satisfy. Same fix as `_decision_branch_badge`'s
+    # own 2-line growth: pre-measure at the full base size and grow taller
+    # instead of truncating - `real_h` is never used by this badge's own
+    # caller (see this function's own docstring), so it can grow safely.
+    # Up to 3 lines, not 2: unlike a branch condition, this pill's own
+    # text IS the only place the target's own full node label appears -
+    # a real, confirmed case ("\u21ba Retry 1: Identity established", a
+    # realistic node label, not a short condition word) still truncated to
+    # "Identity…" at a 2-line cap in a narrow available width.
+    _usable_w_for_lines = max(pill_w - 2 * 8.0, 10.0)
+    _needed_lines = len(
+        _wrap(label, font_size=BRANCH_BADGE_BASE_SIZE, width=_usable_w_for_lines, max_lines=3, bold=True)
+    ) or 1
+    pill_h = 30.0 if _needed_lines <= 1 else (_needed_lines * BRANCH_BADGE_BASE_SIZE * LINE_HEIGHT + 2 * 8.0)
+    x, y = cx - pill_w / 2, cy - pill_h / 2
+    svg = (
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" rx="{pill_h / 2:.1f}" '
+        f'fill="{fill}" stroke="{stroke}" stroke-width="1.5" filter="url(#{_SHADOW_FILTER_ID})"/>'
+        + _fit_boxed_text(
+            cx, cy, label, width=pill_w, height=pill_h, color=text_color, theme=theme,
+            base_size=BRANCH_BADGE_BASE_SIZE, min_size=BRANCH_BADGE_MIN_SIZE, padding=8.0,
+        )
+    )
     return svg, pill_w, pill_h
 
 
@@ -7517,6 +7667,37 @@ def _flowchart_side_connector(
 
 
 
+def _edge_closes_a_cycle(edge: DiagramEdge, out_edges: dict[str, list[DiagramEdge]]) -> bool:
+    """True if `edge.target` can already reach `edge.source` through some
+    OTHER edge in `out_edges` (the graph's own full, unfiltered out-edge
+    map) - i.e. `edge` is a genuine loop-back/retry connector that closes a
+    real cycle, not a forward branch that happens to merge back into the
+    main chain. A real join (e.g. an "Allow" branch and a "Deny" branch
+    both ending at a shared "End") is never mistaken for this: there is no
+    path from "End" back to either branch's own source, so it still
+    correctly counts as a join, while a retry edge (whose target was
+    reached earlier, upstream of its own source) always does have such a
+    path. Shared by `_linearize_flow_chart_order` (excludes a cycle-closing
+    edge from join/branch-ranking decisions - see its own docstring) and
+    `flow_chart_layout_shape` (classifies a diagram with ANY such edge as
+    "loop_flow") - a single cycle-detection implementation, not two."""
+    if edge.source == edge.target:
+        return True
+    seen = {edge.target}
+    stack = [edge.target]
+    while stack:
+        current = stack.pop()
+        if current == edge.source:
+            return True
+        for other in out_edges.get(current, []):
+            if other is edge:
+                continue
+            if other.target not in seen:
+                seen.add(other.target)
+                stack.append(other.target)
+    return False
+
+
 def _linearize_flow_chart_order(nodes: list[DiagramNode], edges: list[DiagramEdge]) -> list[DiagramNode]:
     """Reorders `nodes` for `_layout_standard_flowchart`'s own single-column
     layout so a decision's own branch targets land as close to the decision
@@ -7567,10 +7748,26 @@ def _linearize_flow_chart_order(nodes: list[DiagramNode], edges: list[DiagramEdg
     (never valid, but never crashed on either) is kept exactly where the
     original list had it."""
     by_id = {n.id: n for n in nodes if n.id}
-    out_edges: dict[str, list[DiagramEdge]] = {}
+    all_out_edges: dict[str, list[DiagramEdge]] = {}
     for edge in edges:
         if edge.source in by_id and edge.target in by_id:
-            out_edges.setdefault(edge.source, []).append(edge)
+            all_out_edges.setdefault(edge.source, []).append(edge)
+
+    # Forward-only view of the graph for walk/join purposes: a loop-back
+    # edge's target was already reached via its own legitimate forward
+    # path, so treating it as a second "real predecessor" of that target
+    # (see real_predecessors below) made the join-defer logic wait
+    # forever for a branch that can never arrive before the node is
+    # naturally visited - confirmed on a real retry/escalation workflow,
+    # where every retry target got pushed far down the column waiting on
+    # its own later retry source. Excluding cycle-closing edges here
+    # leaves genuine joins (never part of a cycle) completely unaffected.
+    out_edges: dict[str, list[DiagramEdge]] = {}
+    for source_id, source_edges in all_out_edges.items():
+        for edge in source_edges:
+            if _edge_closes_a_cycle(edge, all_out_edges):
+                continue
+            out_edges.setdefault(source_id, []).append(edge)
     in_degree = {nid: 0 for nid in by_id}
     for edge in edges:
         if edge.target in in_degree:
@@ -7944,10 +8141,78 @@ def _layout_standard_flowchart(
         magnitude = 40.0 * ((n + 1) // 2)
         return base_y + (magnitude if n % 2 == 1 else -magnitude)
 
+    # Two passes, not one: a rail's final x must depend on every OTHER
+    # rail's own SPAN WIDTH, not on the order edges happen to appear in
+    # the spec - see `placed_rails`'s own comment just below for the real,
+    # confirmed bug this closes (processing in plain list order let a
+    # WIDE-span rail land closer to the spine than a NARROWER one fully
+    # nested inside its own span, so the narrow one's short entry/exit
+    # stub had to reach past the wide one's own vertical run to get
+    # there). Pass 1 (original edge order, UNCHANGED) only claims each
+    # edge's own entry/exit side-offset and computes its baseline
+    # rail_x/badge geometry - no drawing, no placed_rails yet, so every
+    # existing test asserting a specific `_right_edge_y_offset` claim
+    # order still passes exactly as before.
+    # A genuine back edge (the target is at or before its own source in
+    # the single column - a real "reassess"/retry loop, never a forward
+    # skip-ahead) never claims a rail lane at all - see
+    # `_retry_reference_badge`'s own docstring for why: several back
+    # edges with overlapping-but-not-nested spans (confirmed real case:
+    # "validate -> escalate -> retry 1", "process -> approve -> retry 2",
+    # "review -> archive -> retry 3", each retrying a DIFFERENT, nested-
+    # but-overlapping earlier step) can never all be drawn crossing-free
+    # by any lane ordering - drawing a short "Retry N: <target>" reference
+    # pill beside the source instead of a long rail back to the target
+    # sidesteps the problem entirely, rather than attempting an ever more
+    # elaborate routing scheme for a shape no simple lane assignment can
+    # ever fully solve.
+    _retry_index = 0
+    _skip_index = 0
+    _pending_rails: list[dict] = []
     for edge in edges:
         si, ti = index_by_id.get(edge.source), index_by_id.get(edge.target)
         if si is None or ti is None or ti == si + 1:
             continue  # already drawn as the straight consecutive arrow above
+        is_back_edge = ti <= si
+        # A genuine, unlabelled forward skip-ahead (jumps past one or more
+        # intermediate steps to a LATER node already on the spine, with no
+        # branch condition of its own) gets the exact same "pointer, not a
+        # line" treatment as a back edge - see `_retry_reference_badge`'s
+        # own `direction="forward"` docstring. A LABELLED forward skip
+        # (a genuine decision's branch condition) is deliberately left on
+        # the rail path below, unchanged, since its condition already needs
+        # its own badge there (`has_branch_badge`) and that shape already
+        # renders cleanly today - this only replaces the previously bare,
+        # unexplained long rail a plain structural skip used to draw.
+        is_forward_skip = (not is_back_edge) and not edge.label.strip()
+        if is_back_edge or is_forward_skip:
+            direction = "back" if is_back_edge else "forward"
+            if is_back_edge:
+                _retry_index += 1
+                badge_index = _retry_index
+            else:
+                _skip_index += 1
+                badge_index = _skip_index
+            exit_y = _right_edge_y_offset(si, (positions[si][1] + positions[si][2]) / 2)
+            exit_x = _side_connector_exit_x(si, exit_y)
+            target_label = label_by_id.get(edge.target, edge.target)
+            left_edge = exit_x + 24.0
+            available = max(70.0, CANVAS_WIDTH - MARGIN - left_edge)
+            _discard_svg, real_w, _real_h = _retry_reference_badge(
+                left_edge, exit_y, badge_index, target_label, theme=theme, max_width=available,
+                direction=direction,
+            )
+            badge_cx = left_edge + real_w / 2.0
+            badge_svg, _bw, _bh = _retry_reference_badge(
+                badge_cx, exit_y, badge_index, target_label, theme=theme, max_width=available,
+                direction=direction,
+            )
+            elements.append(
+                f'<path d="M{exit_x:.1f},{exit_y:.1f} L{left_edge:.1f},{exit_y:.1f}" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+            )
+            elements.append(badge_svg)
+            continue
         lo, hi = min(si, ti), max(si, ti)
         # The vertical rail must clear every node's own right edge from
         # source to target INCLUSIVE (the rail starts/ends level with
@@ -7964,9 +8229,6 @@ def _layout_standard_flowchart(
         y2 = _right_edge_y_offset(ti, (positions[ti][1] + positions[ti][2]) / 2)
         x2 = _side_connector_exit_x(ti, y2)
         y_lo, y_hi = min(y1, y2), max(y1, y2)
-        for p_lo, p_hi, p_rail in placed_rails:
-            if y_lo < p_hi and p_lo < y_hi:  # overlapping y-ranges
-                rail_x = max(rail_x, p_rail + 40.0)
         has_branch_badge = bool(edge.label.strip() and edge.source in branch_sources)
         badge_cx = badge_left = badge_right = 0.0
         cap = 0.0
@@ -7989,9 +8251,43 @@ def _layout_standard_flowchart(
             badge_left = badge_cx - real_w / 2.0
             badge_right = badge_cx + real_w / 2.0
             # The rail must still clear the badge's own right edge - widen
-            # it out past the badge (same reasoning as the placed_rails
-            # sweep above widening it past an earlier connector) rather
+            # it out past the badge (same reasoning as pass 2's own
+            # overlap sweep widening it past an earlier connector) rather
             # than squeezing the badge down to whatever rail_x already was.
+            # (Re-applied, harmlessly idempotently, in pass 2 too, since
+            # pass 2 is what actually decides the FINAL rail_x.)
+            rail_x = max(rail_x, badge_right + 40.0)
+        _pending_rails.append({
+            "edge": edge, "y_lo": y_lo, "y_hi": y_hi, "rail_x": rail_x,
+            "y1": y1, "x1": x1, "y2": y2, "x2": x2,
+            "has_branch_badge": has_branch_badge, "badge_cx": badge_cx,
+            "badge_left": badge_left, "badge_right": badge_right, "cap": cap,
+        })
+
+    # Pass 2: assign the FINAL rail_x and draw, processing narrowest span
+    # first - the standard non-crossing interval-nesting order (same
+    # technique already proven, just never ported here before now - see
+    # this function's own module docstring / the session's commit history
+    # for the dead-code function this was first written in by mistake).
+    # A rail whose span is fully CONTAINED in another's only ever needs to
+    # clear rails already placed when IT is processed; processing narrowest
+    # first guarantees any wider, later-processed, overlapping rail gets
+    # pushed out PAST it, never the reverse - which is exactly what keeps
+    # a nested rail's own short entry/exit stub from ever having to reach
+    # past a wider rail's vertical run.
+    for _original_index, draw in sorted(
+        enumerate(_pending_rails), key=lambda item: (item[1]["y_hi"] - item[1]["y_lo"], item[0])
+    ):
+        edge = draw["edge"]
+        rail_x = draw["rail_x"]
+        y_lo, y_hi, y1, x1, y2, x2 = draw["y_lo"], draw["y_hi"], draw["y1"], draw["x1"], draw["y2"], draw["x2"]
+        has_branch_badge, badge_cx, badge_left, badge_right, cap = (
+            draw["has_branch_badge"], draw["badge_cx"], draw["badge_left"], draw["badge_right"], draw["cap"],
+        )
+        for p_lo, p_hi, p_rail in placed_rails:
+            if y_lo < p_hi and p_lo < y_hi:  # overlapping y-ranges
+                rail_x = max(rail_x, p_rail + 40.0)
+        if has_branch_badge:
             rail_x = max(rail_x, badge_right + 40.0)
         placed_rails.append((y_lo, y_hi, rail_x))
         if has_branch_badge:
@@ -8017,6 +8313,21 @@ def _layout_standard_flowchart(
                     edge.label.strip(),
                 ))
 
+    # Diagram-correctness audit: this layout always returned the fixed
+    # `CANVAS_WIDTH` below, never actually widening it for a rail genuinely
+    # pushed out past that edge (by a nested rail's own `+40.0` overlap-
+    # clearance, or by a branch badge wide enough to need one - see
+    # BRANCH_BADGE_BASE_SIZE's own comment for why a badge can now be
+    # wider than before), unlike `_layout_decision_tree`'s own back-edge
+    # rail, which already grows its canvas this way. A real, confirmed
+    # `out_of_canvas` case: 3 nested rails plus a 2-line badge on the
+    # outermost one pushed a rail 6.6px past the canvas's right edge.
+    # Every rail's own stub/badge already sits AT or before its own
+    # `rail_x` (never past it), so widening the canvas to the furthest
+    # `rail_x` actually placed is always sufficient.
+    canvas_w = CANVAS_WIDTH
+    if placed_rails:
+        canvas_w = max(canvas_w, max(rail_x for _y_lo, _y_hi, rail_x in placed_rails) + MARGIN)
     # Invisible marker, read by `diagram_render_qa.excessive_side_rail_
     # issues`: every side rail drawn above avoids actually CROSSING any
     # other (each overlapping one gets pushed further right - see
@@ -8030,10 +8341,10 @@ def _layout_standard_flowchart(
 
     bottom = positions[-1][2]
     if key_entries:
-        key_rows, key_h = _key_table_rows(key_entries, top=bottom + 24.0, width=CANVAS_WIDTH - 2 * MARGIN, theme=theme)
+        key_rows, key_h = _key_table_rows(key_entries, top=bottom + 24.0, width=canvas_w - 2 * MARGIN, theme=theme)
         elements.extend(key_rows)
         bottom += 24.0 + key_h
-    return elements, CANVAS_WIDTH, (bottom - top)
+    return elements, canvas_w, (bottom - top)
 
 
 _FLOW_TREE_ROW_GAP = 70.0
@@ -8151,6 +8462,8 @@ def _layout_flow_chart_tree(
     row_bottom: dict[int, float] = {}
     key_entries: list[tuple[str, str, str]] = []
     y = top
+    _draw_queue: list[tuple] = []  # (node, node_cx, node_cy, w, h, level, row_y, role, colors)
+    cx_by_id: dict[str, float] = {}
     for level in levels:
         row_nodes = rows[level]
         sizes = row_sizes[level]
@@ -8163,29 +8476,193 @@ def _layout_flow_chart_tree(
             role = roles.get(node.id, "process")
             colors = _node_colors(node, role)
             node_cx, node_cy = x + w / 2, y + h / 2
-            if role == "decision":
-                font_size = _clamp_node_font_override(node, STANDARD_FLOWCHART_LABEL_SIZE)
-                svg = _draw_diamond(
-                    node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
-                    base_size=font_size, min_size=font_size,
-                )
-            elif role in ("start", "end"):
-                svg = _draw_pill(node, cx=node_cx, cy=node_cy, theme=theme, colors=colors)
-            else:
-                font_size = _clamp_node_font_override(node, STANDARD_FLOWCHART_LABEL_SIZE)
-                svg = _draw_process_box(
-                    node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
-                    base_size=font_size, min_size=font_size,
-                )
-            elements.append(svg)
+            _draw_queue.append((node, node_cx, node_cy, w, h, level, y, role, colors))
             if node.id:
-                positions[node.id] = (node_cx, y, y + h, w)
-                level_of[node.id] = level
-                row_right_edge[level] = max(row_right_edge.get(level, 0.0), node_cx + w / 2)
-            if node.label.strip():
-                key_entries.append((str(len(key_entries) + 1), node.label, node.detail))
+                cx_by_id[node.id] = node_cx
             x += w + _FLOW_TREE_COL_GAP
         y += row_height + _FLOW_TREE_ROW_GAP
+
+    # Root-cause fix for a real, confirmed complaint: every row (including
+    # a lone decision's own row) is centred independently on the generic
+    # canvas midpoint, just above - that only happens to line up with a
+    # decision's own children when every branch box is exactly the same
+    # width. Real content never is (a branch's own label decides its box
+    # width), so the trunk this decision feeds (drawn later, `trunk_x =
+    # parent[0]`) visibly missed the MIDDLE branch's own drop point by a
+    # real, confirmed ~20px in a genuine 3-way age-bracket example - close
+    # enough to read as a rendering mistake ("the connectors aren't
+    # properly joined") rather than deliberate design, confirmed by the
+    # user's own screenshots and exact coordinate inspection. Re-centring
+    # a lone parent on the actual midpoint of its own same-row-below
+    # children's span - rather than the row-centering formula's generic
+    # canvas midpoint - costs nothing (it is still the only node in its
+    # own row, so nothing else can collide with the new position) and
+    # fixes this for any branch count or width combination, not just the
+    # 3-branch case that first exposed it.
+    for level in levels:
+        row_nodes = rows[level]
+        if len(row_nodes) != 1:
+            continue
+        parent = row_nodes[0]
+        if not parent.id:
+            continue
+        child_level = level + 1
+        child_xs = [
+            cx_by_id[edge.target] for edge in edges
+            if edge.source == parent.id and edge.target in cx_by_id
+            and _levels_by_id.get(edge.target) == child_level
+        ]
+        if len(child_xs) < 2:
+            continue
+        # The statistical MEDIAN, not the midpoint between the outer two -
+        # for an odd branch count (the common case this was built for:
+        # the 3-way age-bracket example), the median is an EXISTING
+        # child's own cx, landing the trunk exactly on that child's own
+        # drop point rather than a few px off to one side of it (real
+        # boxes have different widths, so the outer-two midpoint and the
+        # true middle child's own x are only coincidentally equal) - the
+        # precise fix for "the trunk and the middle branch don't look
+        # joined", not just a smaller version of the same gap. An even
+        # branch count still gets the natural midpoint between its own
+        # two middle children, same as before.
+        sorted_xs = sorted(child_xs)
+        mid = len(sorted_xs) // 2
+        if len(sorted_xs) % 2 == 1:
+            new_cx = sorted_xs[mid]
+        else:
+            new_cx = (sorted_xs[mid - 1] + sorted_xs[mid]) / 2
+        cx_by_id[parent.id] = new_cx
+        _draw_queue = [
+            (n, new_cx, cy, w, h, lvl, ry, role, colors) if n is parent
+            else (n, cx, cy, w, h, lvl, ry, role, colors)
+            for (n, cx, cy, w, h, lvl, ry, role, colors) in _draw_queue
+        ]
+
+    # Mirror-image of the fix just above, for a lone CONVERGENT target (2+
+    # same-row-above parents all merging into one shared next step, e.g.
+    # every branch of a 3-way decision reconverging on a single "Continue")
+    # - same real bug, confirmed on the identical age-bracket example once
+    # its own decision trunk was fixed: the merge bus (drawn later, in the
+    # fan-IN post-pass below) spans its real parents' own x's, but its
+    # final arrow dropping into the target used the target's generic
+    # row-centred cx - never recomputed to the bus's own true midpoint -
+    # so the last arrow (and the middle branch's own drop line feeding
+    # that bus) visibly missed the target by the same kind of gap the fix
+    # above already closed for the opposite direction. Resolved identically:
+    # re-centre a lone target on the MEDIAN of its own real (same-row-
+    # above) parents' cx, computed here from each parent's row position -
+    # never from `positions`/`convergent_targets` (computed later, after
+    # drawing has already started), since every value this needs
+    # (`_levels_by_id`, `edges`, `cx_by_id`) is already final at this point.
+    for level in levels:
+        row_nodes = rows[level]
+        if len(row_nodes) != 1:
+            continue
+        target = row_nodes[0]
+        if not target.id:
+            continue
+        parent_level = level - 1
+        parent_xs = [
+            cx_by_id[edge.source] for edge in edges
+            if edge.target == target.id and edge.source in cx_by_id
+            and _levels_by_id.get(edge.source) == parent_level
+        ]
+        if len(parent_xs) < 2:
+            continue
+        sorted_xs = sorted(parent_xs)
+        mid = len(sorted_xs) // 2
+        if len(sorted_xs) % 2 == 1:
+            new_cx = sorted_xs[mid]
+        else:
+            new_cx = (sorted_xs[mid - 1] + sorted_xs[mid]) / 2
+        cx_by_id[target.id] = new_cx
+        _draw_queue = [
+            (n, new_cx, cy, w, h, lvl, ry, role, colors) if n is target
+            else (n, cx, cy, w, h, lvl, ry, role, colors)
+            for (n, cx, cy, w, h, lvl, ry, role, colors) in _draw_queue
+        ]
+
+    # A third, real gap the two fixes above don't cover - confirmed on this
+    # exact demo (user's own report: "Receive request ke niche wala arrow
+    # straight nahi hai"): a SIMPLE one-to-one link between two lone nodes
+    # that neither branches nor merges (e.g. the start pill feeding straight
+    # into a decision diamond) never goes through either override above
+    # (both require 2+ children/parents), so each still centres on its own
+    # row's independently-computed canvas midpoint - which only coincides
+    # when both boxes happen to share the same width. A 200px-wide pill
+    # above a wider diamond (confirmed: cx 440.0 vs 447.0) draws a short,
+    # ugly horizontal jog instead of one straight vertical line. Processed
+    # DEEPEST level first so an anchor set by either fix above (or by this
+    # same pass, one level down) is already final before a shallower lone
+    # node reads it - the effect correctly telescopes up through any chain
+    # of plain single-link lone nodes (a pure vertical run with no branch
+    # at all included) until it reaches whatever real branch/merge anchor,
+    # or unanchored natural centre, sits at the bottom of that chain.
+    # Guarded on BOTH ends against touching a node either fix above already
+    # anchored: a parent that is itself a convergent merge target (2+ of
+    # its own parents) keeps that anchor rather than being re-pulled toward
+    # an unrelated downstream single-link chain; a child with 2+ parents is
+    # never used as this pass's own anchor either, for the identical
+    # reason, and is left for the fan-in fix above to own exclusively.
+    for level in reversed(levels):
+        row_nodes = rows[level]
+        if len(row_nodes) != 1:
+            continue
+        parent = row_nodes[0]
+        if not parent.id:
+            continue
+        parent_parents = {
+            edge.source for edge in edges
+            if edge.target == parent.id and edge.source in cx_by_id and edge.source != parent.id
+        }
+        if len(parent_parents) >= 2:
+            continue  # parent is itself a merge target already anchored by the fan-in fix above
+        forward_children = {
+            edge.target for edge in edges
+            if edge.source == parent.id and edge.target in cx_by_id
+            and _levels_by_id.get(edge.target) == level + 1
+        }
+        if len(forward_children) != 1:
+            continue  # no child, or a real branch - already owned by the fan-out fix above
+        (child_id,) = forward_children
+        if len(rows.get(level + 1, [])) != 1:
+            continue  # child shares its row with a sibling - not a simple chain link
+        child_parents = {
+            edge.source for edge in edges
+            if edge.target == child_id and edge.source in cx_by_id
+        }
+        if len(child_parents) != 1:
+            continue  # child is a merge target - its anchor belongs to the fan-in fix above
+        new_cx = cx_by_id[child_id]
+        cx_by_id[parent.id] = new_cx
+        _draw_queue = [
+            (n, new_cx, cy, w, h, lvl, ry, role, colors) if n is parent
+            else (n, cx, cy, w, h, lvl, ry, role, colors)
+            for (n, cx, cy, w, h, lvl, ry, role, colors) in _draw_queue
+        ]
+
+    for node, node_cx, node_cy, w, h, level, row_y, role, colors in _draw_queue:
+        if role == "decision":
+            font_size = _clamp_node_font_override(node, STANDARD_FLOWCHART_LABEL_SIZE)
+            svg = _draw_diamond(
+                node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
+                base_size=font_size, min_size=font_size,
+            )
+        elif role in ("start", "end"):
+            svg = _draw_pill(node, cx=node_cx, cy=node_cy, theme=theme, colors=colors)
+        else:
+            font_size = _clamp_node_font_override(node, STANDARD_FLOWCHART_LABEL_SIZE)
+            svg = _draw_process_box(
+                node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
+                base_size=font_size, min_size=font_size,
+            )
+        elements.append(svg)
+        if node.id:
+            positions[node.id] = (node_cx, row_y, row_y + h, w)
+            level_of[node.id] = level
+            row_right_edge[level] = max(row_right_edge.get(level, 0.0), node_cx + w / 2)
+        if node.label.strip():
+            key_entries.append((str(len(key_entries) + 1), node.label, node.detail))
 
     edges_by_source: dict[str, list[DiagramEdge]] = {}
     for edge in edges:
@@ -8570,17 +9047,78 @@ def flow_chart_requires_tree_style(nodes: list[DiagramNode], edges: list[Diagram
     return any(len(v) >= 3 for v in out_edges.values())
 
 
+_FLOW_CHART_LAYOUT_SHAPES = ("vertical_flow", "decision_ladder", "branch_and_merge", "loop_flow")
+
+
+def flow_chart_layout_shape(nodes: list[DiagramNode], edges: list[DiagramEdge]) -> str:
+    """Phase 1 of the structure-based layout router: classifies a
+    flow_chart/process/decision_tree spec's own graph into one of
+    `_FLOW_CHART_LAYOUT_SHAPES` - read directly from nodes/edges, never
+    guessed from the model's stated kind/style or the spec's own
+    declaration order, the same "structure decides" precedent `flow_chart_
+    allow_standard_only`/`flow_chart_requires_tree_style` already set (see
+    their own docstrings). Only consulted when a spec opts into the new
+    router (`DiagramSpec.layout_router_v2`) - every existing style keeps
+    using `_flow_chart_style`'s own hash-based pick unaffected.
+
+    - "loop_flow": the graph has at least one genuine back/retry edge (see
+      `_edge_closes_a_cycle`) - checked FIRST, since a cycle's own presence
+      is the single most layout-defining fact about a diagram, regardless
+      of how many ordinary branches it also has.
+    - "vertical_flow": no node has 2+ outgoing (forward) edges - a plain
+      chain, drawn top to bottom with nothing to branch.
+    - "branch_and_merge": at least one node has a genuine branch (2+
+      outgoing forward edges) AND at least one later node is a real JOIN -
+      fed by 2+ distinct forward predecessors - i.e. the branches actually
+      reconverge, needing a shared split/merge bus (`_layout_flow_chart_
+      tree`'s own trunk/bus/drop shape).
+    - "decision_ladder": at least one node has a genuine branch, but no
+      later node reconverges - every branch is its own short, independent
+      side result (a dead end, or one that simply never rejoins the main
+      line), so the main line can stay straight with the branch drawn as a
+      short side badge instead of a second column."""
+    by_id = {n.id: n for n in nodes if n.id}
+    out_edges: dict[str, list[DiagramEdge]] = {}
+    valid_edges: list[DiagramEdge] = []
+    for edge in edges:
+        if edge.source in by_id and edge.target in by_id:
+            out_edges.setdefault(edge.source, []).append(edge)
+            valid_edges.append(edge)
+    if any(_edge_closes_a_cycle(edge, out_edges) for edge in valid_edges):
+        return "loop_flow"
+    has_branch = any(len(v) >= 2 for v in out_edges.values())
+    if not has_branch:
+        return "vertical_flow"
+    forward_predecessors: dict[str, set[str]] = {}
+    for source_id, source_edges in out_edges.items():
+        for edge in source_edges:
+            forward_predecessors.setdefault(edge.target, set()).add(source_id)
+    has_merge = any(len(preds) >= 2 for preds in forward_predecessors.values())
+    return "branch_and_merge" if has_merge else "decision_ladder"
+
+
 def _flow_chart_style(
-    spec_key: str, *, allow_standard_only: bool, requires_tree: bool = False, override: str = ""
+    spec_key: str, *, allow_standard_only: bool, requires_tree: bool = False, override: str = "",
+    layout_shape: str | None = None,
 ) -> str:
     """Which of `_FLOW_CHART_STYLES` (or, for a genuine branch, `_FLOW_
     CHART_BRANCHING_STYLES`) a flow_chart/process diagram renders as - see
     this function's own module comment just above. `allow_standard_only`
     (see `flow_chart_allow_standard_only`) always wins outright - a genuine
     decision/branch diagram is never diversified into one of the 7
-    non-branching-capable styles - but picks its OWN deterministic digest
-    between the two REAL branching-capable styles instead of being
-    hard-locked to "standard" alone. Otherwise `override` (course-level
+    non-branching-capable styles. `layout_shape` (see `flow_chart_layout_
+    shape`, only ever passed when `DiagramSpec.layout_router_v2` is set -
+    every other caller leaves it None and keeps today's behaviour byte-for-
+    byte) replaces the usual coin-flip digest between "standard" and "tree"
+    with a deterministic pick: "branch_and_merge" (the branches genuinely
+    reconverge) always gets "tree" - its own trunk/bus/drop merge shape is
+    built for exactly this - while "decision_ladder" (a branch that never
+    rejoins) and "loop_flow" (a genuine back/retry edge) both stay on
+    "standard", whose existing short side-badge connector already draws a
+    non-reconverging branch or a retry exactly as a clean side result,
+    never needing a second column. With `layout_shape` None, picks its own
+    deterministic digest between the two real branching-capable styles
+    instead, exactly as before. Otherwise `override` (course-level
     style-diversity fix - see app.services.
     diagram_style_diversity's own module docstring): when it names one of
     `_FLOW_CHART_STYLES`, it wins - the course-level pass already decided
@@ -8598,6 +9136,8 @@ def _flow_chart_style(
     if requires_tree:
         return "tree"
     if allow_standard_only:
+        if layout_shape is not None:
+            return "tree" if layout_shape == "branch_and_merge" else "standard"
         digest = hashlib.sha256(spec_key.encode("utf-8")).digest()
         return _FLOW_CHART_BRANCHING_STYLES[digest[0] % len(_FLOW_CHART_BRANCHING_STYLES)]
     if override in _FLOW_CHART_STYLES:
@@ -10260,6 +10800,50 @@ def _layout_cycle_infinity(
     return elements, width, height_total
 
 
+# The floor `_layout_hierarchy`'s own per-row box-width shrink (see that
+# function's own docstring) never goes below - short enough that even a
+# 6+-sibling row still fits the canvas's usable width, wide enough that
+# `_fit_boxed_text`'s own font-shrink still has room to keep a short label
+# (e.g. "Users", "Groups") fully legible before ellipsis ever kicks in.
+_HIERARCHY_MIN_BOX_WIDTH = 96.0
+
+
+def _barycenter_order(
+    level_nodes: list[DiagramNode], preds: dict[str, list[str]], prev_order_index: dict[str, int],
+) -> list[DiagramNode]:
+    """Reorders one row/level of a layered DAG drawing by the average
+    x-order-index of each node's own already-placed PARENTS in the row
+    above it - the standard Sugiyama-framework barycenter crossing-
+    reduction heuristic (confirmed via web research as the established
+    technique for exactly this), already used by `_layered_dag_rows`
+    (architecture_diagram, far below in this module) for its own rows and
+    for each container's children. Extracted as its own small, reusable
+    step - rather than reimplementing the same heuristic independently a
+    second time for `_layout_hierarchy` below - specifically to avoid
+    this codebase's own recurring failure mode: duplicated layout logic
+    quietly drifting out of sync (confirmed twice already just this
+    session, in `_layout_flow_chart_tree`/`decision_tree`'s independently
+    duplicated trunk-routing fix, and in `_mesh_crossing_count`'s shared-
+    endpoint bug only ever getting noticed/fixed in the one copy that
+    happened to be exercised hard enough).
+
+    A node with no placed parent (a second root, or one whose only
+    parent sits outside `prev_order_index`) sorts AFTER every node that
+    does have one, keeping its own original relative order among its
+    peers (a stable sort) rather than jumping unpredictably to the
+    front - the same "no signal -> keep author's order" fallback
+    `_layered_dag_rows` already uses."""
+    if not prev_order_index or len(level_nodes) <= 1:
+        return level_nodes
+    original_index = {id(n): i for i, n in enumerate(level_nodes)}
+
+    def _score(n: DiagramNode) -> float:
+        idxs = [prev_order_index[p] for p in preds.get(n.id, []) if p in prev_order_index]
+        return sum(idxs) / len(idxs) if idxs else float(len(prev_order_index))
+
+    return sorted(level_nodes, key=lambda n: (_score(n), original_index[id(n)]))
+
+
 def _layout_hierarchy(
     nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
 ) -> tuple[list[str], float, float]:
@@ -10272,6 +10856,29 @@ def _layout_hierarchy(
     for node in nodes:
         rows.setdefault(max(node.level, 0), []).append(node)
     levels = sorted(rows)
+
+    # Root-cause fix (real, confirmed gap this session's own diagram-
+    # renderer audit found): every row used to keep the MODEL's own
+    # authored sibling order, with no notion of which parent(s) each
+    # sibling's own incoming edges actually come from - unlike every
+    # other DAG/tree-shaped layout in this module (flow_chart_tree,
+    # decision_tree, architecture_diagram), nothing here ever reordered a
+    # row to reduce how many parent-to-child connectors cross each other,
+    # and - the other half of the same gap - `diagram_render_qa.
+    # edge_crossing_issues` never even checked this kind for a crossing,
+    # so a hierarchy could ship with genuinely crossing arrows and
+    # nothing would ever flag it. `_barycenter_order` (this module, just
+    # above) is the same barycenter crossing-reduction heuristic
+    # `_layered_dag_rows` already uses for architecture_diagram, reused
+    # rather than reimplemented a second time.
+    preds: dict[str, list[str]] = {}
+    for edge in edges:
+        if edge.source != edge.target:
+            preds.setdefault(edge.target, []).append(edge.source)
+    prev_order_index: dict[str, int] = {}
+    for level in levels:
+        rows[level] = _barycenter_order(rows[level], preds, prev_order_index)
+        prev_order_index = {n.id: i for i, n in enumerate(rows[level]) if n.id}
 
     # A real, confirmed bug: box_w was a flat constant regardless of its
     # own labels, the same defect as step_cards'/chain's own identical one
@@ -10290,13 +10897,75 @@ def _layout_hierarchy(
     )
     row_gap = 56.0
 
+    # Root-cause fix (real, confirmed defect, caught by a realistic PDF
+    # fixture - "IAM Users, Groups and Policies": one level with 6+ leaf
+    # siblings grew the canvas to over 2000px wide, its labels scaled down
+    # to a genuinely illegible ~5px once fitted onto a real page -
+    # `text_too_small_after_scaling`, exactly the client's own "not legible
+    # to read" complaint): a level with many siblings used to grow the
+    # canvas UNBOUNDED to fit every sibling on one single row at one SHARED
+    # width, no matter how many there were. A row that needs more than the
+    # canvas's own usable width now gives each of ITS OWN siblings its own
+    # individual width (never forcing a short "Users"/"Roles" up to a long
+    # sibling's own width) - a real, confirmed regression in an earlier
+    # version of this same fix: a single SHARED per-row width, even once
+    # shrunk, still had to grow back up to whatever ONE long word in that
+    # row needed (e.g. "Administrators"), dragging every short-labelled
+    # sibling in the same row up to that same wide box for nothing. Still
+    # never force-breaks a genuinely unbreakable word mid-character (a real,
+    # separate confirmed bug: "EC2ReadOnlyRole", a real AWS identifier with
+    # no spaces at all, broke as "EC2Rea"/"dOnlyR"/"ole" at a flat too-
+    # narrow floor) - `_widen_fixed_row_width_for_unbreakable_words`, called
+    # per NODE here, is each box's own true floor. Deliberately NOT a
+    # multi-sub-row wrap: stacking two sibling rows under the SAME level
+    # would put an earlier sub-row's own boxes physically between a parent
+    # above and a later sub-row's child below, which this function's single
+    # elbow connector per edge was never built to route around (confirmed:
+    # wrapping alone, tried first, traded the illegible-text bug for a
+    # worse `edge_crosses_node` one). One row per level, always, keeps
+    # every edge's existing routing exactly as crossing-free as it already
+    # is today.
+    usable_w = CANVAS_WIDTH - 2 * MARGIN
+    row_node_w: dict[str, float] = {}
+    row_box_w: dict[int, float] = {}  # kept for the common (no-shrink) case every other row still shares
+    row_gap_x: dict[int, float] = {}
+    for level in levels:
+        row_nodes_for_level = rows[level]
+        n = len(row_nodes_for_level)
+        natural_w = n * box_w + (n - 1) * 24.0
+        if natural_w <= usable_w or n <= 1:
+            row_box_w[level] = box_w
+            row_gap_x[level] = 24.0
+            for node in row_nodes_for_level:
+                row_node_w[node.id or node.label] = box_w
+            continue
+        # A tighter inter-box gap once a row is already being shrunk to fit
+        # (16px, still a clearly visible gap - just not the spacious 24px a
+        # row with room to spare keeps) claws back a little more width for
+        # exactly the case that needs it, on top of each box's own shrink.
+        row_gap_x[level] = 16.0
+        per_node_min = {
+            node.id or node.label: _widen_fixed_row_width_for_unbreakable_words(
+                [node], default_width=_HIERARCHY_MIN_BOX_WIDTH, default_font=LABEL_SIZE,
+                detail_font_fraction=DETAIL_SIZE / LABEL_SIZE, padding=2 * BOX_PADDING + reserved_w,
+            )
+            for node in row_nodes_for_level
+        }
+        fitted = (usable_w - (n - 1) * row_gap_x[level]) / n
+        for node in row_nodes_for_level:
+            row_node_w[node.id or node.label] = max(fitted, per_node_min[node.id or node.label])
+
     # Canvas width (and therefore each row's own centred starting x) needs
     # the WIDEST row's width known up front - a real, confirmed bug: every
     # row used to start flush at x=MARGIN regardless of its own width, so
     # only the single widest row ever happened to span the canvas
     # edge-to-edge; any NARROWER row (a lone root node, a shorter branch)
     # sat stuck to the left instead of centred under the ones around it.
-    row_widths = {level: len(rows[level]) * box_w + (len(rows[level]) - 1) * 24.0 for level in levels}
+    row_widths = {
+        level: sum(row_node_w[node.id or node.label] for node in rows[level])
+        + (len(rows[level]) - 1) * row_gap_x[level]
+        for level in levels
+    }
     max_row_width = max(row_widths.values(), default=0.0)
     canvas_w = max(max_row_width + 2 * MARGIN, CANVAS_WIDTH)
 
@@ -10312,12 +10981,13 @@ def _layout_hierarchy(
         row_height = 0.0
         row_colors = _HIERARCHY_LEVEL_COLORS[min(level, len(_HIERARCHY_LEVEL_COLORS) - 1)]
         for node in row_nodes:
-            svg, height = _node_block(node, x=x, y=y, width=box_w, theme=theme, colors=row_colors)
+            this_node_w = row_node_w[node.id or node.label]
+            svg, height = _node_block(node, x=x, y=y, width=this_node_w, theme=theme, colors=row_colors)
             elements.append(svg)
-            cx = x + box_w / 2
+            cx = x + this_node_w / 2
             positions[node.id or node.label] = (cx, y, y + height)
             row_height = max(row_height, height)
-            x += box_w + 24.0
+            x += this_node_w + row_gap_x[level]
         y += row_height + row_gap
 
     # Root-cause fix (real, confirmed defect, only visible once diagram_
@@ -10335,24 +11005,64 @@ def _layout_hierarchy(
     for edge in edges:
         if edge.source in positions and edge.target in positions:
             landing_count[edge.target] = landing_count.get(edge.target, 0) + 1
+
+    # Client's own explicit, universal rule (already applied to flow_chart/
+    # decision_tree this session): strict 90-degree orthogonal connectors
+    # everywhere, never a smooth curve - hierarchy's own parent-to-child
+    # edge was still a cubic bezier (`C...`), the one layout this rule had
+    # not yet reached. One real trunk/bus/drop per PARENT (one short trunk
+    # down from the parent, one shared horizontal bus spanning its own
+    # children's x, one drop per child) - not one independent elbow per
+    # edge: a real, confirmed regression an independent-elbow-per-edge
+    # version of this same fix hit first - every child of the same parent
+    # necessarily starts at that parent's own single exit point, so two
+    # independent elbows both drew their own copy of that same short
+    # vertical stub, overlapping along it (`shared_edge_segment`). Drawing
+    # the shared stretch exactly once, the same bus pattern `_layout_flow_
+    # chart_tree`'s own trunk/bus/drop already uses, removes the
+    # duplication at its root instead of nudging each copy apart.
     landing_seen: dict[str, int] = {}
+    children_by_source: dict[str, list[DiagramEdge]] = {}
     for edge in edges:
-        parent = positions.get(edge.source)
-        child = positions.get(edge.target)
-        if not parent or not child:
-            continue
-        total = landing_count.get(edge.target, 1)
-        landing_x = child[0]
-        if total > 1:
-            n = landing_seen.get(edge.target, 0)
-            landing_seen[edge.target] = n + 1
-            landing_x = child[0] + (n - (total - 1) / 2.0) * _DUPLICATE_LANDING_SPACING
-        elements.append(
-            f'<path d="M{parent[0]:.1f},{parent[2]:.1f} '
-            f'C{parent[0]:.1f},{(parent[2] + child[1]) / 2:.1f} '
-            f'{landing_x:.1f},{(parent[2] + child[1]) / 2:.1f} {landing_x:.1f},{child[1] - 2:.1f}" '
-            f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
-        )
+        if edge.source in positions and edge.target in positions:
+            children_by_source.setdefault(edge.source, []).append(edge)
+    for source_id, child_edges in children_by_source.items():
+        parent = positions[source_id]
+        child_xs = [positions[e.target][0] for e in child_edges]
+        child_top = min(positions[e.target][1] for e in child_edges)
+        bus_y = (parent[2] + child_top) / 2
+        if len(child_edges) > 1:
+            bus_min_x = min(min(child_xs), parent[0])
+            bus_max_x = max(max(child_xs), parent[0])
+            elements.append(
+                f'<path d="M{parent[0]:.1f},{parent[2]:.1f} L{parent[0]:.1f},{bus_y:.1f}" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+            )
+            elements.append(
+                f'<path d="M{bus_min_x:.1f},{bus_y:.1f} L{bus_max_x:.1f},{bus_y:.1f}" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+            )
+        for edge in child_edges:
+            child = positions[edge.target]
+            total = landing_count.get(edge.target, 1)
+            landing_x = child[0]
+            if total > 1:
+                n = landing_seen.get(edge.target, 0)
+                landing_seen[edge.target] = n + 1
+                landing_x = child[0] + (n - (total - 1) / 2.0) * _DUPLICATE_LANDING_SPACING
+            if len(child_edges) == 1:
+                # No separate trunk/bus was drawn above for a lone child -
+                # this single path covers the whole run, parent to child.
+                elements.append(
+                    f'<path d="M{parent[0]:.1f},{parent[2]:.1f} L{parent[0]:.1f},{bus_y:.1f} '
+                    f'L{landing_x:.1f},{bus_y:.1f} L{landing_x:.1f},{child[1] - 2:.1f}" '
+                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+                )
+            else:
+                elements.append(
+                    f'<path d="M{landing_x:.1f},{bus_y:.1f} L{landing_x:.1f},{child[1] - 2:.1f}" '
+                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+                )
 
     return elements, y - row_gap - top, canvas_w
 
@@ -10718,6 +11428,24 @@ def _layout_class_diagram(
         key = node.id or node.label
         rows.setdefault(levels.get(node.id, 0) if node.id else 0, []).append(node)
     sorted_levels = sorted(rows)
+
+    # Diagram-layout audit: the identical crossing-reduction gap `_layout_
+    # hierarchy`/`_layout_org_chart` had (see either's own comment on
+    # `_barycenter_order`) - a level whose own siblings were authored in an
+    # order that interleaves two different parents' own subclasses let
+    # their adjacent-row inheritance curves visibly cross each other
+    # (confirmed: a 2-parent/4-child interleaved case sampled 3 genuine
+    # curve-curve crossing points), with nothing to prevent or even flag
+    # it - `edge_crossing_issues` is deliberately gated off this kind,
+    # since a class_diagram's OTHER relationship edges can legitimately
+    # cross (see its own docstring), but an inheritance curve crossing
+    # another inheritance curve has no such excuse. `predecessors` (above)
+    # is already keyed child -> [parent ids], exactly the shape
+    # `_barycenter_order` expects - no new edge bookkeeping needed.
+    prev_order_index: dict[str, int] = {}
+    for level in sorted_levels:
+        rows[level] = _barycenter_order(rows[level], predecessors, prev_order_index)
+        prev_order_index = {n.id: i for i, n in enumerate(rows[level]) if n.id}
 
     sizes: dict[str, tuple[float, float]] = {}
     for node in nodes:
@@ -11098,6 +11826,78 @@ def _focal_node(nodes: list[DiagramNode], edges: list[DiagramEdge]) -> DiagramNo
     return best if degree.get(best.id, 0) > degree.get(default.id, 0) else default
 
 
+def _segment_clears_boxes(
+    x1: float, y1: float, x2: float, y2: float,
+    boxes: list[tuple[float, float, float, float]], skip: tuple[int, int], margin: float = 10.0,
+) -> bool:
+    """True when the straight segment (x1,y1)-(x2,y2) stays clear of every
+    OTHER box in `boxes` (centre_x, centre_y, half_width, half_height) -
+    the shared, general-purpose version of the same clearance test
+    `_layout_network_mesh` already has for its own circular nodes
+    (`_segment_clears_other_nodes`), generalised here to the rectangular
+    boxes `_layout_concept_map`/`_layout_er` actually draw (an entity box,
+    a relationship diamond's own bounding box, an attribute oval). A real,
+    confirmed gap this closes: `_layout_concept_map`'s satellite-to-
+    satellite edges always bowed by one FIXED amount with no check that the
+    bow actually cleared anything, and `_layout_er`'s own edges never
+    checked clearance at all, so a "skip" edge between two non-adjacent
+    columns could cut straight through whichever entity sat between them.
+
+    Checked by sampling the segment at a fixed step rather than an exact
+    segment-rectangle intersection - simple, and accurate enough at the
+    sampling density used here (a box narrower than one step could
+    theoretically slip through undetected, but every box this module draws
+    is far wider than that)."""
+    dx, dy = x2 - x1, y2 - y1
+    length = math.hypot(dx, dy)
+    if length < 1.0:
+        return True
+    steps = max(int(length / 6.0), 8)
+    for index, (bx, by, half_w, half_h) in enumerate(boxes):
+        if index in skip:
+            continue
+        for step in range(steps + 1):
+            t = step / steps
+            px, py = x1 + dx * t, y1 + dy * t
+            if abs(px - bx) < half_w + margin and abs(py - by) < half_h + margin:
+                return False
+    return True
+
+
+def _quadratic_bezier_point(
+    p0: tuple[float, float], ctrl: tuple[float, float], p1: tuple[float, float], t: float,
+) -> tuple[float, float]:
+    """A point on the quadratic Bezier curve p0->ctrl->p1 at parameter t -
+    the same curve `_layout_concept_map`'s own `<path ... Q.../>` connector
+    draws, needed here as plain coordinates so `_segment_clears_boxes`-
+    style sampling can check the curve itself, not just its straight
+    chord."""
+    mt = 1.0 - t
+    return (
+        mt * mt * p0[0] + 2 * mt * t * ctrl[0] + t * t * p1[0],
+        mt * mt * p0[1] + 2 * mt * t * ctrl[1] + t * t * p1[1],
+    )
+
+
+def _curve_clears_boxes(
+    p0: tuple[float, float], ctrl: tuple[float, float], p1: tuple[float, float],
+    boxes: list[tuple[float, float, float, float]], skip: tuple[int, int], margin: float = 10.0,
+) -> bool:
+    """`_segment_clears_boxes`, for a quadratic Bezier curve instead of a
+    straight line - samples the curve itself (via `_quadratic_bezier_
+    point`) at a fixed number of steps, then reuses the exact same
+    per-sample box-clearance test."""
+    samples = 24
+    for step in range(samples + 1):
+        px, py = _quadratic_bezier_point(p0, ctrl, p1, step / samples)
+        for index, (bx, by, half_w, half_h) in enumerate(boxes):
+            if index in skip:
+                continue
+            if abs(px - bx) < half_w + margin and abs(py - by) < half_h + margin:
+                return False
+    return True
+
+
 def _layout_concept_map(
     nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
 ) -> tuple[list[str], float, float]:
@@ -11163,6 +11963,14 @@ def _layout_concept_map(
         positions[sat_ids[index]] = (sx, sy, sat_w, sat_heights[index])
         sat_angles[sat_ids[index]] = angle
 
+    # Shared box-clearance check (see `_segment_clears_boxes`'s own
+    # docstring) - every node's own box, indexed the same way `positions`
+    # already is, so a satellite-to-satellite edge can be checked against
+    # every OTHER node's real box before deciding whether it needs to bow.
+    box_ids = list(positions.keys())
+    box_index = {node_id: i for i, node_id in enumerate(box_ids)}
+    boxes = [(px, py, pw / 2, ph / 2) for px, py, pw, ph in (positions[nid] for nid in box_ids)]
+
     # Relationship lines first, so node boxes sit cleanly on top of their
     # stub ends - but edge LABELS are collected separately and painted last
     # (see below), never interleaved with the lines: a label sitting near a
@@ -11179,6 +11987,7 @@ def _layout_concept_map(
         start, end = _shorten_to_box_edge(
             (p1[0], p1[1]), (p2[0], p2[1]), w1=p1[2], h1=p1[3], w2=p2[2], h2=p2[3]
         )
+        skip = (box_index[edge.source], box_index[edge.target])
         if focal_id in (edge.source, edge.target):
             # A spoke to/from the focal node: straight, as before - these
             # never cross anything else since every satellite sits on the
@@ -11188,19 +11997,44 @@ def _layout_concept_map(
                 f'stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
             )
             mid = ((start[0] + end[0]) / 2, (start[1] + end[1]) / 2)
+        elif _segment_clears_boxes(start[0], start[1], end[0], end[1], boxes, skip):
+            # A relationship between two satellites (not through the focal
+            # node) whose straight chord happens to clear every other node
+            # anyway - drawn straight, never bowed for its own sake: a real,
+            # confirmed case showed the OLD always-bow behaviour here could
+            # route a curve further from its own two endpoints than a
+            # perfectly clear straight line would have needed, for no
+            # benefit. Prefer the simplest connector that is actually clean.
+            elements.append(
+                f'<line x1="{start[0]:.1f}" y1="{start[1]:.1f}" x2="{end[0]:.1f}" y2="{end[1]:.1f}" '
+                f'stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+            )
+            mid = ((start[0] + end[0]) / 2, (start[1] + end[1]) / 2)
         else:
             # A relationship between two satellites (not through the focal
-            # node) is real and common - e.g. "std::move produces an
-            # xvalue" - but a straight chord between two ring positions cuts
-            # across the focal box and every satellite in between, which is
-            # exactly what read as "messy" crossing lines. Bow the line
-            # outward instead, along the direction that bisects the two
-            # satellites' own ring angles (not their averaged *position*,
-            # which collapses toward the centre for near-opposite satellites
-            # and would leave the curve just as central as a straight line).
+            # node) whose straight chord cuts across the focal box or
+            # another satellite in between - bow the line outward instead,
+            # along the direction that bisects the two satellites' own ring
+            # angles (not their averaged *position*, which collapses toward
+            # the centre for near-opposite satellites and would leave the
+            # curve just as central as a straight line). A real, confirmed
+            # gap this closes: the old bow always used one FIXED bulge
+            # amount with no check it actually cleared anything - verified
+            # here instead, widening the bulge in bounded steps until the
+            # curve itself (not just its straight chord) clears every other
+            # node, degrading gracefully to the widest attempt if even that
+            # still cannot (the same "try, verify, widen, degrade" pattern
+            # `_layout_network_mesh`'s own label-placement search uses).
             theta = _bisecting_angle(sat_angles[edge.source], sat_angles[edge.target])
-            bulge = radius * 0.55 + 30.0
-            ctrl = (cx + bulge * math.cos(theta), cy + bulge * math.sin(theta))
+            ctrl = (cx + (radius * 0.85 + 30.0) * math.cos(theta), cy + (radius * 0.85 + 30.0) * math.sin(theta))
+            for bulge_fraction in (0.55, 0.70, 0.85):
+                candidate_ctrl = (
+                    cx + (radius * bulge_fraction + 30.0) * math.cos(theta),
+                    cy + (radius * bulge_fraction + 30.0) * math.sin(theta),
+                )
+                if _curve_clears_boxes(start, candidate_ctrl, end, boxes, skip):
+                    ctrl = candidate_ctrl
+                    break
             elements.append(
                 f'<path d="M{start[0]:.1f},{start[1]:.1f} Q{ctrl[0]:.1f},{ctrl[1]:.1f} '
                 f'{end[0]:.1f},{end[1]:.1f}" fill="none" stroke="{theme.accent_color}" '
@@ -11463,6 +12297,14 @@ def _layout_er(
         x += col_w + _ER_COLUMN_GAP
 
     label_by_id = {n.id: n.label for n in nodes if n.id}
+    # Shared box-clearance check (see `_segment_clears_boxes`'s own
+    # docstring) - every main node's own box, indexed the same way
+    # `positions` already is, so a "skip" edge (connecting two columns that
+    # are NOT adjacent) can be checked against every entity/relationship box
+    # that sits between them before it ships as a plain straight line.
+    box_ids = list(positions.keys())
+    box_index = {node_id: i for i, node_id in enumerate(box_ids)}
+    boxes = [(px, py, pw / 2, ph / 2) for px, py, pw, ph in (positions[nid] for nid in box_ids)]
     # Diagram-correctness audit: a relationship/cardinality label used to be
     # drawn directly on its own connector - the user explicitly said they
     # don't want text on the arrow at all. Collected here instead and
@@ -11477,10 +12319,45 @@ def _layout_er(
         start, end = _shorten_to_box_edge(
             (a[0], a[1]), (b[0], b[1]), w1=a[2], h1=a[3], w2=b[2], h2=b[3]
         )
-        elements.append(
-            f'<line x1="{start[0]:.1f}" y1="{start[1]:.1f}" x2="{end[0]:.1f}" y2="{end[1]:.1f}" '
-            f'stroke="{theme.accent_color}" stroke-width="2"/>'
-        )
+        skip = (box_index[edge.source], box_index[edge.target])
+        if edge.source == edge.target or _segment_clears_boxes(start[0], start[1], end[0], end[1], boxes, skip):
+            # The common case: two entities adjacent in the chain
+            # `_ordered_er_main_nodes` built, or any pair whose straight
+            # line happens to clear every node between them anyway.
+            elements.append(
+                f'<line x1="{start[0]:.1f}" y1="{start[1]:.1f}" x2="{end[0]:.1f}" y2="{end[1]:.1f}" '
+                f'stroke="{theme.accent_color}" stroke-width="2"/>'
+            )
+        else:
+            # A real, confirmed bug: a "skip" edge (connecting two columns
+            # NOT adjacent in the chain) used to always draw as a plain
+            # straight line with no clearance check at all, cutting right
+            # through whichever entity/relationship box sat between its two
+            # endpoints. Bowed perpendicular to the line instead, widening
+            # in bounded steps (trying both sides) until the curve itself
+            # clears every node in between, degrading gracefully to the
+            # widest attempt if even that still cannot - the same "try,
+            # verify, widen, degrade" pattern `_layout_concept_map`'s own
+            # satellite-to-satellite bow now uses.
+            dx, dy = end[0] - start[0], end[1] - start[1]
+            seg_len = max(math.hypot(dx, dy), 1.0)
+            perp_x, perp_y = -dy / seg_len, dx / seg_len
+            mid_x, mid_y = (start[0] + end[0]) / 2, (start[1] + end[1]) / 2
+            ctrl = (mid_x + perp_x * 140.0, mid_y + perp_y * 140.0)
+            found = False
+            for bulge in (50.0, 90.0, 140.0):
+                for sign in (1.0, -1.0):
+                    candidate_ctrl = (mid_x + perp_x * bulge * sign, mid_y + perp_y * bulge * sign)
+                    if _curve_clears_boxes(start, candidate_ctrl, end, boxes, skip):
+                        ctrl = candidate_ctrl
+                        found = True
+                        break
+                if found:
+                    break
+            elements.append(
+                f'<path d="M{start[0]:.1f},{start[1]:.1f} Q{ctrl[0]:.1f},{ctrl[1]:.1f} '
+                f'{end[0]:.1f},{end[1]:.1f}" fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+            )
         if edge.label.strip():
             key_entries.append((
                 "", f"{label_by_id.get(edge.source, '')} → {label_by_id.get(edge.target, '')}",
@@ -12100,6 +12977,237 @@ def _comparison_table_keys(nodes: list[DiagramNode]) -> tuple[list[str], bool]:
     if keys:
         return keys, True
     return (["Description"] if any(n.detail.strip() for n in nodes) else []), False
+
+
+_EDGE_TABLE_POST_SCALE = CONTENT_WIDTH / CANVAS_WIDTH
+# Working backward from this module's own established post-scale floors
+# (see LABEL_SIZE's own comment: >=14px for a bold label, >=12px i.e. ~9pt
+# for body text) - the client's own explicit "at least 9pt font on the
+# final page" requirement, applied to every text size this layout draws.
+_EDGE_TABLE_HEADER_SIZE = 14.0 / _EDGE_TABLE_POST_SCALE
+_EDGE_TABLE_ACTION_SIZE = 13.0 / _EDGE_TABLE_POST_SCALE
+_EDGE_TABLE_CHIP_SIZE = 12.0 / _EDGE_TABLE_POST_SCALE
+_EDGE_TABLE_PAD_X = 14.0
+_EDGE_TABLE_PAD_Y = 14.0
+_EDGE_TABLE_STEP_COL_W = 64.0
+_EDGE_TABLE_STEP_BADGE_R = 16.0
+_EDGE_TABLE_CHIP_GAP = 6.0
+_EDGE_TABLE_CHIP_PAD_X = 12.0
+_EDGE_TABLE_CHIP_PAD_Y = 6.0
+# A long table repeats its header every this-many rows, a readability aid
+# for a reader scanning far down a dense page - NOT literal PDF/DOCX page-
+# boundary awareness: this function has no way to know where the document
+# layer will actually paginate (that happens in app.course.document, long
+# after this SVG is a finished, static image), so this is a a fixed,
+# generous interval chosen to feel like a repeated header on a real
+# printed page, not a promise that it lands exactly on one.
+_EDGE_TABLE_ROWS_PER_HEADER = 12
+# (background, text) - the client's own explicit "take the color from edge
+# data, don't guess it from label words" requirement: keyed ONLY by
+# `DiagramEdge.edge_kind` (an explicit author/editor-set field - see its
+# own docstring), never by scanning the edge's `label` text for words like
+# "invalid"/"retry" the way `_status_badge_kind` does elsewhere in this
+# module for a DIFFERENT, pre-existing feature. "end" is this function's
+# own internal marker for a node with no outgoing edges at all - never a
+# real `edge_kind` value, so it can safely share this same lookup.
+_EDGE_TABLE_CHIP_COLORS = {
+    "fail": ("#fee2e2", "#b91c1c"),
+    "shortcut": ("#fef3c7", "#b45309"),
+    "end": ("#f1f5f9", "#475569"),
+}
+_EDGE_TABLE_CHIP_DEFAULT_COLORS = ("#dbeafe", "#1d4ed8")
+_EDGE_TABLE_ZEBRA_FILL = "#f8fafc"
+
+
+def _layout_edge_table(
+    nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
+) -> tuple[list[str], float, float]:
+    """A "Step | Action | Next" table, one row per NODE (not per edge) - the
+    guaranteed-lossless fallback for a flow_chart/process/decision_tree too
+    large to render as boxes-and-arrows without losing legibility (see
+    `DiagramSpec.render_as_table`'s own docstring). Every node gets a
+    numbered step badge and its label; every one of its OWN outgoing edges
+    becomes exactly one small chip in the "Next" column ("-> Step N" plus
+    "· <condition>" only when the edge actually has a label - no "-"
+    placeholder for a genuinely blank condition), stacked when a node has
+    more than one. A node with no outgoing edges at all gets a single
+    neutral "End" chip instead of an empty cell. Every edge the model
+    connected appears as exactly one chip, nowhere else, regardless of how
+    large or densely-branching the original diagram was - the one property
+    the client's own LIMITS requirement ("Split se parts chhote na banein
+    toh From | To | Condition table") exists to guarantee, now matched to
+    the client's own later, more specific reference design.
+
+    Row/step order comes from the graph's own structure (`_dag_longest_
+    path_levels`, the identical edge-derived ordering convention every
+    other Phase-1 layout in this module uses - see `flow_chart_layout_
+    shape`'s own docstring), never `nodes`' own declaration order. A
+    genuine back/retry edge safely participates in that computation without
+    corrupting it (see that function's own cycle-short-circuit guarantee).
+
+    Built from pure SVG primitives (rects/lines/text via this module's own
+    `_wrap`/`_text`), same reasoning `_layout_comparison`'s own docstring
+    gives for staying SVG-native: `app.services.diagram_render_qa` parses
+    `<rect>`/`<text>` geometry directly and would be structurally blind to
+    a foreignObject-embedded HTML table. Deliberately draws NONE of this
+    module's usual `class="diagram-box"`/`class="diagram-node"` markup -
+    every existing per-node/per-edge QA check (overlap, crossing,
+    text-overflow, empty-node) keys off those classes and is therefore a
+    correct no-op here, not a blind spot: this function's own `_wrap`
+    calls (unbounded `max_lines`, row/chip height grown to fit) are what
+    keep text from ever overflowing or truncating, the same guarantee
+    every other table-shaped kind in this module (`_layout_comparison`,
+    `_key_table_rows`) already relies on for the identical reason."""
+    by_id = {n.id: n for n in nodes if n.id and n.label.strip()}
+    if not by_id:
+        return [], CANVAS_WIDTH, 0.0
+    declared_order = list(by_id)
+    valid_edges = [e for e in edges if e.source in by_id and e.target in by_id]
+
+    incoming: dict[str, list[str]] = {}
+    for edge in valid_edges:
+        if edge.source != edge.target:
+            incoming.setdefault(edge.target, []).append(edge.source)
+    levels = _dag_longest_path_levels(declared_order, incoming)
+    order = sorted(declared_order, key=lambda nid: (levels.get(nid, 0), declared_order.index(nid)))
+    step_number = {nid: i + 1 for i, nid in enumerate(order)}
+
+    outgoing: dict[str, list[DiagramEdge]] = {}
+    for edge in valid_edges:
+        outgoing.setdefault(edge.source, []).append(edge)
+
+    available = CANVAS_WIDTH - 2 * MARGIN
+    step_col_w = _EDGE_TABLE_STEP_COL_W
+    action_col_w = available * 0.38
+    next_col_w = available - step_col_w - action_col_w
+    header_size = _scaled_font_size(_EDGE_TABLE_HEADER_SIZE)
+    action_size = _scaled_font_size(_EDGE_TABLE_ACTION_SIZE)
+    chip_size = _scaled_font_size(_EDGE_TABLE_CHIP_SIZE)
+    pad_x, pad_y = _EDGE_TABLE_PAD_X, _EDGE_TABLE_PAD_Y
+    action_x = MARGIN + step_col_w + pad_x
+    chip_x = MARGIN + step_col_w + action_col_w + pad_x
+    chip_w = next_col_w - 2 * pad_x
+
+    def header_block(y: float) -> tuple[list[str], float]:
+        header_h = header_size * LINE_HEIGHT + 2 * pad_y
+        els = [
+            f'<rect x="{MARGIN:.1f}" y="{y:.1f}" width="{available:.1f}" height="{header_h:.1f}" '
+            f'fill="{theme.accent_color}" opacity="0.14"/>'
+        ]
+        for col_x, text in (
+            (MARGIN, "Step"), (MARGIN + step_col_w, "Action"), (MARGIN + step_col_w + action_col_w, "Next"),
+        ):
+            svg, _ = _text(
+                col_x + pad_x, y + pad_y + header_size * 0.85, [text], font_size=header_size, weight=700,
+                color=theme.text_color, font_family=theme.font_family, anchor="start",
+            )
+            els.append(svg)
+        return els, y + header_h
+
+    def chip_lines(text: str) -> list[str]:
+        return _wrap(text, font_size=chip_size, width=chip_w - 2 * _EDGE_TABLE_CHIP_PAD_X, max_lines=999) or [text]
+
+    def chip_height(line_count: int) -> float:
+        return max(line_count, 1) * chip_size * LINE_HEIGHT + 2 * _EDGE_TABLE_CHIP_PAD_Y
+
+    def draw_chip(x: float, chip_top: float, lines: list[str], kind: str) -> str:
+        bg, fg = _EDGE_TABLE_CHIP_COLORS.get(kind, _EDGE_TABLE_CHIP_DEFAULT_COLORS)
+        h = chip_height(len(lines))
+        cy = chip_top + h / 2
+        line_gap = chip_size * LINE_HEIGHT
+        first_y = cy - line_gap * (len(lines) - 1) / 2 + chip_size * 0.35
+        text_svg, _ = _text(
+            x + _EDGE_TABLE_CHIP_PAD_X, first_y, lines, font_size=chip_size, weight=600, color=fg,
+            font_family=theme.font_family, anchor="start",
+        )
+        rect = (
+            f'<rect x="{x:.1f}" y="{chip_top:.1f}" width="{chip_w:.1f}" height="{h:.1f}" '
+            f'rx="{h / 2:.1f}" fill="{bg}"/>'
+        )
+        return rect + text_svg
+
+    elements: list[str] = []
+    y = top
+    header_els, y = header_block(y)
+    elements.extend(header_els)
+
+    for row_index, nid in enumerate(order):
+        if row_index > 0 and row_index % _EDGE_TABLE_ROWS_PER_HEADER == 0:
+            repeat_els, y = header_block(y)
+            elements.extend(repeat_els)
+
+        node = by_id[nid]
+        action_lines = _wrap(node.label.strip(), font_size=action_size, width=action_col_w - 2 * pad_x, max_lines=999) \
+            or [node.label.strip()]
+        action_h = len(action_lines) * action_size * LINE_HEIGHT
+
+        row_outgoing = outgoing.get(nid, [])
+        if row_outgoing:
+            chip_specs: list[tuple[list[str], str]] = []
+            for edge in row_outgoing:
+                target_step = step_number.get(edge.target, "?")
+                text = f"\u2192 Step {target_step}"
+                if edge.label.strip():
+                    text += f" \u00b7 {edge.label.strip()}"
+                kind = edge.edge_kind.strip().lower()
+                chip_specs.append((chip_lines(text), kind if kind in _EDGE_TABLE_CHIP_COLORS else ""))
+        else:
+            chip_specs = [(["End"], "end")]
+        chips_h = sum(chip_height(len(lines)) for lines, _ in chip_specs) + _EDGE_TABLE_CHIP_GAP * (len(chip_specs) - 1)
+
+        row_h = max(action_h, chips_h) + 2 * pad_y
+
+        if row_index % 2 == 1:
+            elements.append(
+                f'<rect x="{MARGIN:.1f}" y="{y:.1f}" width="{available:.1f}" height="{row_h:.1f}" '
+                f'fill="{_EDGE_TABLE_ZEBRA_FILL}"/>'
+            )
+
+        badge_cx, badge_cy = MARGIN + step_col_w / 2, y + row_h / 2
+        elements.append(
+            f'<circle cx="{badge_cx:.1f}" cy="{badge_cy:.1f}" r="{_EDGE_TABLE_STEP_BADGE_R:.1f}" '
+            f'fill="{theme.accent_color}"/>'
+        )
+        badge_svg, _ = _text(
+            badge_cx, badge_cy + 5.0, [str(step_number[nid])], font_size=_scaled_font_size(14.0), weight=700,
+            color="#ffffff", font_family=theme.font_family, anchor="middle",
+        )
+        elements.append(badge_svg)
+
+        action_cy = y + row_h / 2
+        action_gap = action_size * LINE_HEIGHT
+        action_first_y = action_cy - action_gap * (len(action_lines) - 1) / 2 + action_size * 0.35
+        action_svg, _ = _text(
+            action_x, action_first_y, action_lines, font_size=action_size, weight=700,
+            color=theme.text_color, font_family=theme.font_family, anchor="start",
+        )
+        elements.append(action_svg)
+
+        chip_top = y + (row_h - chips_h) / 2
+        for lines, kind in chip_specs:
+            elements.append(draw_chip(chip_x, chip_top, lines, kind))
+            chip_top += chip_height(len(lines)) + _EDGE_TABLE_CHIP_GAP
+
+        y += row_h
+        elements.append(
+            f'<line x1="{MARGIN:.1f}" y1="{y:.1f}" x2="{MARGIN + available:.1f}" y2="{y:.1f}" '
+            f'stroke="{theme.border_color}" stroke-width="0.75" opacity="0.4"/>'
+        )
+
+    elements.append(
+        f'<rect x="{MARGIN:.1f}" y="{top:.1f}" width="{available:.1f}" height="{y - top:.1f}" '
+        f'fill="none" stroke="{theme.border_color}" stroke-width="1.5"/>'
+    )
+    # `class="diagram-decoration"` (see app.services.diagram_render_qa.
+    # _iter_excluding_icons' own docstring) makes `edge_crossing_issues`/
+    # `excessive_side_rail_issues` skip every `<line>` here entirely - this
+    # kind's own `kind` stays "flow_chart"/"process"/"decision_tree" even
+    # under `render_as_table`, so those checks still run, and without this
+    # wrapper they would read a bare row/header divider line (spanning the
+    # whole table width) as a graph edge crossing every other one - a real,
+    # confirmed false `edges_cross` flood (one per row) once this table has
+    # 2+ rows.
+    return [f'<g class="diagram-decoration">{"".join(elements)}</g>'], CANVAS_WIDTH, y - top
 
 
 def _layout_comparison(
@@ -15763,69 +16871,196 @@ NETWORK_LABEL_SIZE = 19.0  # diagram-correctness audit: raised from <19 to clear
 _MIN_READABLE_PX = 11.0
 _RING_MIN_LABEL_SIZE = 10.0
 
+def _mesh_force_layout(
+    count: int, edge_pairs: list[tuple[int, int]], radii: list[float],
+) -> list[tuple[float, float]]:
+    """Deterministic Fruchterman-Reingold-style spring layout for a small,
+    genuinely many-to-many mesh - replaces the old fixed-ring placement
+    (every node forced onto one shared circle, evenly spaced). A real,
+    confirmed client complaint: the client's own reference image places
+    closely-related nodes near each other and leaf-like nodes hanging off
+    to the side, an organic shape a perfect ring can never produce
+    regardless of node order. This is the standard, dependency-free
+    technique for exactly that (the same family of algorithm Graphviz's
+    own `neato`/`fdp` engines use for a general graph, as opposed to
+    `circo`'s pure-ring layout this module used before): nodes repel each
+    other like charged particles (inverse-distance), while an edge's own
+    two endpoints attract each other like a spring, run for a fixed
+    iteration count with a linearly-cooling step size.
+
+    Fully deterministic: the initial positions are a plain circle seeded
+    from each node's own index, never randomised, and every force computed
+    from them is symmetric, so the same input graph always settles to the
+    same final layout - required for two runs of the same course content
+    to ever produce byte-identical output."""
+    if count <= 1:
+        return [(0.0, 0.0)] * count
+    pos = [
+        (math.cos(2 * math.pi * i / count - math.pi / 2), math.sin(2 * math.pi * i / count - math.pi / 2))
+        for i in range(count)
+    ]
+    ideal = 2.4
+    iterations = 400
+    for step in range(iterations):
+        temperature = ideal * (1.0 - step / iterations)
+        disp = [[0.0, 0.0] for _ in range(count)]
+        for i in range(count):
+            for j in range(i + 1, count):
+                dx, dy = pos[i][0] - pos[j][0], pos[i][1] - pos[j][1]
+                dist = max(math.hypot(dx, dy), 0.001)
+                force = (ideal * ideal) / dist
+                ux, uy = dx / dist, dy / dist
+                disp[i][0] += ux * force
+                disp[i][1] += uy * force
+                disp[j][0] -= ux * force
+                disp[j][1] -= uy * force
+        for a, b in edge_pairs:
+            dx, dy = pos[a][0] - pos[b][0], pos[a][1] - pos[b][1]
+            dist = max(math.hypot(dx, dy), 0.001)
+            force = (dist * dist) / ideal
+            ux, uy = dx / dist, dy / dist
+            disp[a][0] -= ux * force
+            disp[a][1] -= uy * force
+            disp[b][0] += ux * force
+            disp[b][1] += uy * force
+        for i in range(count):
+            dlen = max(math.hypot(disp[i][0], disp[i][1]), 0.001)
+            step_len = min(dlen, max(temperature, 0.01))
+            pos[i] = (pos[i][0] + disp[i][0] / dlen * step_len, pos[i][1] + disp[i][1] / dlen * step_len)
+
+    # Rescale from this normalized (ideal=2.4-unit) space into real pixels,
+    # sized by the actual node radii - a uniform node-count-only scale
+    # would under-space a mesh whose nodes have wide labels (bigger
+    # circles) and over-space one with short, narrow labels.
+    avg_r = sum(radii) / count
+    scale = (avg_r * 2.0 + 90.0) / ideal
+    scaled = [(x * scale, y * scale) for x, y in pos]
+
+    # Separation-correction pass: FR's own spring/repulsion forces trend
+    # toward, but never strictly guarantee, a minimum gap between any two
+    # node CIRCLES specifically (they only ever modelled nodes as points) -
+    # pushing an overlapping pair directly apart along their own connecting
+    # vector, repeated until no pair violates its own two radii plus a
+    # fixed visual gap, is the standard fix for this FR limitation.
+    for _ in range(40):
+        moved = False
+        for i in range(count):
+            for j in range(i + 1, count):
+                min_gap = radii[i] + radii[j] + 36.0
+                dx, dy = scaled[j][0] - scaled[i][0], scaled[j][1] - scaled[i][1]
+                dist = math.hypot(dx, dy)
+                if dist < min_gap:
+                    moved = True
+                    if dist < 0.01:
+                        dx, dy, dist = 1.0, 0.0, 1.0
+                    push = (min_gap - dist) / 2.0
+                    ux, uy = dx / dist, dy / dist
+                    scaled[i] = (scaled[i][0] - ux * push, scaled[i][1] - uy * push)
+                    scaled[j] = (scaled[j][0] + ux * push, scaled[j][1] + uy * push)
+        if not moved:
+            break
+    return scaled
+
 
 def _layout_network_mesh(
     nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
 ) -> tuple[list[str], float, float]:
-    """A genuine many-to-many network - nodes evenly spaced on a circle
-    (same trigonometry _layout_cycle already uses), with a straight,
-    unlabelled line for every real edge, however many a node actually
-    has - distinct from radial_mindmap (exactly one hub, every other node
-    a leaf) and from cycle (only ADJACENT ring nodes ever connect). Best
-    for content whose whole point is that many things connect to many
-    others (a microservice topology, a social/organisational network) -
-    not a hub-and-spoke or a strict hierarchy, which have their own,
-    clearer dedicated kinds. Edge lines are drawn BEFORE the node circles
-    (so a line's own endpoint is cleanly covered by the circle it connects
-    to, never visibly poking past it) - only the short label lives on a
-    node; the full explanation is a Key table row below, same rule as
-    every kind in this module."""
+    """A genuine many-to-many network - nodes placed by a force-directed
+    spring layout (`_mesh_force_layout`), not forced onto a fixed ring,
+    with a directed, arrow-headed connector for every real edge, however
+    many a node actually has - distinct from radial_mindmap (exactly one
+    hub, every other node a leaf) and from cycle (only ADJACENT ring nodes
+    ever connect). Best for content whose whole point is that many things
+    connect to many others (a microservice topology, a social/
+    organisational network) - not a hub-and-spoke or a strict hierarchy,
+    which have their own, clearer dedicated kinds. Edge lines are drawn
+    BEFORE the node circles (so a line's own endpoint is cleanly covered
+    by the circle it connects to, never visibly poking past it), and every
+    labelled edge gets its own pill sitting directly on its own connector,
+    painted last of all so it sits cleanly on top of both - diagram-
+    correctness redesign to match the client's own reference image, which
+    showed exactly this: nodes clustered organically by how they relate,
+    every relationship labelled directly on its own straight connector, no
+    separate list of relationships below the picture.
+
+    Every edge's own straight-line geometry is verified BEFORE anything is
+    drawn - every edge must clear every other node, and no two edges may
+    cross each other at a genuine interior point (`_segments_cross`, the
+    general line-intersection test, since there is no fixed ring order to
+    reason about chords with any more). A real, confirmed mathematical
+    fact for some graphs (not a search-quality gap): no placement of every
+    node avoids every node and every other edge with straight lines alone.
+    This never bows or curves a connector to paper over that: a real,
+    confirmed case showed that approach can relocate the exact same
+    confusion onto a DIFFERENT pair of edges/labels instead of removing
+    it. Falling through to `_layout_edge_table` instead keeps every one of
+    the model's real relationships legible, at the cost of the
+    picture-style layout, exactly the same "boxes-and-arrows too dense to
+    read -> lossless table" fallback this module already uses for an
+    oversized flow_chart/decision_tree (see `DiagramSpec.render_as_table`)."""
     count = len(nodes)
     if count == 0:
         return [], CANVAS_WIDTH, 0.0
+    by_id = {n.id: i for i, n in enumerate(nodes) if n.id}
+    edge_pairs = [
+        (by_id[e.source], by_id[e.target])
+        for e in edges
+        if e.source in by_id and e.target in by_id and by_id[e.source] != by_id[e.target]
+    ]
 
-    def _size_at(font_size: float) -> tuple[list[tuple[list[str], float]], float, float, float]:
-        sizings = [_circle_node_size(n.label, min_radius=55.0, font_size=font_size) for n in nodes]
-        max_r = max((r for _, r in sizings), default=55.0)
-        radius = (
-            (2 * max_r + 60.0) / (2 * math.sin(math.pi / count)) * math.sqrt(2) if count >= 2 else 0.0
-        )
-        radius = max(170.0, radius)
-        cx = max(CANVAS_WIDTH / 2, radius + max_r + MARGIN)
-        return sizings, max_r, radius, 2 * cx
+    def _segments_cross(
+        p0: tuple[float, float], p1: tuple[float, float],
+        q0: tuple[float, float], q1: tuple[float, float],
+    ) -> bool:
+        """Standard orientation-based test for two segments crossing at a
+        genuine INTERIOR point - a shared endpoint (two edges meeting at
+        the same node) is deliberately never a "crossing" here, only a
+        proper interior intersection is."""
+        def _orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+            return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
-    # Every node shares ONE ring radius sized by whichever node's own label
-    # is widest (unlike a non-ring kind like data_flow_diagram, where one
-    # node's own growth never affects any other) - so a single outlier
-    # label (e.g. "Notification Service" among five shorter peers) can
-    # inflate the WHOLE canvas just to keep its own longest word from
-    # force-breaking (see `_circle_node_size`'s own force-break-avoidance
-    # comment), a real, confirmed case where that pushed a 6-node mesh's
-    # canvas past its own safe-readability width. Shrinking the shared
-    # label font a little, for every node (not just the outlier), brings
-    # the ring - and so the whole canvas - back down without re-introducing
-    # a mid-word break anywhere: `_circle_node_size`'s own radius is driven
-    # by `text_w`, which scales directly with `font_size`, so a smaller
-    # font needs a smaller radius to hold the exact same (still unbroken)
-    # wrapped lines. The stopping condition is the SAME inequality
-    # diagram_render_qa.readability_issues checks after the fact
-    # (`font_size * CONTENT_WIDTH / canvas_w >= MIN_READABLE_PX`, rearranged
-    # to avoid a division), evaluated against whatever font_size THIS loop
-    # iteration actually ends up using - not the original fixed
-    # NETWORK_LABEL_SIZE - so it can never converge on a canvas that's
-    # "safe" only for a bigger font than what actually got drawn.
+        d1, d2 = _orient(q0, q1, p0), _orient(q0, q1, p1)
+        d3, d4 = _orient(p0, p1, q0), _orient(p0, p1, q1)
+        return (d1 > 0) != (d2 > 0) and (d3 > 0) != (d4 > 0)
+
+    def _attempt_layout(
+        trial_font_size: float,
+    ) -> tuple[list[tuple[list[str], float]], float, list[tuple[float, float]], float, float]:
+        sizings = [_circle_node_size(n.label, min_radius=55.0, font_size=trial_font_size) for n in nodes]
+        radii = [r for _, r in sizings]
+        trial_max_r = max(radii, default=55.0)
+        raw = _mesh_force_layout(count, edge_pairs, radii)
+        min_x = min(x - r for (x, _y), r in zip(raw, radii))
+        max_x = max(x + r for (x, _y), r in zip(raw, radii))
+        min_y = min(y - r for (_x, y), r in zip(raw, radii))
+        max_y = max(y + r for (_x, y), r in zip(raw, radii))
+        spread_w = max_x - min_x
+        trial_canvas_w = max(CANVAS_WIDTH, spread_w + 2 * MARGIN)
+        offset_x = (trial_canvas_w - spread_w) / 2 - min_x
+        offset_y = top + MARGIN - min_y
+        trial_positions = [(x + offset_x, y + offset_y) for x, y in raw]
+        trial_canvas_h = (max_y - min_y) + 2 * MARGIN
+        return sizings, trial_max_r, trial_positions, trial_canvas_w, trial_canvas_h
+
+    # Same shrink-to-fit loop `_size_at` used for the old ring layout (see
+    # its own comment on why a smaller shared font needs a smaller spread
+    # to stay "safe" for the font actually drawn) - the force layout below
+    # is itself seeded entirely from each node's own radius, so re-running
+    # it at a smaller font_size naturally settles to a smaller, still
+    # legible spread, exactly like the ring's own radius formula did.
     font_size = NETWORK_LABEL_SIZE
-    sizings, max_r, radius, canvas_w = _size_at(font_size)
+    sizings, max_r, positions, canvas_w, canvas_h = _attempt_layout(font_size)
     while canvas_w * _MIN_READABLE_PX > font_size * CONTENT_WIDTH and font_size > _RING_MIN_LABEL_SIZE:
         font_size = max(_RING_MIN_LABEL_SIZE, font_size * 0.92)
-        sizings, max_r, radius, canvas_w = _size_at(font_size)
-    cx = canvas_w / 2
-    cy = top + radius + max_r + 20.0
+        sizings, max_r, positions, canvas_w, canvas_h = _attempt_layout(font_size)
 
-    positions: list[tuple[float, float]] = []
-    for index in range(count):
-        angle = 2 * math.pi * index / count - math.pi / 2
-        positions.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
+    # Same Fix C compensation `_layout_concept_wheel` already uses for its
+    # own edge labels (see its own comment on why this direction is an
+    # INCREASE, never a shrink): `_edge_label_layout`'s internal shrink
+    # floor is calibrated against the fixed BASELINE `CANVAS_WIDTH`, not
+    # THIS render's actual (often wider, for a dense mesh) `canvas_w`.
+    edge_font_scale = max(1.0, (_EDGE_LABEL_FLOOR_PX * canvas_w) / (EDGE_LABEL_FONT_SIZE * CONTENT_WIDTH))
+    edge_min_font = _EDGE_LABEL_FLOOR_PX * canvas_w / CONTENT_WIDTH
 
     def _pulled_back(px: float, py: float, toward_x: float, toward_y: float, pull: float) -> tuple[float, float]:
         """A point `pull` px from (px, py) along the direction toward
@@ -15841,8 +17076,36 @@ def _layout_network_mesh(
         dist = max(math.hypot(dx, dy), 1.0)
         return px + dx / dist * pull, py + dy / dist * pull
 
-    elements: list[str] = []
-    by_id = {n.id: i for i, n in enumerate(nodes) if n.id}
+    def _segment_clears_other_nodes(
+        x1: float, y1: float, x2: float, y2: float, skip: tuple[int, int],
+    ) -> bool:
+        """True when the straight segment (x1,y1)-(x2,y2) stays clear of
+        every OTHER node's circle (not its own two endpoints) - nearest-
+        point-on-segment is the standard point-to-segment distance
+        formula."""
+        dx, dy = x2 - x1, y2 - y1
+        length_sq = dx * dx + dy * dy
+        if length_sq < 1.0:
+            return True
+        for index, (nx, ny) in enumerate(positions):
+            if index in skip:
+                continue
+            t = max(0.0, min(1.0, ((nx - x1) * dx + (ny - y1) * dy) / length_sq))
+            px, py = x1 + t * dx, y1 + t * dy
+            if math.hypot(nx - px, ny - py) < sizings[index][1] + 8.0:
+                return False
+        return True
+
+    # Compute every edge's own straight endpoints UP FRONT, before drawing
+    # anything, so the diagram can be verified clean (or rejected in favour
+    # of `_layout_edge_table`) BEFORE a single element is emitted - the
+    # same "decide clean-or-table first, only then render" discipline the
+    # old ring layout's own `_reduce_mesh_crossings` pre-check used, now
+    # checked directly against the real, final geometry instead of an
+    # abstract ring order (a strictly more accurate test: it also catches
+    # an edge clipping a node that a pure ring-order crossing count could
+    # never see in the first place).
+    straight_edges: list[tuple[int, int, float, float, float, float, str]] = []
     for edge in edges:
         si, ti = by_id.get(edge.source), by_id.get(edge.target)
         if si is None or ti is None or si == ti:
@@ -15850,58 +17113,258 @@ def _layout_network_mesh(
         cx1, cy1 = positions[si]
         cx2, cy2 = positions[ti]
         r1, r2 = sizings[si][1], sizings[ti][1]
-        hop = min(abs(si - ti), count - abs(si - ti))
-        if hop <= 1:
-            # Directly adjacent on the circle - a straight chord between
-            # them never passes near any OTHER node (there's nothing
-            # positioned between two neighbours), so this is always safe.
-            x1, y1 = _pulled_back(cx1, cy1, cx2, cy2, r1)
-            x2, y2 = _pulled_back(cx2, cy2, cx1, cy1, r2)
-            elements.append(
-                f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
-                f'stroke="{theme.border_color}" stroke-width="1.5" opacity="0.65"/>'
-            )
-        else:
-            # A real, confirmed bug: a straight chord between two NON-
-            # adjacent nodes on the circle cuts across the interior and
-            # can pass directly through one or more nodes positioned
-            # between them (a dense real topology measured 200+
-            # edge_crosses_node hits). Bowing the chord's own midpoint
-            # radially OUTWARD, past the whole node ring, routes it around
-            # the OUTSIDE of whatever sits between the two endpoints
-            # instead - the curve only ever touches the ring's own radius
-            # at its two connected endpoints, nowhere else, so it can
-            # never cross a third node regardless of hop distance.
-            mx, my = (cx1 + cx2) / 2, (cy1 + cy2) / 2
-            dx, dy = mx - cx, my - cy
-            dist = max(math.hypot(dx, dy), 1.0)
-            bow = max_r + 50.0
-            ctrl = (mx + dx / dist * bow, my + dy / dist * bow)
-            x1, y1 = _pulled_back(cx1, cy1, ctrl[0], ctrl[1], r1)
-            x2, y2 = _pulled_back(cx2, cy2, ctrl[0], ctrl[1], r2)
-            elements.append(
-                f'<path d="M{x1:.1f},{y1:.1f} Q{ctrl[0]:.1f},{ctrl[1]:.1f} {x2:.1f},{y2:.1f}" '
-                f'fill="none" stroke="{theme.border_color}" stroke-width="1.5" opacity="0.65"/>'
-            )
+        x1, y1 = _pulled_back(cx1, cy1, cx2, cy2, r1)
+        x2, y2 = _pulled_back(cx2, cy2, cx1, cy1, r2)
+        straight_edges.append((si, ti, x1, y1, x2, y2, edge.label.strip()))
 
-    key_entries: list[tuple[str, str, str]] = []
+    clean = all(
+        _segment_clears_other_nodes(x1, y1, x2, y2, (si, ti))
+        for si, ti, x1, y1, x2, y2, _label in straight_edges
+    )
+    if clean:
+        for i in range(len(straight_edges)):
+            ai, aj, ax1, ay1, ax2, ay2, _ = straight_edges[i]
+            for j in range(i + 1, len(straight_edges)):
+                bi, bj, bx1, by1, bx2, by2, _ = straight_edges[j]
+                if ai in (bi, bj) or aj in (bi, bj):
+                    continue
+                if _segments_cross((ax1, ay1), (ax2, ay2), (bx1, by1), (bx2, by2)):
+                    clean = False
+                    break
+            if not clean:
+                break
+    if not clean:
+        # A genuine, confirmed mathematical fact for some graphs (not a
+        # search-quality gap): no straight-line placement of every node
+        # avoids every node and every other edge. Falling through to
+        # `_layout_edge_table` instead keeps every one of the model's real
+        # relationships legible, at the cost of the picture-style layout -
+        # the same "boxes-and-arrows too dense to read -> lossless table"
+        # fallback this module already uses for an oversized flow_chart.
+        return _layout_edge_table(nodes, edges, theme=theme, top=top)
+
+    elements: list[str] = [_arrow_marker("diagram-arrow", theme.muted_color)]
+    # Diagram-correctness redesign (client reference image, matched
+    # exactly): every relationship is directional (an arrowhead on every
+    # connector, never a bare undirected line). Stroked in
+    # `theme.muted_color` (a dark slate grey), never `theme.accent_color` -
+    # the client's own reference keeps that brighter colour reserved for
+    # the title band and node borders only.
+    edge_label_jobs: list[tuple[float, float, float, float, float, str, bool]] = []
+    for si, ti, x1, y1, x2, y2, label in straight_edges:
+        elements.append(
+            f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
+            f'stroke="{theme.muted_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+        )
+        if label:
+            dx, dy = x2 - x1, y2 - y1
+            length = max(math.hypot(dx, dy), 1.0)
+            edge_label_jobs.append((
+                (x1 + x2) / 2, (y1 + y2) / 2, -dy / length, dx / length,
+                length * 0.42, label, False,
+            ))
+
     for index, node in enumerate(nodes):
         nx, ny = positions[index]
         fill, stroke = _cycling_color(node, theme, index)
+        # No number badge (client reference, matched exactly): their own
+        # target image shows a plain circle with only its label - the
+        # badge used to exist purely to cross-reference the node's own row
+        # in the Key table below, which this redesign also removes (see
+        # that removal's own comment further down) - with nothing left to
+        # cross-reference, the badge is pure clutter the reference never
+        # has either. `detail` still reaches the node's own tooltip
+        # (`_circle_node`'s own `<title>`), so real content is never lost.
         svg, _r = _circle_node(
-            node.label, cx=nx, cy=ny, theme=theme, number=str(index + 1), fill=fill, stroke=stroke,
+            node.label, cx=nx, cy=ny, theme=theme, number="", fill=fill, stroke=stroke,
             min_radius=55.0, font_size=font_size, detail=node.detail, sizing=sizings[index],
         )
         elements.append(svg)
-        key_entries.append((str(index + 1), node.label, node.detail))
 
-    bottom = cy + radius + max_r + 30.0
-    key_gap = 28.0
-    key_elements, key_h = _key_table_rows(
-        key_entries, top=bottom + key_gap, width=canvas_w - 2 * MARGIN, theme=theme
-    )
-    elements.extend(key_elements)
-    return elements, canvas_w, (bottom + key_gap + key_h - top)
+    # Inline relationship labels (client reference: every connector in
+    # their own target image carries its own label pill, directly on the
+    # line - not a separate list below the diagram, which only existed
+    # because this layout used to draw its connectors with no label at
+    # all). Placed in its own pass, after every connector AND every node
+    # circle above is already drawn, so (a) a pill always paints on TOP of
+    # a node it happens to land near, the same "edges first, node boxes on
+    # top, labels painted last of all" ordering `_layout_concept_wheel`
+    # already uses for the identical reason, and (b) each pill can be
+    # checked against every node AND every already-placed pill before
+    # committing to a spot. Nudges along the job's own perpendicular/
+    # radial direction (its own precomputed unit vector) when the first,
+    # on-the-line attempt collides - a straight edge's true perpendicular,
+    # or an outer arc's own radial-outward direction, both keep the label
+    # moving AWAY from the connector's own path rather than drifting along
+    # it into a neighbour.
+    placed_label_boxes: list[tuple[float, float, float, float]] = []
+
+    def _label_box_clear(mx: float, my: float, half_w: float, half_h: float) -> bool:
+        # A real, confirmed bug: this used a flat 20.0px margin from every
+        # node's own CENTRE regardless of that node's actual circle radius
+        # (`sizings[index][1]`, which ranges well past 20px whenever a
+        # node's own label needs a wider circle, e.g. 79.5px for "AWS
+        # Resource") - so a label candidate well inside a wide node's real
+        # circle could still read as "clear" by this box check alone.
+        # Confirmed directly: a genuine `label_overlaps_node` QA failure
+        # against the real AWS IAM content, on a label this check had
+        # accepted as clear. Using each node's own radius fixes it for
+        # every node size, not just this one case.
+        for index, (nx, ny) in enumerate(positions):
+            node_r = sizings[index][1]
+            if abs(mx - nx) < half_w + node_r + 12.0 and abs(my - ny) < half_h + node_r + 12.0:
+                return False
+        for bx, by, bw, bh in placed_label_boxes:
+            if abs(mx - bx) < half_w + bw + 6.0 and abs(my - by) < half_h + bh + 6.0:
+                return False
+        return True
+
+    for mx, my, perp_x, perp_y, max_slide, label, force_offset in edge_label_jobs:
+        lines, _font_size, width, height = _edge_label_layout(
+            label, max_width=EDGE_LABEL_MAX_WIDTH, max_lines=2, allow_shrink=True,
+            font_scale=edge_font_scale, min_font=edge_min_font,
+        )
+        if not lines:
+            continue
+        half_w, half_h = width / 2, height / 2
+        best = (mx, my)
+        # `force_offset` (ring-adjacent edges only - see the job's own
+        # comment above) always treats the centred spot as unusable, even
+        # when `_label_box_clear` would call it clear, and skips the
+        # along-line slide below entirely - sliding along a SHORT adjacent
+        # edge just relocates the same diagonal-through-the-box kink to a
+        # different point on the same line, it never removes it. Going
+        # straight to the perpendicular nudge a few lines down moves the
+        # label fully off the connector's own axis, to its side, every time.
+        found = (not force_offset) and _label_box_clear(mx, my, half_w, half_h)
+        if not found and (force_offset or max_slide > 0.0):
+            # Slide ALONG the line first (toward one endpoint, then the
+            # other), not off its axis - a real, confirmed defect:
+            # nudging straight PERPENDICULAR instead visibly pulls the
+            # label off its own connector's true path, so the line looks
+            # like it "breaks" or kinks right where the label sits, even
+            # though the `<line>` itself never actually bends (the
+            # client's own report: two labels this crowded, clean-looking
+            # layout still nudged perpendicular by 19-38px). A slide
+            # keeps the label centred ON the same straight line the whole
+            # time, reading as one continuous connector passing cleanly
+            # behind its own label - exactly how the client's reference
+            # image places every label. Bounded by `max_slide` (a
+            # fraction of the connector's own length) - a real, confirmed
+            # case on a short connector with a wide label: an unbounded
+            # slide walked the candidate position well PAST the line's
+            # own endpoints into empty space, nowhere near the connector
+            # it was meant to label, worse than the perpendicular nudge
+            # it replaced. Only falls back to that perpendicular nudge
+            # (the previous behaviour) if no point along the line itself,
+            # within that bound, is clear either.
+            if not force_offset:
+                line_dx, line_dy = perp_y, -perp_x
+                for attempt in range(1, 5):
+                    slide = attempt * (half_w + 14.0)
+                    if slide > max_slide:
+                        break
+                    for sign in (1.0, -1.0):
+                        candidate = (mx + line_dx * slide * sign, my + line_dy * slide * sign)
+                        if _label_box_clear(candidate[0], candidate[1], half_w, half_h):
+                            best = candidate
+                            found = True
+                            break
+                    if found:
+                        break
+            if not found:
+                # Widened from the original 5 attempts: a label too wide
+                # for its own short connector's along-line room (above)
+                # tends to be in a genuinely cramped cluster near a hub
+                # node - a real, confirmed case needed a 6th/7th step to
+                # clear a different, similarly wide label fanning off the
+                # same hub from a nearby angle.
+                for attempt in range(1, 9):
+                    offset = attempt * (half_h + 10.0)
+                    for sign in (1.0, -1.0):
+                        candidate = (mx + perp_x * offset * sign, my + perp_y * offset * sign)
+                        if _label_box_clear(candidate[0], candidate[1], half_w, half_h):
+                            best = candidate
+                            found = True
+                            break
+                    if found:
+                        break
+        # Real, confirmed bug (client report, with a screenshot): a label
+        # near a genuinely crowded hub (here, "IAM Policy" - 4 edges
+        # converging on one node) can exhaust every slide AND every one of
+        # the 8 perpendicular-nudge attempts above at SHORT range, only
+        # clearing on the last, furthest one - a real, confirmed case drove
+        # "attached to group" 114px sideways off its own dead-straight
+        # vertical connector, landing in open space with nothing visibly
+        # linking the two: it read as a completely unrelated floating
+        # label, not merely a label "nudged a little." Capping how far a
+        # label may move is not a real fix (it only trades "floating" for
+        # "overlapping", the defect this whole mechanism exists to avoid) -
+        # drawing a short, explicit leader tether from the label's own
+        # TRUE on-line point back to the label box whenever it moved at
+        # all, however far, keeps the relationship unambiguous regardless
+        # of distance, the same "never let a label's own line be merely
+        # implied" principle `_layout_flow_network`'s own chain-link pills
+        # already apply (see that layout's own comment on why a badge is
+        # split into two segments that genuinely TERMINATE at it, never
+        # left floating beside an unbroken line). Dashed and thin (1px, not
+        # this kind's own 2px connector weight) so it always reads as a
+        # pointer back to the real line, never as a second real connector.
+        if best != (mx, my):
+            # Real, confirmed follow-up bug (client report, with a second
+            # screenshot): the tether above always anchored at the bare
+            # on-line point (mx, my) - correct in principle, but that exact
+            # point can itself sit right against a DIFFERENT, already-
+            # placed label (the very thing this label had to move to avoid)
+            # with barely any gap - a real, confirmed case anchored only
+            # 2.9px above "attached directly"'s own box, so the tether read
+            # as pointing AT that neighbouring label, not at the real
+            # connector line. Slides the anchor along the connector's own
+            # true axis (never off it - this must stay a real point on the
+            # drawn line) until it clears every already-placed label by a
+            # real visual margin, the same bounded "try one axis, both
+            # directions, give up gracefully" search `max_slide` already
+            # uses for the label's own placement - degrades to the original
+            # anchor (never worse than before) if nothing within that bound
+            # is clear either.
+            anchor = (mx, my)
+            if max_slide > 0.0 and not _label_box_clear(mx, my, 6.0, 6.0):
+                line_dx, line_dy = perp_y, -perp_x
+                for attempt in range(1, 7):
+                    moved = attempt * 20.0
+                    if moved > max_slide:
+                        break
+                    for sign in (1.0, -1.0):
+                        candidate = (mx + line_dx * moved * sign, my + line_dy * moved * sign)
+                        if _label_box_clear(candidate[0], candidate[1], 6.0, 6.0):
+                            anchor = candidate
+                            break
+                    if anchor != (mx, my):
+                        break
+            lead_dx, lead_dy = anchor[0] - best[0], anchor[1] - best[1]
+            lead_dist = max(math.hypot(lead_dx, lead_dy), 1.0)
+            lead_x, lead_y = _ray_box_exit(
+                best[0], best[1], lead_dx / lead_dist, lead_dy / lead_dist, half_w, half_h,
+            )
+            elements.append(
+                f'<line class="diagram-decoration" x1="{anchor[0]:.1f}" y1="{anchor[1]:.1f}" '
+                f'x2="{lead_x:.1f}" y2="{lead_y:.1f}" '
+                f'stroke="{theme.muted_color}" stroke-width="1" stroke-dasharray="2,3"/>'
+            )
+        placed_label_boxes.append((best[0], best[1], half_w, half_h))
+        elements.append(_edge_label(
+            best[0], best[1], label, theme, max_width=EDGE_LABEL_MAX_WIDTH, max_lines=2, allow_shrink=True,
+            font_scale=edge_font_scale, min_font=edge_min_font,
+        ))
+
+    # No Key table (client reference, matched exactly): their own target
+    # image ends with the diagram itself - at most one short caption line,
+    # never a numbered per-node list. Every real fact this table used to
+    # carry is already on the diagram now: a node's own detail still
+    # reaches its tooltip (see the node loop above), and every edge's own
+    # relationship is its own inline pill (see the loop above this one) -
+    # there is nothing left this table would be the only place to find.
+    return elements, canvas_w, canvas_h
 
 
 # ---------------------------------------------------------------------------
@@ -15995,7 +17458,6 @@ def _dag_levels_and_back_edges(
 _FLOW_NETWORK_BOX_W = 190.0
 _FLOW_NETWORK_ROW_GAP = 70.0
 _FLOW_NETWORK_COL_GAP = 28.0
-_FLOW_NETWORK_RAIL_GAP = 60.0
 # See `_landing_x`'s own comment (below, inside _layout_flow_network) for
 # why this kind needs more than the shared `_DUPLICATE_LANDING_SPACING`
 # every other kind's convergence maths already relies on.
@@ -16061,13 +17523,17 @@ def _layout_flow_network(
     `_dag_levels_and_back_edges`). A forward edge (its target's depth is
     strictly greater than its source's) draws as a smooth curve straight
     down, same convention `_layout_hierarchy` already uses. A genuine
-    LOOP-BACK is never drawn through the normal flow at all: it is
-    rerouted around the right margin as its own distinctly muted, dashed
-    return arrow (reusing the exact "side rail" routing
-    `_layout_feedback_loop_process` already uses for its own return edges,
-    stacked outward so more than one loop-back never overlaps another), so
-    a reader can tell "normal progress" and "this revisits an earlier
-    stage" apart at a glance. A genuine branch - 2+ real forward children
+    LOOP-BACK, and a genuine unlabelled forward SKIP-AHEAD, are never
+    drawn through the normal flow at all: no lane/height scheme for a
+    long routed line ever stayed crossing-free in every real combination
+    of the two (confirmed via this function's own git history), so
+    neither draws a line anywhere near its own target - just a short
+    "↺ Retry N: <target>"/"↪ Skip N: <target>" reference pill beside the
+    SOURCE instead, reusing `_retry_reference_badge` (see its own
+    docstring - the identical fix `_layout_standard_flowchart` already
+    uses for this exact shape, and the client's own explicit rule: never
+    draw a long line for one of these, show a badge instead). A genuine
+    branch - 2+ real forward children
     off ONE node, e.g. the same request branching into an OIDC path and a
     SAML path - draws each labelled child's own condition as a real,
     connected CHAIN LINK: source -> [condition pill] -> target, reusing
@@ -16215,18 +17681,79 @@ def _layout_flow_network(
         for lv in row_levels
     }
     max_row_width = max(row_widths.values(), default=0.0)
-    special_edge_count = len(back_edges) + len(skip_forward_pairs)
-    rail_margin = (_FLOW_NETWORK_RAIL_GAP + 36.0 * max(0, special_edge_count - 1)) if special_edge_count else 0.0
-    canvas_w = max(max_row_width + 2 * MARGIN + rail_margin, CANVAS_WIDTH)
+    # Real, confirmed complaint (the client's own explicit rule, quoted in
+    # `_retry_reference_badge`'s own docstring): a loop-back or a genuine
+    # forward skip-ahead should never draw a long line winding across the
+    # canvas at all, however it is routed - every lane/height scheme this
+    # function tried still produced a real, confirmed crossing in SOME
+    # combination of skip-forward + loop-back (see this function's own git
+    # history). Reuses `_layout_standard_flowchart`'s own fix for the
+    # identical shape: no rail, no routed line to the target at all - just
+    # a short "↺ Retry N: <target>"/"↪ Skip N: <target>" reference pill
+    # beside the SOURCE (see the back_edges/skip_forward_pairs block
+    # further down). `badge_margin` reserves just enough room on the right
+    # for the single widest one of these pills - a small, content-sized
+    # reservation, not the old rail's large, edge-count-sized one.
+    badge_margin = 0.0
+    if back_edges or skip_forward_pairs:
+        for edge in edges:
+            is_back = (edge.source, edge.target) in back_edges
+            is_skip = (edge.source, edge.target) in skip_forward_pairs
+            if not (is_back or is_skip) or edge.source not in by_id or edge.target not in by_id:
+                continue
+            # The index only ever adds 1-2 digit characters to the pill's
+            # own text ("Retry 1:" vs "Retry 12:") - using the group's own
+            # final count as a worst-case placeholder here (rather than
+            # replicating the real draw loop's own running index) keeps
+            # this a one-pass estimate, generous enough either way.
+            placeholder_index = len(back_edges) if is_back else len(skip_forward_pairs)
+            _discard_svg, badge_w, _badge_h = _retry_reference_badge(
+                0.0, 0.0, placeholder_index, by_id[edge.target].label, theme=theme,
+                direction=("back" if is_back else "forward"),
+            )
+            badge_margin = max(badge_margin, badge_w)
+        badge_margin += 24.0 + 10.0  # stub gap + breathing room before the page's own edge
+    canvas_w = max(max_row_width + 2 * MARGIN + badge_margin, CANVAS_WIDTH)
+
+    # Diagram-layout audit: the identical crossing-reduction gap `_layout_
+    # hierarchy`/`_layout_org_chart`/`_layout_class_diagram` had (see any
+    # one's own comment on `_barycenter_order`) - a row's own node IDs kept
+    # the model's own authored order with no notion of which parent(s)
+    # each one's real forward edge actually comes from. Two parents whose
+    # own single children were authored in a crossed order (confirmed: a
+    # 2-parent/2-child case where each parent's child sits under the
+    # OTHER parent) drew both edges' own straight orthogonal turn at the
+    # exact same mid-row y, across the exact same x-range - a full
+    # `shared_edge_segment` overlap, not merely a crossing, since this
+    # kind's connectors are a straight elbow, not hierarchy's bus. Only
+    # genuine forward edges (never a back-edge or skip-forward pair,
+    # neither of which uses this row-adjacency positioning at all) count
+    # toward the barycenter score.
+    forward_preds: dict[str, list[str]] = {}
+    for edge in edges:
+        if (
+            edge.source in by_id and edge.target in by_id and edge.source != edge.target
+            and (edge.source, edge.target) not in back_edges
+            and (edge.source, edge.target) not in skip_forward_pairs
+        ):
+            forward_preds.setdefault(edge.target, []).append(edge.source)
+    prev_order_index: dict[str, int] = {}
+    for lv in row_levels:
+        ordered = _barycenter_order([by_id[nid] for nid in rows[lv]], forward_preds, prev_order_index)
+        rows[lv] = [n.id for n in ordered]
+        prev_order_index = {nid: i for i, nid in enumerate(rows[lv])}
 
     elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
     positions: dict[str, tuple[float, float, float]] = {}  # id -> (cx, top_y, bottom_y)
-    row_bounds: dict[int, tuple[float, float]] = {}  # level -> (row's own top_y, bottom_y)
     y = top + (_FLOW_NETWORK_SELF_LOOP_TOP_RESERVE if self_loop_needs_top_reserve else 0.0)
     for lv in row_levels:
         row_ids = rows[lv]
         row_width = row_widths[lv]
-        x = (canvas_w - rail_margin - row_width) / 2
+        # Centred within the space left of the reserved badge margin (see
+        # `badge_margin` above), not within the whole canvas - otherwise a
+        # lone, full-width row would stretch its own box right out under
+        # where a reference pill needs to sit.
+        x = (canvas_w - badge_margin - row_width) / 2
         row_top = y
         # Real, confirmed complaint: two genuine siblings off the same
         # branch (e.g. "Mapping assertions" with a two-line detail vs.
@@ -16287,7 +17814,6 @@ def _layout_flow_network(
             elements.append(svg)
             positions[node_id] = (x + node_w / 2, y, y + height)
             x += node_w + gap_x
-        row_bounds[lv] = (row_top, row_top + row_height)
         extra_branch_gap = _FLOW_NETWORK_BRANCH_FANOUT_EXTRA if any(nid in branching_sources for nid in row_ids) else 0.0
         y += row_height + _FLOW_NETWORK_ROW_GAP + extra_branch_gap
 
@@ -16297,17 +17823,22 @@ def _layout_flow_network(
         else 0.0
     )
     key_entries: list[tuple[str, str, str]] = []
-    # Every edge that lands on a given target - whether drawn by the plain
-    # curve below, the loop-back rail, or the skip-forward rail - shares
-    # ONE landing-point budget for that node, so 2+ of them never land
-    # within `duplicate_arrowhead_issues`' own tolerance of each other (a
-    # real, confirmed case: a late-stage job fed by both a normal upstream
-    # curve AND a separately-routed skip-forward edge, both landing dead
-    # center on its top edge). A node with only ONE real incoming edge
-    # keeps landing at its exact centre, unchanged from before - this only
-    # spreads things out once there is genuinely more than one to space.
+    # Every edge that actually lands on a given target with a drawn line -
+    # the plain curve below ONLY, now that a loop-back or skip-forward
+    # edge never draws anywhere near its own target at all (see
+    # `_retry_reference_badge`'s own use further down) - shares ONE
+    # landing-point budget for that node, so 2+ of them never land within
+    # `duplicate_arrowhead_issues`' own tolerance of each other. A real,
+    # confirmed regression this exclusion fixes: a node fed by one plain
+    # edge AND targeted by a (now badge-only, line-less) loop-back or
+    # skip-forward still counted as having 2 "landings", so the one real
+    # line was needlessly offset off the node's own centre into a visible
+    # dog-leg jog for no reason - a node with only ONE real DRAWN incoming
+    # edge must keep landing at its exact centre.
     landing_count: dict[str, int] = {}
     for edge in edges:
+        if (edge.source, edge.target) in back_edges or (edge.source, edge.target) in skip_forward_pairs:
+            continue
         if edge.source in positions and edge.target in positions and edge.source != edge.target:
             landing_count[edge.target] = landing_count.get(edge.target, 0) + 1
     landing_seen: dict[str, int] = {}
@@ -16515,7 +18046,7 @@ def _layout_flow_network(
     # (even if not perfectly centred over) its own real connector, always
     # wins over drawing outside it.
     safe_left = MARGIN
-    safe_right = canvas_w - rail_margin - MARGIN
+    safe_right = canvas_w - badge_margin - MARGIN
     for badges in pending_badges.values():
         badges.sort(key=lambda b: b[0])
         prev_right = None
@@ -16584,109 +18115,71 @@ def _layout_flow_network(
             elements.append(badge_svg)
 
     if back_edges or skip_forward_pairs:
-        # Every row's own top edge sits directly against the row_gap "clear
-        # band" above it (no node from ANY row ever occupies that
-        # strip) - routing a loop-back's own horizontal travel ONLY
-        # through these clear bands (plus the reserved right-margin rail,
-        # equally clear of every row) is what guarantees this path can
-        # never cross a sibling node, however many nodes share its source's
-        # or target's own row (the bug a same-row-as-sibling-nodes first
-        # attempt hit: a straight line at the node's own vertical CENTRE
-        # ploughs straight through any sibling positioned between it and
-        # the rail). The two SHORT stubs connecting a box to its own clear
-        # band are vertical and directly above/at that box's own column,
-        # so they never sweep sideways past a sibling either.
-        gap_above: dict[int, float] = {}
-        for index, lv in enumerate(row_levels):
-            row_top, _row_bottom = row_bounds[lv]
-            if index == 0:
-                gap_above[lv] = row_top - 24.0
-            else:
-                prev_bottom = row_bounds[row_levels[index - 1]][1]
-                gap_above[lv] = (prev_bottom + row_top) / 2
-        base_rail_x = canvas_w - MARGIN - 20.0
+        # The client's own explicit rule (see `_retry_reference_badge`'s
+        # own docstring, written for the identical shape in
+        # `_layout_standard_flowchart`): a loop-back or a genuine forward
+        # skip-ahead should never draw a long routed line across the
+        # canvas at all - no lane/height scheme this function tried stayed
+        # crossing-free in every real combination (a skip-forward and a
+        # loop-back sharing overlapping rows, confirmed via this function's
+        # own git history). Reuses that exact fix instead of inventing a
+        # second one: a short "↺ Retry N: <target>"/"↪ Skip N: <target>"
+        # reference pill beside the SOURCE, with no line anywhere near the
+        # target - two of these can never cross each other, an ordinary
+        # forward edge, or anything else, since there is no long path left
+        # to cross with.
         elements.append(_arrow_marker("diagram-loopback-arrow", _LOOPBACK_COLOR))
-        # Diagram-correctness: 2+ loop-backs sharing the exact same source
-        # used to all EXIT that one box's identical centre point - spacing
-        # each one's own exit x out along its box's top edge keeps them
-        # visibly distinct even when several share a source. The matching
-        # LANDING-side spread (2+ edges, of any kind, converging on the
-        # same target) is handled once, above, by the shared `_landing_x` -
-        # every edge that lands anywhere in this function draws from that
-        # one budget, not a second, separate counter here.
-        exit_offsets: dict[str, int] = {}
-        back_edge_list = [
-            edge for edge in edges
-            if (edge.source, edge.target) in back_edges
-            and edge.source in positions and edge.target in positions
-        ]
-        for index, edge in enumerate(back_edge_list):
-            src, tgt = positions[edge.source], positions[edge.target]
-            src_n = exit_offsets.get(edge.source, 0)
-            exit_offsets[edge.source] = src_n + 1
-            sx = src[0] + (src_n - 0.5) * _DUPLICATE_LANDING_SPACING
-            tx = _landing_x(edge.target, tgt[0])
-            # A small per-edge stagger on top of the shared gap-band y (not
-            # just on `rail_x` below) - two loop-backs whose source AND
-            # target share the exact same two rows would otherwise travel
-            # the identical horizontal y the whole way between their own
-            # (different) rail_x values, with genuinely overlapping x-spans
-            # - a real, confirmed "shared_edge_segment" QA hit. Comfortably
-            # inside the row_gap's own clear band either way.
-            g1 = gap_above[level[edge.source]] - index * 8.0
-            g2 = gap_above[level[edge.target]] - index * 8.0
-            rail_x = base_rail_x - index * 36.0
-            elements.append(
-                f'<path d="M{sx:.1f},{src[1]:.1f} L{sx:.1f},{g1:.1f} L{rail_x:.1f},{g1:.1f} '
-                f'L{rail_x:.1f},{g2:.1f} L{tx:.1f},{g2:.1f} L{tx:.1f},{tgt[1]:.1f}" '
-                f'fill="none" stroke="{_LOOPBACK_COLOR}" stroke-width="2" stroke-dasharray="6 5" '
-                f'stroke-linejoin="round" marker-end="url(#diagram-loopback-arrow)"/>'
-            )
-            key_entries.append((
-                "", f"{by_id[edge.source].label} ↺ {by_id[edge.target].label} (loops back)",
-                edge.label.strip() or "Returns to an earlier stage.",
-            ))
+        # 2+ of these sharing the exact same source (e.g. one node with
+        # both a skip-forward AND a genuine loop-back) used to exit that
+        # one box at the identical point - staggering each one's own exit
+        # y along the box's own right edge keeps them visibly distinct.
+        _badge_exit_offsets: dict[str, int] = {}
 
-        # Skip-forward edges (see `skip_forward_pairs`' own comment above)
-        # share this exact rail mechanism, continuing the same
-        # `exit_offsets` counter so a node with both a loop-back AND a
-        # skip-forward edge still gets two visibly distinct EXIT points
-        # (landing-side spacing is the shared `_landing_x` above, same as
-        # every other edge in this function). The only real difference
-        # from a loop-back: this travels forward (exits the source's
-        # BOTTOM, not its top, and the first clear band it uses is the one
-        # directly BELOW the source's own row, found via `row_index`
-        # rather than a raw depth-number lookup - gap_above is only ever
-        # keyed by depth numbers that genuinely have a row, so looking up
-        # "depth + 1" directly would KeyError whenever a depth number is
-        # unused), and it draws as a normal solid line with the ordinary
-        # forward arrowhead, since it's a real dependency, not a cycle.
-        skip_forward_list = [
-            edge for edge in edges
-            if (edge.source, edge.target) in skip_forward_pairs
-            and edge.source in positions and edge.target in positions
-        ]
-        for offset, edge in enumerate(skip_forward_list):
-            index = len(back_edge_list) + offset
-            src, tgt = positions[edge.source], positions[edge.target]
-            src_n = exit_offsets.get(edge.source, 0)
-            exit_offsets[edge.source] = src_n + 1
-            sx = src[0] + (src_n - 0.5) * _DUPLICATE_LANDING_SPACING
-            tx = _landing_x(edge.target, tgt[0])
-            next_row_lv = row_levels[row_index[level[edge.source]] + 1]
-            g1 = gap_above[next_row_lv] - index * 8.0
-            g2 = gap_above[level[edge.target]] - index * 8.0
-            rail_x = base_rail_x - index * 36.0
-            elements.append(
-                f'<path d="M{sx:.1f},{src[2]:.1f} L{sx:.1f},{g1:.1f} L{rail_x:.1f},{g1:.1f} '
-                f'L{rail_x:.1f},{g2:.1f} L{tx:.1f},{g2:.1f} L{tx:.1f},{tgt[1]:.1f}" '
-                f'fill="none" stroke="{theme.accent_color}" stroke-width="2" '
-                f'stroke-linejoin="round" marker-end="url(#diagram-arrow)"/>'
+        def _badge_exit_y(source_id: str, base_y: float, half_h: float) -> float:
+            n = _badge_exit_offsets.get(source_id, 0)
+            _badge_exit_offsets[source_id] = n + 1
+            if n == 0:
+                return base_y
+            magnitude = min(half_h - 10.0, 16.0 * ((n + 1) // 2))
+            return base_y + (magnitude if n % 2 == 1 else -magnitude)
+
+        _retry_index = 0
+        _skip_index = 0
+        for edge in edges:
+            is_back = (edge.source, edge.target) in back_edges
+            is_skip = (edge.source, edge.target) in skip_forward_pairs
+            if not (is_back or is_skip) or edge.source not in positions or edge.target not in positions:
+                continue
+            src = positions[edge.source]
+            half_h = (src[2] - src[1]) / 2.0
+            exit_y = _badge_exit_y(edge.source, (src[1] + src[2]) / 2.0, half_h)
+            exit_x = src[0] + box_widths[edge.source] / 2.0
+            target_label = by_id[edge.target].label
+            direction = "back" if is_back else "forward"
+            if is_back:
+                _retry_index += 1
+                badge_index = _retry_index
+            else:
+                _skip_index += 1
+                badge_index = _skip_index
+            left_edge = exit_x + 24.0
+            available = max(70.0, canvas_w - MARGIN - left_edge)
+            _discard_svg, real_w, _real_h = _retry_reference_badge(
+                left_edge, exit_y, badge_index, target_label, theme=theme, max_width=available,
+                direction=direction,
             )
-            if edge.label.strip():
-                key_entries.append(
-                    ("", f"{by_id[edge.source].label} → {by_id[edge.target].label}", edge.label.strip())
-                )
+            badge_cx = left_edge + real_w / 2.0
+            badge_svg, _bw, _bh = _retry_reference_badge(
+                badge_cx, exit_y, badge_index, target_label, theme=theme, max_width=available,
+                direction=direction,
+            )
+            stub_color = _LOOPBACK_COLOR if is_back else theme.accent_color
+            stub_marker = "diagram-loopback-arrow" if is_back else "diagram-arrow"
+            elements.append(
+                f'<path d="M{exit_x:.1f},{exit_y:.1f} L{left_edge:.1f},{exit_y:.1f}" '
+                f'fill="none" stroke="{stub_color}" stroke-width="2" marker-end="url(#{stub_marker})"/>'
+            )
+            elements.append(badge_svg)
 
     if self_loop_edges:
         # Only emit this marker here when the loop-back block above hasn't
@@ -17272,6 +18765,8 @@ def _layout_decision_tree(
     row_top: dict[int, float] = {}
     row_bottom: dict[int, float] = {}
     y = top
+    _draw_queue: list[tuple] = []  # (node, node_cx, node_cy, w, h, level, row_y, row_right)
+    cx_by_id: dict[str, float] = {}
     for level in levels:
         row_nodes = rows[level]
         sizes = row_sizes[level]
@@ -17281,34 +18776,172 @@ def _layout_decision_tree(
         row_top[level] = y
         row_bottom[level] = y + row_height
         for node, (w, h) in zip(row_nodes, sizes):
-            role = role_of(node)
             node_cx = x + w / 2
             node_cy = y + h / 2
-            node_font = _clamp_node_font_override(node, font_size)
-            if role == "decision":
-                colors = _node_colors(node, "decision")
-                svg = _draw_diamond(
-                    node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
-                    base_size=node_font, min_size=node_font,
-                )
-            else:
-                if _HEX_RE.match(node.color.strip()):
-                    stroke = node.color.strip()
-                    colors = (_tint(stroke), stroke)
-                else:
-                    colors = outcome_palette[outcome_index % len(outcome_palette)]
-                    outcome_index += 1
-                svg = _draw_process_box(
-                    node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
-                    base_size=node_font, min_size=node_font,
-                )
-            elements.append(svg)
+            _draw_queue.append((node, node_cx, node_cy, w, h, level, y))
             if node.id:
-                positions[node.id] = (node_cx, y, y + h, w)
-            key_entries.append((str(len(key_entries) + 1), node.label, node.detail))
+                cx_by_id[node.id] = node_cx
             x += w + _DECISION_TREE_COL_GAP
             row_right_edge[level] = x - _DECISION_TREE_COL_GAP
         y += row_height + _DECISION_TREE_ROW_GAP
+
+    # Root-cause fix for a real, confirmed complaint (same bug, same fix,
+    # as `_layout_flow_chart_tree`'s own identical row-centering pattern
+    # just above in this module - duplicated code, duplicated defect):
+    # every row - including a lone decision's own row - is centred
+    # independently on the generic canvas midpoint, which only happens to
+    # line up with that decision's own children when every child box is
+    # exactly the same width. Real content never is (a child's own label
+    # decides its box width), so the trunk this decision feeds visibly
+    # misses the middle child's own drop point whenever widths differ.
+    # Re-centring a lone parent on the actual midpoint of its own same-
+    # row-below children's span costs nothing (it is still the only node
+    # in its own row, so nothing else can collide with the new position).
+    for level in levels:
+        row_nodes = rows[level]
+        if len(row_nodes) != 1:
+            continue
+        parent = row_nodes[0]
+        if not parent.id:
+            continue
+        child_level = level + 1
+        child_xs = [
+            cx_by_id[edge.target] for edge in edges
+            if edge.source == parent.id and edge.target in cx_by_id
+            and _levels_by_id.get(edge.target) == child_level
+        ]
+        if len(child_xs) < 2:
+            continue
+        # The statistical MEDIAN, not the midpoint between the outer two -
+        # for an odd branch count (the common case this was built for:
+        # the 3-way age-bracket example), the median is an EXISTING
+        # child's own cx, landing the trunk exactly on that child's own
+        # drop point rather than a few px off to one side of it (real
+        # boxes have different widths, so the outer-two midpoint and the
+        # true middle child's own x are only coincidentally equal) - the
+        # precise fix for "the trunk and the middle branch don't look
+        # joined", not just a smaller version of the same gap. An even
+        # branch count still gets the natural midpoint between its own
+        # two middle children, same as before.
+        sorted_xs = sorted(child_xs)
+        mid = len(sorted_xs) // 2
+        if len(sorted_xs) % 2 == 1:
+            new_cx = sorted_xs[mid]
+        else:
+            new_cx = (sorted_xs[mid - 1] + sorted_xs[mid]) / 2
+        cx_by_id[parent.id] = new_cx
+        _draw_queue = [
+            (n, new_cx, cy, w, h, lvl, ry) if n is parent else (n, cx, cy, w, h, lvl, ry)
+            for (n, cx, cy, w, h, lvl, ry) in _draw_queue
+        ]
+
+    # Mirror-image of the fix just above - `_layout_flow_chart_tree`'s own
+    # identical fan-out fix got this exact mirror ported to it once the
+    # SAME bug was confirmed facing fan-IN (a lone convergent outcome fed
+    # by 2+ reconverging decisions), but this duplicated implementation
+    # never got the matching port - a real, confirmed gap, not merely a
+    # theoretical one (decision_tree's own cascading shape reconverges
+    # just as often as flow_chart's does). Resolved identically: re-centre
+    # a lone target on the MEDIAN of its own real (same-row-above)
+    # parents' cx, computed from `cx_by_id`/`_levels_by_id`/`edges` before
+    # drawing starts, never from `positions` (only final once drawing has
+    # already begun).
+    for level in levels:
+        row_nodes = rows[level]
+        if len(row_nodes) != 1:
+            continue
+        target = row_nodes[0]
+        if not target.id:
+            continue
+        parent_level = level - 1
+        parent_xs = [
+            cx_by_id[edge.source] for edge in edges
+            if edge.target == target.id and edge.source in cx_by_id
+            and _levels_by_id.get(edge.source) == parent_level
+        ]
+        if len(parent_xs) < 2:
+            continue
+        sorted_xs = sorted(parent_xs)
+        mid = len(sorted_xs) // 2
+        if len(sorted_xs) % 2 == 1:
+            new_cx = sorted_xs[mid]
+        else:
+            new_cx = (sorted_xs[mid - 1] + sorted_xs[mid]) / 2
+        cx_by_id[target.id] = new_cx
+        _draw_queue = [
+            (n, new_cx, cy, w, h, lvl, ry) if n is target else (n, cx, cy, w, h, lvl, ry)
+            for (n, cx, cy, w, h, lvl, ry) in _draw_queue
+        ]
+
+    # Third gap (see `_layout_flow_chart_tree`'s own identical pass for the
+    # full reasoning - duplicated code, duplicated defect, now duplicated
+    # fix): a plain one-to-one link between two lone nodes that neither
+    # branches nor merges never goes through either median-override above,
+    # so each still centres on its own row's independently-computed canvas
+    # midpoint - which only coincides when both boxes share the same
+    # width. Processed deepest level first so any anchor set above (or by
+    # this same pass, one level down) is already final before a shallower
+    # lone node reads it.
+    for level in reversed(levels):
+        row_nodes = rows[level]
+        if len(row_nodes) != 1:
+            continue
+        parent = row_nodes[0]
+        if not parent.id:
+            continue
+        parent_parents = {
+            edge.source for edge in edges
+            if edge.target == parent.id and edge.source in cx_by_id and edge.source != parent.id
+        }
+        if len(parent_parents) >= 2:
+            continue  # parent is itself a merge target already anchored by the fan-in fix above
+        forward_children = {
+            edge.target for edge in edges
+            if edge.source == parent.id and edge.target in cx_by_id
+            and _levels_by_id.get(edge.target) == level + 1
+        }
+        if len(forward_children) != 1:
+            continue  # no child, or a real branch - already owned by the fan-out fix above
+        (child_id,) = forward_children
+        if len(rows.get(level + 1, [])) != 1:
+            continue  # child shares its row with a sibling - not a simple chain link
+        child_parents = {
+            edge.source for edge in edges
+            if edge.target == child_id and edge.source in cx_by_id
+        }
+        if len(child_parents) != 1:
+            continue  # child is a merge target - its anchor belongs to the fan-in fix above
+        new_cx = cx_by_id[child_id]
+        cx_by_id[parent.id] = new_cx
+        _draw_queue = [
+            (n, new_cx, cy, w, h, lvl, ry) if n is parent else (n, cx, cy, w, h, lvl, ry)
+            for (n, cx, cy, w, h, lvl, ry) in _draw_queue
+        ]
+
+    for node, node_cx, node_cy, w, h, level, row_y in _draw_queue:
+        role = role_of(node)
+        node_font = _clamp_node_font_override(node, font_size)
+        if role == "decision":
+            colors = _node_colors(node, "decision")
+            svg = _draw_diamond(
+                node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
+                base_size=node_font, min_size=node_font,
+            )
+        else:
+            if _HEX_RE.match(node.color.strip()):
+                stroke = node.color.strip()
+                colors = (_tint(stroke), stroke)
+            else:
+                colors = outcome_palette[outcome_index % len(outcome_palette)]
+                outcome_index += 1
+            svg = _draw_process_box(
+                node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
+                base_size=node_font, min_size=node_font,
+            )
+        elements.append(svg)
+        if node.id:
+            positions[node.id] = (node_cx, row_y, row_y + h, w)
+        key_entries.append((str(len(key_entries) + 1), node.label, node.detail))
 
     # Straight elbow routing (trunk down, bus across, drop down into each
     # child) - the standard decision-tree/org-chart connector. A curved
@@ -19148,6 +20781,36 @@ def _layout_hourglass_diagram(
 
 
 _ORG_CHART_LABEL_SIZE = 19.0  # diagram-correctness audit: raised from <19 to clear this module's own >=14px post-scale readability target (raw >=18.5 - see LABEL_SIZE's docstring)
+# Same floor `_layout_hierarchy`'s own `_HIERARCHY_MIN_BOX_WIDTH` is, for
+# the identical reason (see that constant's own comment) - kept as its own
+# constant rather than shared, matching this module's own established
+# precedent of letting two independently-evolving layouts duplicate a
+# small tuning constant rather than coupling them through one shared name.
+_ORG_CHART_MIN_BOX_WIDTH = 96.0
+
+
+def _org_chart_min_width_for_label(text: str, *, font_size: float, bold: bool) -> float:
+    """The minimum box width `text` needs to render on exactly ONE line at
+    `font_size` without `_fit_boxed_text` wrapping or ellipsis-truncating
+    it. Unlike `_layout_hierarchy`'s boxes (which auto-grow their own
+    HEIGHT to fit as many wrapped lines as a label needs - see `_node_
+    block`), org_chart's title/role slots sit inside a fixed `box_h=72.0`
+    card: at `_fit_boxed_text`'s own `min_size=11.0` floor, the title
+    slot's own usable height (`box_h * 0.5` minus that function's default
+    padding) only ever fits exactly ONE line, never two - so the real
+    floor here is the WHOLE label's width, not merely its longest single
+    unbreakable word. A real, confirmed bug this fixes: reusing `_widen_
+    fixed_row_width_for_unbreakable_words` (built for a wrap-capable box,
+    see its own docstring) for this per-node floor under-counted a
+    genuine two-word title - "Engineering Lead" kept truncating to
+    "Engineering…" even once the row was widened enough for its single
+    longest word ("Engineering") alone, because the SECOND word still
+    had nowhere to go in a box that can never wrap to a second line."""
+    ratio = _BOLD_RATIO if bold else _SANS_RATIO
+    chars = len((text or "").strip())
+    if chars == 0:
+        return 0.0
+    return (chars + 1) * font_size * ratio
 
 
 def _layout_org_chart(
@@ -19163,6 +20826,21 @@ def _layout_org_chart(
     for node in nodes:
         rows.setdefault(max(node.level, 0), []).append(node)
     levels = sorted(rows)
+
+    # Diagram-layout audit: the same crossing-reduction gap `_layout_
+    # hierarchy` had (see its own comment on `_barycenter_order`) - every
+    # row kept the model's own authored sibling order with no notion of
+    # which parent(s) each sibling's own incoming edge actually comes
+    # from, so two parents with interleaved children could cross each
+    # other's connectors with nothing to prevent or even flag it.
+    preds: dict[str, list[str]] = {}
+    for edge in edges:
+        if edge.source != edge.target:
+            preds.setdefault(edge.target, []).append(edge.source)
+    prev_order_index: dict[str, int] = {}
+    for level in levels:
+        rows[level] = _barycenter_order(rows[level], preds, prev_order_index)
+        prev_order_index = {n.id: i for i, n in enumerate(rows[level]) if n.id}
 
     # A real, confirmed bug: this box_w was a flat constant regardless of
     # its own labels, like step_cards'/chain's own identical defect (see
@@ -19183,9 +20861,46 @@ def _layout_org_chart(
     )
     box_h = 72.0
     row_gap = 50.0
-    gap_x = 24.0
 
-    row_widths = {level: len(rows[level]) * box_w + (len(rows[level]) - 1) * gap_x for level in levels}
+    # Diagram-layout audit: the identical unbounded-canvas-width bug
+    # `_layout_hierarchy` had (see its own comment above its matching
+    # block) - a level with many siblings grew the canvas without limit to
+    # fit every sibling at one shared width, the same "text_too_small_
+    # after_scaling" regression the client's own "not legible" complaint
+    # was about. Each row that would overflow the usable page width now
+    # shrinks its OWN siblings individually, never below each one's own
+    # unbreakable-word floor (`_ORG_CHART_MIN_BOX_WIDTH`) - a row that
+    # already fits keeps the normal shared `box_w` untouched.
+    usable_w = CANVAS_WIDTH - 2 * MARGIN
+    row_node_w: dict[str, float] = {}
+    row_gap_x: dict[int, float] = {}
+    for level in levels:
+        row_nodes_for_level = rows[level]
+        n = len(row_nodes_for_level)
+        natural_w = n * box_w + (n - 1) * 24.0
+        if natural_w <= usable_w or n <= 1:
+            row_gap_x[level] = 24.0
+            for node in row_nodes_for_level:
+                row_node_w[node.id or node.label] = box_w
+            continue
+        row_gap_x[level] = 16.0
+        per_node_min = {
+            node.id or node.label: max(
+                _ORG_CHART_MIN_BOX_WIDTH,
+                _org_chart_min_width_for_label(node.label, font_size=11.0, bold=True) + 32.0,
+                _org_chart_min_width_for_label(node.detail, font_size=11.0, bold=False) + 32.0,
+            )
+            for node in row_nodes_for_level
+        }
+        fitted = (usable_w - (n - 1) * row_gap_x[level]) / n
+        for node in row_nodes_for_level:
+            row_node_w[node.id or node.label] = max(fitted, per_node_min[node.id or node.label])
+
+    row_widths = {
+        level: sum(row_node_w[node.id or node.label] for node in rows[level])
+        + (len(rows[level]) - 1) * row_gap_x[level]
+        for level in levels
+    }
     max_row_width = max(row_widths.values(), default=0.0)
     canvas_w = max(max_row_width + 2 * MARGIN, CANVAS_WIDTH)
 
@@ -19210,9 +20925,10 @@ def _layout_org_chart(
         # positioning technique per its own docstring above.
         fill, stroke = _HIERARCHY_LEVEL_COLORS[min(level, len(_HIERARCHY_LEVEL_COLORS) - 1)]
         for node in row_nodes:
-            cx = x + box_w / 2
+            this_node_w = row_node_w[node.id or node.label]
+            cx = x + this_node_w / 2
             title_svg = _fit_boxed_text(
-                cx, y + box_h * 0.36, node.label, width=box_w - 20.0, height=box_h * 0.5,
+                cx, y + box_h * 0.36, node.label, width=this_node_w - 20.0, height=box_h * 0.5,
                 color=theme.text_color, theme=theme, base_size=_ORG_CHART_LABEL_SIZE, min_size=11.0, weight=700,
             )
             role_svg = ""
@@ -19221,7 +20937,7 @@ def _layout_org_chart(
                 # post-scale, under this module's own >=12px detail-line
                 # target (raw >=15.9 - see LABEL_SIZE's docstring).
                 role_svg = _fit_boxed_text(
-                    cx, y + box_h * 0.76, node.detail, width=box_w - 20.0, height=box_h * 0.38,
+                    cx, y + box_h * 0.76, node.detail, width=this_node_w - 20.0, height=box_h * 0.38,
                     color=theme.muted_color, theme=theme, base_size=16.0, min_size=11.0, weight=500,
                 )
             tooltip = node.label.strip()
@@ -19239,27 +20955,74 @@ def _layout_org_chart(
                 # The bold/muted weight difference between the two text
                 # lines already separates them visually without it.
                 f'<g class="diagram-node" tabindex="0" role="group">{title_tag}'
-                f'<rect class="diagram-box" x="{x:.1f}" y="{y:.1f}" width="{box_w:.1f}" height="{box_h:.1f}" '
+                f'<rect class="diagram-box" x="{x:.1f}" y="{y:.1f}" width="{this_node_w:.1f}" height="{box_h:.1f}" '
                 f'rx="8" fill="{fill}" stroke="{stroke}" stroke-width="2" '
                 f'filter="url(#{_SHADOW_FILTER_ID})"/>'
-                f'{_sheen_overlay_rect(x, y, box_w, box_h, 8)}'
+                f'{_sheen_overlay_rect(x, y, this_node_w, box_h, 8)}'
                 f'{title_svg}{role_svg}</g>'
             )
             positions[node.id or node.label] = (cx, y, y + box_h)
-            x += box_w + gap_x
+            x += this_node_w + row_gap_x[level]
         y += box_h + row_gap
 
+    # Diagram-layout audit: the identical duplicate-stub bug `_layout_
+    # hierarchy` had (see its own comment above its matching block) - every
+    # edge drew its OWN independent elbow, so two+ children of the same
+    # parent each drew their own copy of that parent's short vertical exit
+    # stub, stacked exactly on top of each other. Drawing the shared
+    # trunk/bus stretch exactly once per parent (never one independent
+    # elbow per edge) removes the duplication at its root. A child with
+    # 2+ parents still gets its own spread-out landing x
+    # (`_DUPLICATE_LANDING_SPACING`), the same "only spread out when
+    # something is actually shared" rule `_layout_hierarchy`'s own
+    # `landing_count` follows.
+    landing_count: dict[str, int] = {}
     for edge in edges:
-        parent = positions.get(edge.source)
-        child = positions.get(edge.target)
-        if not parent or not child:
-            continue
-        mid_y = (parent[2] + child[1]) / 2
-        elements.append(
-            f'<path d="M{parent[0]:.1f},{parent[2]:.1f} L{parent[0]:.1f},{mid_y:.1f} '
-            f'L{child[0]:.1f},{mid_y:.1f} L{child[0]:.1f},{child[1]:.1f}" '
-            f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
-        )
+        if edge.source in positions and edge.target in positions:
+            landing_count[edge.target] = landing_count.get(edge.target, 0) + 1
+
+    landing_seen: dict[str, int] = {}
+    children_by_source: dict[str, list[DiagramEdge]] = {}
+    for edge in edges:
+        if edge.source in positions and edge.target in positions:
+            children_by_source.setdefault(edge.source, []).append(edge)
+    for source_id, child_edges in children_by_source.items():
+        parent = positions[source_id]
+        child_xs = [positions[e.target][0] for e in child_edges]
+        child_top = min(positions[e.target][1] for e in child_edges)
+        bus_y = (parent[2] + child_top) / 2
+        if len(child_edges) > 1:
+            bus_min_x = min(min(child_xs), parent[0])
+            bus_max_x = max(max(child_xs), parent[0])
+            elements.append(
+                f'<path d="M{parent[0]:.1f},{parent[2]:.1f} L{parent[0]:.1f},{bus_y:.1f}" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+            )
+            elements.append(
+                f'<path d="M{bus_min_x:.1f},{bus_y:.1f} L{bus_max_x:.1f},{bus_y:.1f}" '
+                f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+            )
+        for edge in child_edges:
+            child = positions[edge.target]
+            total = landing_count.get(edge.target, 1)
+            landing_x = child[0]
+            if total > 1:
+                n = landing_seen.get(edge.target, 0)
+                landing_seen[edge.target] = n + 1
+                landing_x = child[0] + (n - (total - 1) / 2.0) * _DUPLICATE_LANDING_SPACING
+            if len(child_edges) == 1:
+                # No separate trunk/bus was drawn above for a lone child -
+                # this single path covers the whole run, parent to child.
+                elements.append(
+                    f'<path d="M{parent[0]:.1f},{parent[2]:.1f} L{parent[0]:.1f},{bus_y:.1f} '
+                    f'L{landing_x:.1f},{bus_y:.1f} L{landing_x:.1f},{child[1]:.1f}" '
+                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+                )
+            else:
+                elements.append(
+                    f'<path d="M{landing_x:.1f},{bus_y:.1f} L{landing_x:.1f},{child[1]:.1f}" '
+                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+                )
 
     return elements, (y - row_gap - top), canvas_w
 
@@ -23885,15 +25648,35 @@ def _layout_sequence_diagram(
 # diagram_svg`'s own dispatch now also offers `_layout_sequence_diagram_
 # narrative` - a vertical numbered list of message "cards" (a narrated
 # call-log/API-trace look, the SAME who-talks-to-whom/what-order
-# information, just without lifeline columns) - picked deterministically
-# per diagram (see `_sequence_diagram_style`).
-def _sequence_diagram_style(spec_key: str) -> str:
-    """"lifeline" (the original `_layout_sequence_diagram`) or "narrative"
-    (`_layout_sequence_diagram_narrative`) for a sequence_diagram -
-    deterministic (a sha256 digest of the diagram's own title + node
-    labels, never Python's randomized `hash()`)."""
-    digest = hashlib.sha256(spec_key.encode("utf-8")).digest()
-    return "narrative" if digest[0] % 2 == 0 else "lifeline"
+# information, just without lifeline columns) - picked by DENSITY per
+# diagram (see `_sequence_diagram_style`), not by a content-hash coin flip:
+# a real, confirmed gap in the original rotation - it picked a style
+# unrelated to whether that style actually suited the content, so a
+# genuinely crowded exchange could land on "lifeline" (whose columns
+# narrow and whose font shrinks per actor, and whose separate key table
+# below only gets taller) purely by the luck of its title's own hash.
+def _sequence_diagram_style(actor_count: int, message_count: int) -> str:
+    """"narrative" for content dense enough that `_layout_sequence_
+    diagram`'s own lifeline columns would crowd (many actors) or its
+    separate key table below would become a long, hard-to-cross-reference
+    list (many messages) - "lifeline" (the classic UML look) otherwise,
+    since that reads most cleanly for a small, simple exchange.
+
+    Actor count tops out at 4 - `max_nodes_for`'s own sequence_diagram cap
+    is 5, and `_layout_sequence_diagram`'s own per-actor column already
+    starts shrinking its font once that count climbs toward it (see that
+    function's own `_size_at` comment) - so 4+ actors is already the
+    crowded end of this kind's own range. Message count is deliberately
+    NOT capped anywhere in this kind (`max_edges_for`'s own default), so
+    it is the real density driver for a small-actor-count exchange that
+    still has a long back-and-forth; 6 is the largest message count
+    `_layout_sequence_diagram`'s own key table still reads as a short,
+    scannable list rather than a long one needing real lookup effort.
+    Deterministic by construction (pure arithmetic on real structure, no
+    hash/content dependence) - the same two actors and the same number of
+    messages always pick the same style, which is also, unlike the old
+    coin flip, now actually EXPLAINABLE to anyone looking at the diagram."""
+    return "narrative" if actor_count >= 4 or message_count > 6 else "lifeline"
 
 
 _SEQ_NARR_BADGE_R = 24.0
@@ -24192,6 +25975,8 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
                 spec.nodes, spec.edges, theme=theme, top=top,
                 title=_FIGURE_PREFIX_RE.sub("", spec.title), gap_scale=gap_scale,
             )
+    elif kind in ("flow_chart", "process") and spec.render_as_table:
+        elements, canvas_w, content_h = _layout_edge_table(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind in ("flow_chart", "process"):
         # A plain sequential procedure - not a repeating cycle - picks ONE
         # of several distinct visual styles (see `_flow_chart_style`'s own
@@ -24204,6 +25989,7 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
             allow_standard_only=flow_chart_allow_standard_only(spec.nodes, spec.edges),
             requires_tree=flow_chart_requires_tree_style(spec.nodes, spec.edges),
             override=spec.style_override,
+            layout_shape=flow_chart_layout_shape(spec.nodes, spec.edges) if spec.layout_router_v2 else None,
         )
         if style == "ribbon":
             elements, content_h = _layout_process_ribbon(spec.nodes, theme=theme, top=top, gap_scale=gap_scale)
@@ -24330,6 +26116,8 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
         elements, canvas_w, content_h = _layout_radial_flow(
             spec.nodes, spec.edges, theme=theme, top=top, title=spec.title
         )
+    elif kind == "decision_tree" and spec.render_as_table:
+        elements, canvas_w, content_h = _layout_edge_table(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "decision_tree":
         elements, canvas_w, content_h = _layout_decision_tree(spec.nodes, spec.edges, theme=theme, top=top)
     elif kind == "fishbone":
@@ -24409,7 +26197,7 @@ def _render_diagram_svg(spec: DiagramSpec, theme: TemplateTheme, *, gap_scale: f
     elif kind == "converging_arrows":
         elements, canvas_w, content_h = _layout_converging_arrows(spec.nodes, theme=theme, top=top)
     elif kind == "sequence_diagram":
-        seq_style = _sequence_diagram_style(spec.title + "|" + "|".join(n.label for n in spec.nodes))
+        seq_style = _sequence_diagram_style(len(spec.nodes), len(spec.edges))
         if seq_style == "narrative":
             elements, canvas_w, content_h = _layout_sequence_diagram_narrative(spec.nodes, spec.edges, theme=theme, top=top)
         else:

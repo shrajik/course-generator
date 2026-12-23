@@ -41,7 +41,7 @@ from app.core.metrics import phase as metrics_phase
 from app.schemas.blocks import TEXTUAL_BLOCK_TYPES, BlockType
 from app.schemas.document import Block, CourseDocument
 from app.schemas.template import CourseTemplate
-from app.schemas.visual_review import DiagramAssessment, ImageAssessment, VisualCheck, VisualReviewReport
+from app.schemas.visual_review import DiagramAssessment, DiagramFinding, ImageAssessment, VisualCheck, VisualReviewReport
 from app.services.openai_service import AIClient, get_ai_client
 from app.services.storage_service import StorageService, get_storage
 
@@ -89,24 +89,49 @@ Never answer true for something you did not actually check in the picture.
 """
 
 DIAGRAM_SYSTEM = """\
-You are a teacher checking one diagram in a course before students see it. You
-are given exactly what the diagram draws - its parts and its arrows in the
-direction they point - and the text it sits beside. Judge by meaning, as a
-subject expert would, not by matching words:
+You are a subject-matter expert checking one diagram in a course before
+students see it. You are given exactly what the diagram draws - its parts
+and its arrows in the direction they point - and the text it sits beside.
+Judge by meaning and technical accuracy, never by matching words:
+
 - `represents_text`: does the diagram show the same concept, structure or
   process the text explains, at the right level? A simplified overview suited
   to the audience is fine - finer detail it leaves out belongs in `missing`,
   not here.
-- `labels_correct`: are the parts named correctly for this subject and
-  consistently with the text?
-- `arrows_correct`: does every arrow point the right way and stand for a real
-  relationship or step the text describes, in the right order? Null if the
-  arrows were not given to you.
-- `missing`: important parts or steps the text explains that the diagram lacks.
-- `wrong`: each wrong label, arrow, relationship or order.
-- `problems`: anything else that would confuse a student.
-- `correction`: if anything is wrong, exactly what the diagram must show instead.
-Never answer true for something you did not actually check.
+- `labels_correct`: are the parts named correctly for this subject, using
+  correct terminology, and consistently with the text?
+- `arrows_correct`: does every arrow point the right way and stand for a real,
+  technically meaningful relationship or step the text describes, in the
+  right order? Both ends of an arrow existing in the text does NOT make the
+  relationship between them correct - a reversed dependency or association
+  (e.g. an arrow drawn Resource -> Policy when the real relationship runs
+  Policy -> Resource) is just as wrong as a label that doesn't exist at all.
+  Null if the arrows were not given to you.
+- `missing`: important parts, steps or relationships the text explains that
+  the diagram lacks, or unrelated concepts the diagram introduces that the
+  text never covers (context misalignment, not just omission).
+- `wrong`: each wrong label, arrow, relationship, direction or order -
+  anything technically incorrect, not merely stylistically different.
+
+For every entry in `missing` and `wrong`, report it as a structured finding:
+- `description`: what's wrong, in one plain sentence.
+- `affected`: the exact node or edge label this concerns.
+- `severity`: classify honestly, never defaulting to the middle option -
+  `critical` only for a technically incorrect concept or relationship that
+  fundamentally misrepresents the topic (a reversed or nonsensical
+  relationship, a wrong core concept); `major` for an unsupported claim, an
+  incorrect dependency, or a misleading-but-not-fundamentally-wrong
+  relationship; `minor` for an incomplete label, a terminology
+  inconsistency, or a missing contextual nicety that doesn't change what a
+  student would actually learn.
+- `correction`: exactly what it should say or show instead.
+
+- `problems`: anything else that would confuse a student, not already
+  captured in `missing`/`wrong`.
+- `correction` (top-level): if anything is wrong, one short summary of what
+  the diagram must show instead.
+Never answer true, or invent a finding, for something you did not actually
+check.
 """
 
 
@@ -371,6 +396,12 @@ def image_verdict(
     return "passed", problems, False
 
 
+def _finding_text(item: DiagramFinding, label: str) -> str:
+    affected = f" [{item.affected}]" if item.affected else ""
+    correction = f" -> should be: {item.correction}" if item.correction else ""
+    return f"{label} ({item.severity}): {item.description}{affected}{correction}"
+
+
 def diagram_verdict(assessment: DiagramAssessment, *, arrows_known: bool, readability: list[str], missing_labels: list[str]) -> tuple[str, list[str]]:
     problems: list[str] = []
     if assessment.represents_text is False:
@@ -379,15 +410,25 @@ def diagram_verdict(assessment: DiagramAssessment, *, arrows_known: bool, readab
         problems.append("Diagram labels are wrong.")
     if assessment.arrows_correct is False:
         problems.append("Diagram arrows or relationships are wrong.")
-    problems += [f"Missing: {item}" for item in assessment.missing]
-    problems += [f"Wrong: {item}" for item in assessment.wrong]
+    problems += [_finding_text(item, "Missing") for item in assessment.missing]
+    problems += [_finding_text(item, "Wrong") for item in assessment.wrong]
     problems += [f"Hard to read: {item}" for item in readability]
     problems += [f'Label "{label}" is not actually drawn in the diagram.' for label in missing_labels]
+    # Phase D severity policy: a `wrong` finding only forces "failed" (and
+    # the regeneration attempt that follows) when it's `critical`/`major` -
+    # the request's own explicit "do not automatically reject diagrams for
+    # minor issues" requirement. A `minor` finding (an incomplete label, a
+    # terminology inconsistency) still shows up in `problems` above for a
+    # human reviewer, it just never blocks or regenerates a diagram that is
+    # otherwise sound on its own. `missing` stays non-blocking regardless of
+    # severity, unchanged from before this change - an omission is reported
+    # for review, never itself proof the diagram is wrong.
+    blocking_wrong = [item for item in assessment.wrong if item.severity in ("critical", "major")]
     explicit_fail = (
         assessment.represents_text is False
         or assessment.labels_correct is False
         or assessment.arrows_correct is False
-        or bool(assessment.wrong)
+        or bool(blocking_wrong)
         or bool(readability)
         or bool(missing_labels)
     )
@@ -418,6 +459,14 @@ def core_failures(assessment, check: VisualCheck) -> int:
     elif isinstance(assessment, DiagramAssessment):
         score += 3 * (assessment.represents_text is False)
         score += 2 * (assessment.arrows_correct is False) + 2 * (assessment.labels_correct is False)
+        # Phase D severity policy: a `critical` wrong finding (fundamentally
+        # misrepresents the topic) outweighs a `major` one (unsupported
+        # claim/misleading relationship) the same way `represents_text`
+        # already outweighs `arrows_correct`/`labels_correct` above; `minor`
+        # findings don't add to this score at all - they never decide
+        # whether a regenerated diagram is an improvement, matching
+        # `diagram_verdict`'s own "minor never blocks" policy.
+        score += sum(2 if item.severity == "critical" else 1 for item in assessment.wrong if item.severity != "minor")
         score += sum(
             1 for problem in check.problems
             if problem.startswith("Hard to read:") or problem.endswith("is not actually drawn in the diagram.")
@@ -755,7 +804,14 @@ class VisualReviewService:
                 corrected += "\nAvoid these problems of the previous picture: " + "; ".join(check.problems[:4])
         else:
             correction = getattr(assessment, "correction", "").strip()
-            notes = [*getattr(assessment, "wrong", []), *getattr(assessment, "missing", [])]
+            # Phase D structured-findings fix: `wrong`/`missing` are now
+            # `list[DiagramFinding]`, not plain strings - prefer each
+            # finding's own precise `correction` ("what it should say
+            # instead") over its bare `description`, giving the regenerate
+            # attempt the most actionable text available per finding.
+            findings: list[DiagramFinding] = [*getattr(assessment, "wrong", []), *getattr(assessment, "missing", [])]
+            notes = [item.correction.strip() or item.description.strip() for item in findings]
+            notes = [note for note in notes if note]
             corrected = (
                 f"{brief}\n\nCORRECTION FROM REVIEW - the previous diagram was wrong: "
                 + (correction or "; ".join(check.problems[:5]))

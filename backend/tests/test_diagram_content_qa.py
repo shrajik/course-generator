@@ -20,6 +20,8 @@ from app.services.diagram_content_qa import (
     SOURCE_GROUNDING_UNSUPPORTED,
     STRUCTURALLY_GARBLED_TEXT,
     UNNECESSARILY_COMPLEX,
+    UNVERIFIED_DIAGRAM_TERMINOLOGY,
+    diagram_content_support_issues,
     evaluate_content,
 )
 from app.services.mock_ai import MockAIClient
@@ -262,7 +264,8 @@ async def test_contradicts_source_text_produces_a_non_deterministic_issue(monkey
     spec = _spec()
     result = await evaluate_content(
         spec, brief="Explain the request flow.", course_title="T", ai=MockAIClient(None),
-        source_excerpt="The client retries up to 3 times before giving up.",
+        source_excerpt="The client sends a request; the server processes it and retries up to 3 times before "
+        "giving up.",
     )
     assert not result.passed
     assert {issue.reason for issue in result.issues} == {CONTRADICTS_SOURCE_TEXT}
@@ -300,7 +303,7 @@ async def test_contradiction_and_unsupported_claim_both_reported_independently(m
     spec = _spec()
     result = await evaluate_content(
         spec, brief="Explain the request flow.", course_title="T", ai=MockAIClient(None),
-        source_excerpt="Some real course text.",
+        source_excerpt="The client sends a request to the server, which processes it.",
     )
     assert {issue.reason for issue in result.issues} == {CONTRADICTS_SOURCE_TEXT, SOURCE_GROUNDING_UNSUPPORTED}
 
@@ -392,3 +395,98 @@ async def test_numeric_equivalent_representation_does_not_short_circuit(monkeypa
         source_excerpt="Research shows the success probability is 0.5 for this exact scenario.",
     )
     assert result.passed
+
+
+# ---------------------------------------------------------------------------
+# Phase D content-correctness audit, Layer 1: diagram_content_support_issues
+# (a free, deterministic, token-containment counterpart to the LLM-judged
+# `source_grounding_unsupported`/`contradicts_source_text` above).
+# ---------------------------------------------------------------------------
+
+
+_IAM_SOURCE = (
+    "An IAM user authenticates with credentials. A role can be assumed by a "
+    "trusted principal. Policies attached to a role grant permissions to "
+    "access resources."
+)
+
+
+def test_a_node_label_with_no_shared_word_in_the_source_is_flagged():
+    """A concept the source chapter never mentions at all - zero raw token
+    overlap - is exactly the narrow case this layer exists to catch."""
+    spec = _spec(nodes=[
+        DiagramNode(id="a", label="IAM role"),
+        DiagramNode(id="b", label="Quantum entanglement calibration"),
+    ])
+    issues = diagram_content_support_issues(spec, _IAM_SOURCE)
+    assert {issue.reason for issue in issues} == {UNVERIFIED_DIAGRAM_TERMINOLOGY}
+    assert all(issue.deterministic is False for issue in issues)
+    assert "Quantum entanglement calibration" in issues[0].detail
+
+
+def test_an_unsupported_edge_label_is_also_flagged():
+    spec = _spec(
+        nodes=[DiagramNode(id="a", label="Role"), DiagramNode(id="b", label="Resource")],
+        edges=[DiagramEdge(source="a", target="b", label="teleports instantly into")],
+    )
+    issues = diagram_content_support_issues(spec, _IAM_SOURCE)
+    assert {issue.reason for issue in issues} == {UNVERIFIED_DIAGRAM_TERMINOLOGY}
+    assert "teleports instantly into" in issues[0].detail
+
+
+def test_a_paraphrased_label_sharing_one_real_word_is_not_flagged():
+    """"Policy attachment" shares the stem of "policies"/"attached" with the
+    source - a legitimate paraphrase, not a lexical stranger - must NOT be
+    flagged, per the request's own "avoid false positives for legitimate
+    paraphrasing" requirement."""
+    spec = _spec(nodes=[
+        DiagramNode(id="a", label="Policy attachment"),
+        DiagramNode(id="b", label="Role"),
+    ])
+    assert diagram_content_support_issues(spec, _IAM_SOURCE) == []
+
+
+def test_a_short_generic_label_is_never_flagged():
+    """Fewer than 2 distinct content tokens (after stopword removal) makes
+    no real claim at all - "Start"/"Step 1"/"Yes" must never be flagged,
+    regardless of the source text, per `_MIN_CLAIM_CONTENT_TOKENS`."""
+    spec = _spec(nodes=[
+        DiagramNode(id="a", label="Start"),
+        DiagramNode(id="b", label="Step 1"),
+    ])
+    assert diagram_content_support_issues(spec, _IAM_SOURCE) == []
+
+
+def test_blank_source_excerpt_is_a_safe_no_op():
+    spec = _spec(nodes=[DiagramNode(id="a", label="Completely unrelated made-up term")])
+    assert diagram_content_support_issues(spec, "") == []
+
+
+def test_a_fully_supported_diagram_produces_no_issues():
+    spec = _spec(
+        nodes=[DiagramNode(id="a", label="IAM user"), DiagramNode(id="b", label="IAM role")],
+        edges=[DiagramEdge(source="a", target="b", label="assumes")],
+    )
+    assert diagram_content_support_issues(spec, _IAM_SOURCE) == []
+
+
+async def test_unverified_terminology_does_not_short_circuit_the_llm_critique():
+    """Ambiguous, not confirmed: unlike a numeric/garbled-text defect, this
+    must still reach the (happy-path) LLM critique rather than skipping it -
+    the whole point of staying `deterministic=False` is that it only ever
+    ADDS a candidate for that call to separately judge, never replaces it."""
+    spec = _spec(nodes=[
+        DiagramNode(id="a", label="IAM role"),
+        DiagramNode(id="b", label="A term the chapter never mentions"),
+    ])
+    result = await evaluate_content(
+        spec, brief="Explain IAM roles.", course_title="T", ai=MockAIClient(None),
+        source_excerpt=_IAM_SOURCE,
+    )
+    assert not result.passed
+    assert UNVERIFIED_DIAGRAM_TERMINOLOGY in {issue.reason for issue in result.issues}
+    assert all(
+        issue.deterministic is False
+        for issue in result.issues
+        if issue.reason == UNVERIFIED_DIAGRAM_TERMINOLOGY
+    )

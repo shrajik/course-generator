@@ -10,6 +10,8 @@ kind and several stress shapes, and the DiagramService retry/fallback wiring.
 
 from __future__ import annotations
 
+import math
+import re
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -294,18 +296,43 @@ def test_side_rail_count_is_never_read_for_a_kind_that_never_writes_it():
 
 
 def test_crossing_check_is_gated_to_dag_shaped_kinds():
-    """network_mesh/er_diagram/class_diagram can have crossings that are a
-    necessary consequence of their own real content (every node genuinely
-    relates to several others) - forcing a low-crossings bar there would
-    produce an endless, unfixable repair loop, so the check is gated to
-    the DAG/tree-shaped kinds the client's own report was about."""
+    """er_diagram/class_diagram can have crossings that are a necessary
+    consequence of their own real content (every node genuinely relates
+    to several others) - forcing a low-crossings bar there would produce
+    an endless, unfixable repair loop, so `edge_crossing_issues` (the
+    orthogonal-only check) is gated to the DAG/tree-shaped kinds the
+    client's own report was about.
+
+    network_mesh used to share that same exemption, but no longer does
+    (see `test_a_genuine_edge_crossing_is_caught_for_network_mesh`
+    below): its own layout now guarantees a crossing-free ring order (or
+    falls through to a table instead - `_reduce_mesh_crossings`'s
+    exhaustive search in diagram_renderer.py), so a crossing surviving
+    into network_mesh's rendered SVG is a genuine renderer defect again,
+    not a structurally-necessary consequence of real content."""
     body = (
         '<line x1="500" y1="50" x2="500" y2="600"/>'
         '<line x1="650" y1="50" x2="650" y2="600"/>'
         '<line x1="200" y1="300" x2="800" y2="300"/>'
     )
-    issues = validate_rendered_svg(_svg(width=900, height=700, body=body), kind="network_mesh")
+    issues = validate_rendered_svg(_svg(width=900, height=700, body=body), kind="er_diagram")
     assert not any(i.kind == "edges_cross" for i in issues)
+
+
+def test_a_genuine_edge_crossing_is_caught_for_network_mesh():
+    """`edge_crossing_issues` above only ever detects an orthogonal
+    (horizontal-vs-vertical) crossing - structurally blind to two
+    DIAGONAL lines crossing, exactly what network_mesh's own ring chords
+    are. `diagonal_edge_crossing_issues` exists for exactly this gap, and
+    - unlike `edge_crossing_issues` - is never exempted for network_mesh,
+    since this kind's own layout now guarantees a crossing-free
+    arrangement before ever reaching this check."""
+    body = (
+        '<line x1="100" y1="100" x2="500" y2="500"/>'
+        '<line x1="500" y1="100" x2="100" y2="500"/>'
+    )
+    issues = validate_rendered_svg(_svg(width=600, height=600, body=body), kind="network_mesh")
+    assert any(i.kind == "edges_cross" for i in issues)
 
 
 def test_an_edge_hugging_an_unrelated_nodes_border_is_caught():
@@ -572,11 +599,21 @@ def test_a_five_lane_swimlane_with_long_labels_renders_clean():
 def test_a_wide_eight_child_hierarchy_has_no_collisions_but_is_flagged_unreadable():
     """No node/edge geometry problem - the wide fan-out layout itself is
     collision-free, exactly like the narrower stress cases below. But its
-    canvas legitimately grows to fit 8 siblings side by side, and THAT is a
-    real, separate defect `readability_issues` exists to catch: displayed
-    at the page's content width, the resulting text is too small to read
-    (see test_diagram_service.py's real end-to-end repair test for this
-    exact scenario recovering via retry)."""
+    canvas legitimately still grows to fit 8 genuinely wordy siblings side
+    by side, and THAT is a real, separate defect `readability_issues`
+    exists to catch: displayed at the page's content width, the resulting
+    text is too small to read (see test_diagram_service.py's real end-to-
+    end repair test for this exact scenario recovering via retry).
+
+    This session's per-sibling box-width shrink (see `_layout_hierarchy`'s
+    own docstring) DOES measurably narrow this exact case (1362px here,
+    down from 1768px before - every sibling now gets only as much width as
+    its OWN longest unbreakable word genuinely needs, never forced up to
+    match a wider sibling, and never force-broken mid-word either) - but 8
+    siblings that are ALL genuinely wordy ("Category N: Advanced Topic
+    Name") still can't all fit under the page's own readability floor on
+    one row without the AI shortening labels or restructuring - the
+    scenario the real end-to-end repair/retry path below still exists for."""
     nodes = [DiagramNode(id="root", label="Course Catalog", level=0)]
     edges = []
     for i in range(8):
@@ -586,6 +623,93 @@ def test_a_wide_eight_child_hierarchy_has_no_collisions_but_is_flagged_unreadabl
     spec = DiagramSpec(kind="hierarchy", nodes=nodes, edges=edges)
     issues = validate_rendered_svg(_render(spec))
     assert {issue.kind for issue in issues} == {"text_too_small_after_scaling"}
+
+
+def test_a_realistic_mixed_length_hierarchy_row_renders_clean_on_the_first_attempt():
+    """The case this session's fix actually targets and fully resolves: a
+    real, confirmed client complaint ("Not legible to read" on a generated
+    PDF's own "IAM Users, Groups and Policies" hierarchy diagram) - a row
+    mixing several SHORT sibling labels with one or two longer ones
+    (exactly how a real IAM hierarchy reads: "Users"/"Roles" next to
+    "Administrators"/"EC2 Read Only Role"), not every sibling uniformly
+    wordy. Before this fix: canvas grew to 2367px, labels scaled down to a
+    genuinely illegible 5.3px. Now: every short sibling shrinks all the way
+    down, the one or two long ones widen only as far as their OWN longest
+    word needs (never forcing every sibling up to match), and the whole
+    row renders clean."""
+    nodes = [
+        DiagramNode(id="iam", label="AWS IAM", level=0),
+        DiagramNode(id="users", label="Users", level=1),
+        DiagramNode(id="groups", label="Groups", level=1),
+        DiagramNode(id="roles", label="Roles", level=1),
+        DiagramNode(id="policies", label="Policies", level=1),
+        DiagramNode(id="u1", label="Alice Carter", level=2),
+        DiagramNode(id="u2", label="Bob Nguyen", level=2),
+        DiagramNode(id="g1", label="Developers", level=2),
+        DiagramNode(id="g2", label="Administrators", level=2),
+        DiagramNode(id="r1", label="EC2 Read Only Role", level=2),
+        DiagramNode(id="p1", label="S3 Read Only Access", level=2),
+        DiagramNode(id="p2", label="Full Admin Access", level=2),
+    ]
+    edges = [
+        DiagramEdge(source="iam", target="users"),
+        DiagramEdge(source="iam", target="groups"),
+        DiagramEdge(source="iam", target="roles"),
+        DiagramEdge(source="iam", target="policies"),
+        DiagramEdge(source="users", target="u1"),
+        DiagramEdge(source="users", target="u2"),
+        DiagramEdge(source="groups", target="g1"),
+        DiagramEdge(source="groups", target="g2"),
+        DiagramEdge(source="roles", target="r1"),
+        DiagramEdge(source="policies", target="p1"),
+        DiagramEdge(source="policies", target="p2"),
+    ]
+    spec = DiagramSpec(kind="hierarchy", title="IAM Users, Groups and Policies", nodes=nodes, edges=edges)
+    text = _render(spec).decode("utf-8")
+    issues = validate_rendered_svg(text.encode("utf-8"))
+    assert issues == []
+    # never a mid-word break - the real, confirmed regression an earlier
+    # version of this fix introduced ("EC2ReadOnlyRole" -> "EC2Rea"/
+    # "dOnlyR"/"ole" at a flat too-narrow floor; this spec spells it with
+    # spaces, the realistic way an AI-generated label actually reads, but
+    # every individual word must still come through whole)
+    for word in ("Administrators", "Developers", "Read", "Only", "Access", "Admin"):
+        assert word in text
+    # never a smooth curve - strict 90-degree connectors only (edges use
+    # `L` line-to commands exclusively; `_arrow_marker`'s own `<path>` has
+    # no `d="..."` curve command either)
+    path_d_values = re.findall(r'<path d="([^"]*)"', text)
+    assert path_d_values
+    assert not any("C" in d for d in path_d_values)
+    # every parent's trunk (vertical, no arrowhead) must actually land ON
+    # its own bus line (horizontal, no arrowhead) - not merely somewhere
+    # near it. A real regression: the bus span was computed from the
+    # children's own x positions alone, never widened to include the
+    # PARENT's x - so a parent sitting outside its mapped children's x-
+    # range (confirmed for "Users" and "Policies" in this exact fixture)
+    # drew a trunk that visibly missed the bus entirely.
+    elements_no_marker = [
+        d for d, has_marker in re.findall(r'<path d="([^"]*)"([^>]*)/>', text)
+        if "marker-end" not in has_marker
+    ]
+    trunks, buses = [], []
+    for d in elements_no_marker:
+        points = re.findall(r"[ML]([\d.]+),([\d.]+)", d)
+        if len(points) != 2:
+            continue
+        (x1, y1), (x2, y2) = points
+        x1, y1, x2, y2 = float(x1), float(y1), float(x2), float(y2)
+        if x1 == x2 and y1 != y2:
+            trunks.append((x1, max(y1, y2)))
+        elif y1 == y2 and x1 != x2:
+            buses.append((y1, min(x1, x2), max(x1, x2)))
+    assert trunks and buses
+    for trunk_x, trunk_bottom_y in trunks:
+        matching_bus = [b for b in buses if abs(b[0] - trunk_bottom_y) < 0.5]
+        assert matching_bus, f"no bus found at trunk's own bus_y={trunk_bottom_y}"
+        assert any(bus_min <= trunk_x <= bus_max for _, bus_min, bus_max in matching_bus), (
+            f"trunk at x={trunk_x} does not land on any bus at y={trunk_bottom_y}"
+        )
 
 
 def test_a_five_spoke_concept_map_with_long_labels_renders_clean():
@@ -954,6 +1078,125 @@ def test_a_dense_six_node_network_mesh_renders_clean():
     assert validate_rendered_svg(_render(spec), kind="network_mesh") == []
 
 
+def test_a_real_authorization_mesh_renders_clean_and_keeps_every_relationship():
+    """A real, confirmed client case: an AWS IAM authorization model (6
+    entities, 7 relationships, including a DIAMETRICALLY OPPOSITE pair on
+    the ring - "IAM User"<->"IAM Policy") - routed through concept_map's
+    wheel and er_diagram's row chain, both read as cluttered/crossing
+    messes (the client's own screenshots). Content corrected to match the
+    client's own reference image (an earlier version of this fixture
+    invented a confused "Resource grants access to Policy" / "Role
+    assumes Trust Policy" pair of relationships that don't reflect the
+    real AWS IAM model: a role's TRUST POLICY is attached to the role
+    itself and says who may assume it - "Trust Policy --attached to-->
+    IAM Role" and "IAM User --can assume--> IAM Role", never a Role-
+    assumes-Trust-Policy or Resource-to-Trust-Policy edge).
+
+    Routed through network_mesh after this fix: must render with zero QA
+    issues (exhaustive crossing-minimized node order - this exact 6-node,
+    7-edge shape has a genuine zero-crossing circular order, confirmed by
+    hand - outer-circle routing immune to the node-skipping and SVG-arc-
+    degeneracy bugs an earlier version of this fix had, and the general
+    diagonal-aware `diagonal_edge_crossing_issues` check below catching
+    any crossing that slips through regardless), AND - the separate
+    content-correctness half of this fix - every one of the 7 real
+    relationships must still appear somewhere in the rendered text, since
+    this kind's own connectors never carry a label on the diagram
+    itself."""
+    nodes = [
+        DiagramNode(id="user", label="IAM User"),
+        DiagramNode(id="group", label="IAM Group"),
+        DiagramNode(id="policy", label="IAM Policy"),
+        DiagramNode(id="role", label="IAM Role"),
+        DiagramNode(id="trust", label="Trust Policy"),
+        DiagramNode(id="resource", label="AWS Resource"),
+    ]
+    edges = [
+        DiagramEdge(source="user", target="group", label="member of"),
+        DiagramEdge(source="user", target="role", label="can assume"),
+        DiagramEdge(source="user", target="policy", label="attached directly"),
+        DiagramEdge(source="group", target="policy", label="attached to group"),
+        DiagramEdge(source="policy", target="role", label="attached to role"),
+        DiagramEdge(source="trust", target="role", label="trust relationship"),
+        DiagramEdge(source="policy", target="resource", label="allows actions on"),
+    ]
+    spec = DiagramSpec(kind="network_mesh", title="AWS IAM Authorization Model", nodes=nodes, edges=edges)
+    svg_bytes = _render(spec)
+    assert validate_rendered_svg(svg_bytes, kind="network_mesh") == []
+    text = svg_bytes.decode("utf-8")
+    for label in (
+        "member of", "can assume", "attached directly", "attached to group",
+        "attached to role", "trust relationship", "allows actions on",
+    ):
+        assert label in text
+
+
+def test_a_mesh_label_pushed_far_off_its_own_line_gets_a_leader_tether():
+    """Real, confirmed bug (client report, with a screenshot): on this
+    exact real AWS IAM content, "IAM Policy" has 4 edges converging on it -
+    genuinely crowded enough that at least one label exhausts the slide and
+    perpendicular-nudge attempts, landing well off its own line with
+    nothing visibly linking it back - it read as a fully disconnected
+    floating label, not merely "nudged a little." A short, explicit,
+    dashed leader line (`class="diagram-decoration"`, so no edge-based QA
+    check ever mistakes it for a second real connector) must now visibly
+    tether any such moved label back to its own line's true point, however
+    far it had to move. Node placement itself comes from a deterministic
+    force-directed layout (`_mesh_force_layout`), not a fixed ring, so this
+    checks the general invariant - every leader's start point lies ON some
+    real connector - rather than assuming any one edge is perfectly
+    vertical, which the old ring layout happened to guarantee but a free
+    layout never does."""
+    nodes = [
+        DiagramNode(id="user", label="IAM User"),
+        DiagramNode(id="group", label="IAM Group"),
+        DiagramNode(id="policy", label="IAM Policy"),
+        DiagramNode(id="role", label="IAM Role"),
+        DiagramNode(id="trust", label="Trust Policy"),
+        DiagramNode(id="resource", label="AWS Resource"),
+    ]
+    edges = [
+        DiagramEdge(source="user", target="group", label="member of"),
+        DiagramEdge(source="user", target="role", label="can assume"),
+        DiagramEdge(source="user", target="policy", label="attached directly"),
+        DiagramEdge(source="group", target="policy", label="attached to group"),
+        DiagramEdge(source="policy", target="role", label="attached to role"),
+        DiagramEdge(source="trust", target="role", label="trust relationship"),
+        DiagramEdge(source="policy", target="resource", label="allows actions on"),
+    ]
+    spec = DiagramSpec(kind="network_mesh", title="AWS IAM Authorization Model", nodes=nodes, edges=edges)
+    svg_bytes = _render(spec)
+    assert validate_rendered_svg(svg_bytes, kind="network_mesh") == []
+    root = ET.fromstring(svg_bytes)
+    real_lines = [
+        el for el in root.iter()
+        if el.tag.endswith("line") and "diagram-decoration" not in (el.get("class") or "")
+    ]
+    leaders = [
+        el for el in root.iter()
+        if el.tag.endswith("line") and "diagram-decoration" in (el.get("class") or "")
+    ]
+    assert leaders, "a label moved this far off its own line must get a visible leader tether"
+
+    def _point_on_segment(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> bool:
+        dx, dy = x2 - x1, y2 - y1
+        length_sq = dx * dx + dy * dy
+        if length_sq < 1e-6:
+            return math.hypot(px - x1, py - y1) < 2.0
+        t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / length_sq))
+        nx, ny = x1 + t * dx, y1 + t * dy
+        return math.hypot(px - nx, py - ny) < 2.0
+
+    for leader in leaders:
+        lx, ly = float(leader.get("x1")), float(leader.get("y1"))
+        assert any(
+            _point_on_segment(
+                lx, ly, float(rl.get("x1")), float(rl.get("y1")), float(rl.get("x2")), float(rl.get("y2")),
+            )
+            for rl in real_lines
+        ), "the leader must start at a point that lies on one of the diagram's own real connectors"
+
+
 def test_a_three_level_decision_tree_renders_clean():
     nodes = [
         DiagramNode(id="root", label="Is it causing bugs?", level=0),
@@ -1104,8 +1347,11 @@ async def test_diagram_service_withholds_a_persistent_critical_render_defect(ser
 # suite uses to control "what the model returned") - rendering, validation,
 # retry and re-rendering are all the genuine production code path. This is
 # the actual bug that motivated `readability_issues`: an 8-child hierarchy's
-# canvas legitimately grows to 1768px to avoid node overlap, but at the
-# page's ~666px display width that shrinks its label text to ~6.6px -
+# canvas legitimately grows (1768px before this session's per-sibling
+# box-width shrink fix in `_layout_hierarchy`, 1362px after - genuinely
+# narrower, but 8 siblings this uniformly wordy still can't all fit the
+# readability floor on one row) to avoid node overlap, but at the page's
+# ~666px display width that shrinks its label text well under 11px -
 # unreadable, even though the diagram's own node geometry has zero overlaps.
 # ---------------------------------------------------------------------------
 
@@ -1127,9 +1373,7 @@ def _narrow_hierarchy_spec() -> DiagramSpec:
     """The same subject, restructured into a genuinely deep/narrow tree (2
     branches of 2, one level deeper) instead of one flat 8-wide fan - what a
     real consolidation retry should produce: same kind of information, a
-    canvas that stays readable at the page's display width. Confirmed by
-    direct rendering: 912px wide vs. the wide spec's 1768px - comfortably
-    under the ~1295px ceiling `readability_issues` allows at content width."""
+    canvas that stays readable at the page's display width."""
     nodes = [
         DiagramNode(id="root", label="Course Catalog", level=0),
         DiagramNode(id="g1", label="Beginner Tracks", level=1),

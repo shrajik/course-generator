@@ -728,6 +728,19 @@ def max_nodes_for(kind: str) -> int:
 # a 24-node er_diagram legitimately needs more edges than a 4-node one - with
 # a floor so a small diagram still gets room for every relationship it
 # plausibly needs.
+#
+# Tightened from the original 1.5x/floor-6 (confirmed too loose by a real
+# client complaint): a 6-node "AWS IAM Authorization Model" diagram with 8
+# edges - already more than half of all 15 possible pairs on 6 nodes -
+# sailed through the old cap (max(6, round(6*1.5)) == 9) and rendered as a
+# genuinely confusing wall of crossing/converging arrows ("too many arrows,
+# confusing" - the client's own words). 1.5x/floor-6 was sized for how many
+# relationships a model could plausibly WANT to express; it never asked how
+# many a reader could still follow at a glance. 1.2x/floor-4 keeps the same
+# "scales with node count, floor for small diagrams" shape but pulls the
+# ceiling down to roughly what a clean ring/mesh layout can actually show
+# without becoming spaghetti - the same 6-node case now caps at 7, so 8
+# relationships forces a real consolidation retry instead of rendering as-is.
 def max_edges_for(kind: str, node_count: int) -> int:
     """The edge-count ceiling `DiagramService`'s own corrective retry
     enforces for a given `normalised_kind()` and labelled-node count - see
@@ -735,7 +748,7 @@ def max_edges_for(kind: str, node_count: int) -> int:
     kinds get one. `node_count` is the number of LABELLED nodes (same
     convention `max_nodes_for`'s own caller already uses), not `len(nodes)`."""
     if kind in ("concept_map", "er_diagram", "network_mesh", "flow_network", "radial_flow"):
-        return max(6, round(node_count * 1.5))
+        return max(4, round(node_count * 1.2))
     return 10_000  # effectively unbounded - this kind's own shape already bounds it
 
 
@@ -1084,6 +1097,22 @@ class DiagramEdge(BaseModel):
     # existing auto-fit-to-its-own-text sizing exactly as it always was.
     width: float | None = None
     height: float | None = None
+    # The edge's own semantic outcome, for `app.render.diagram_renderer.
+    # _layout_edge_table`'s "From | To | Condition"-style chip colouring
+    # (a branching flow_chart/process/decision_tree too large to render as
+    # boxes-and-arrows - see DiagramSpec.render_as_table) ONLY - unused by
+    # every normal boxes-and-arrows style, which keeps drawing every
+    # branch/badge exactly as it always has. "fail" (a rejection, error, or
+    # retry/loop-back outcome) draws red; "shortcut" (a fast-path branch
+    # bypassing later steps) draws amber; "" (the default - an ordinary
+    # forward step) draws blue, same as any value this function doesn't
+    # recognise - a real, deliberate choice, never a guess at the edge's
+    # meaning from its own label text (see that function's own docstring):
+    # an un-annotated edge (every edge authored before this field existed,
+    # or whose real outcome the author never flagged) must read as the
+    # ordinary/default case, not be miscoloured by a heuristic scan of
+    # words like "invalid"/"retry" that happen to appear in its label.
+    edge_kind: str = ""
 
     @model_validator(mode="before")
     @classmethod
@@ -1509,6 +1538,29 @@ class DiagramSpec(BaseModel):
     # minimum) silently falls back to the usual hash-based pick rather than
     # ever being treated as authoritative.
     style_override: str = ""
+    # Phase 1 of the structure-based flow/branch layout router (see
+    # diagram_renderer.py's flow_chart_layout_shape and the functions it
+    # calls): False (the default) means every existing flow_chart/process/
+    # decision_tree style renders exactly as before, byte-for-byte - this
+    # flag exists so the new router can be developed and tested end to end
+    # without touching any already-shipped diagram. Only ever set True by a
+    # caller that explicitly opts a spec into the new router (a test, or a
+    # later course-level rollout once Phase 1 is approved for production);
+    # never set by the model itself.
+    layout_router_v2: bool = False
+    # Phase 1's LIMITS requirement's own guaranteed-lossless fallback (see
+    # app.render.diagram_renderer._layout_edge_table's own docstring and
+    # app.services.diagram_service._branching_table_fallback): True routes
+    # a flow_chart/process/decision_tree spec to a plain "From | To |
+    # Condition" table - one row per edge, nothing ever dropped - instead
+    # of its usual boxes-and-arrows layout. Only ever set True by
+    # `_branching_table_fallback`, after a genuinely branching diagram is
+    # too large to render legibly and `_linear_chain_split` can't rescue
+    # it either (that function's own docstring explains why a branching
+    # graph can't be split by node position the way a pure chain can);
+    # never set by the model itself, and a false default leaves every
+    # existing diagram's rendering completely unaffected.
+    render_as_table: bool = False
     nodes: list[DiagramNode] = Field(default_factory=list)
     edges: list[DiagramEdge] = Field(default_factory=list)
     # Only used when kind == "schematic": either a flat `shapes` list (one

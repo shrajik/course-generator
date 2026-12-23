@@ -31,11 +31,12 @@ from app.schemas.course import CourseInput
 from app.schemas.document import Block, BlockMeta, CourseDocument, Page
 from app.schemas.research import ChapterResearch
 from app.schemas.review import ChapterReview, SectionCheck
-from app.schemas.visual_review import DiagramAssessment, ImageAssessment
+from app.schemas.visual_review import DiagramAssessment, DiagramFinding, ImageAssessment, VisualCheck
 from app.services.image_service import ImageService
 from app.services.mock_ai import MockAIClient
 from app.services.visual_review import (
     VisualReviewService,
+    core_failures,
     diagram_verdict,
     image_fingerprint,
     image_verdict,
@@ -306,6 +307,75 @@ def test_diagram_verdicts():
     assert diagram_verdict(no_arrows, arrows_known=False, readability=[], missing_labels=[])[0] == "passed"
 
 
+def test_a_minor_wrong_finding_alone_does_not_fail_the_diagram():
+    """Phase D severity policy, the request's own explicit requirement: 'do
+    not automatically reject diagrams for minor issues'. A `minor`
+    `wrong` finding (an incomplete label, a terminology inconsistency)
+    must still be reported in `problems` for a human reviewer, but must
+    never alone flip the verdict to "failed"."""
+    good = DiagramAssessment(
+        represents_text=True, labels_correct=True, arrows_correct=True,
+        wrong=[DiagramFinding(description="Uses 'Pwd' instead of 'Password'", affected="Pwd", severity="minor")],
+    )
+    status, problems = diagram_verdict(good, arrows_known=True, readability=[], missing_labels=[])
+    assert status == "passed"
+    assert any("Pwd" in p for p in problems)
+
+
+def test_a_major_wrong_finding_fails_the_diagram():
+    good = DiagramAssessment(
+        represents_text=True, labels_correct=True, arrows_correct=True,
+        wrong=[DiagramFinding(
+            description="Claims the cache lives on the client", affected="Cache",
+            severity="major", correction="The cache lives on the server.",
+        )],
+    )
+    status, problems = diagram_verdict(good, arrows_known=True, readability=[], missing_labels=[])
+    assert status == "failed"
+    assert any("major" in p for p in problems)
+
+
+def test_a_critical_wrong_finding_fails_the_diagram_and_outweighs_major_in_core_failures():
+    """The AWS IAM example from the request: a reversed relationship
+    direction, both ends of which individually exist in the source text,
+    is exactly a `critical` finding - and must outscore a `major` one in
+    `core_failures`, the same way `represents_text` already outweighs
+    `arrows_correct`/`labels_correct`."""
+    critical = DiagramAssessment(
+        represents_text=True, labels_correct=True, arrows_correct=False,
+        wrong=[DiagramFinding(
+            description="Arrow runs Resource -> Trust Policy; the real dependency runs the other way",
+            affected="Resource -> Trust Policy", severity="critical",
+            correction="Trust Policy -> Resource",
+        )],
+    )
+    status, _ = diagram_verdict(critical, arrows_known=True, readability=[], missing_labels=[])
+    assert status == "failed"
+
+    major = DiagramAssessment(
+        represents_text=True, labels_correct=True, arrows_correct=True,
+        wrong=[DiagramFinding(description="An unsupported dependency claim", severity="major")],
+    )
+    check_critical = VisualCheck(block_id="b1", kind="diagram")
+    check_major = VisualCheck(block_id="b2", kind="diagram")
+    assert core_failures(critical, check_critical) > core_failures(major, check_major)
+
+
+def test_a_missing_finding_never_fails_the_diagram_regardless_of_severity():
+    """Unchanged from before this change: an omission alone is reported,
+    never itself proof the diagram is wrong - even a `critical`-severity
+    `missing` entry stays non-blocking, matching `diagram_verdict`'s own
+    pre-existing 'missing parts alone are worth reporting but are not a
+    wrong diagram' policy."""
+    good = DiagramAssessment(
+        represents_text=True, labels_correct=True, arrows_correct=True,
+        missing=[DiagramFinding(description="Omits the Trust Policy entirely", severity="critical")],
+    )
+    status, problems = diagram_verdict(good, arrows_known=True, readability=[], missing_labels=[])
+    assert status == "passed"
+    assert any("Trust Policy" in p for p in problems)
+
+
 def test_duplicates_are_found_from_the_pixels():
     assert image_fingerprint(_png(GREEN)) == image_fingerprint(_png(GREEN))
     assert image_fingerprint(_png(GREEN, size=(640, 480))) is not None
@@ -349,7 +419,12 @@ class TeacherAI(MockAIClient):
             self.diagram_calls.append(user)
             if "Glucose -> Sunlight" in user:
                 return DiagramAssessment(represents_text=True, labels_correct=True, arrows_correct=False,
-                                         wrong=["arrow points from Glucose to Sunlight"],
+                                         wrong=[{
+                                             "description": "arrow points from Glucose to Sunlight",
+                                             "affected": "Glucose -> Sunlight",
+                                             "severity": "critical",
+                                             "correction": "Sunlight must point to Glucose.",
+                                         }],
                                          correction="Sunlight must point to Glucose.")
             return DiagramAssessment(represents_text=True, labels_correct=True, arrows_correct=True)
         return await super().structured(schema=schema, system=system, user=user, image=image, **kwargs)

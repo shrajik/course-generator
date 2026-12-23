@@ -23,6 +23,11 @@ from app.render.diagram_renderer import (
     RING_LABEL_SIZE,
     _DFD_LABEL_SIZE,
     _DFD_PROCESS_R,
+    _EDGE_TABLE_ACTION_SIZE,
+    _EDGE_TABLE_CHIP_COLORS,
+    _EDGE_TABLE_CHIP_DEFAULT_COLORS,
+    _EDGE_TABLE_CHIP_SIZE,
+    _EDGE_TABLE_HEADER_SIZE,
     _HEX_RE,
     _ICON_BADGE_RADIUS,
     _SHADOW_FILTER_ID,
@@ -763,6 +768,58 @@ def test_pill_start_end_label_wraps_instead_of_truncating():
     assert "Observe" in text and "iterate" in text
 
 
+def test_standard_flowchart_canvas_widens_for_a_rail_pushed_past_the_fixed_width():
+    """Diagram-correctness audit: `_layout_standard_flowchart` always
+    returned the fixed `CANVAS_WIDTH` as its own canvas width, never
+    actually widening it for a rail genuinely pushed out past that edge
+    (by nested-rail overlap clearance or a wide branch badge) - unlike
+    `_layout_decision_tree`'s own back-edge rail, which already does this.
+    A real, confirmed case: 3 nested side rails, the outermost carrying a
+    branch condition long enough to need a 2-line badge, pushed a rail
+    6.6px past the canvas's right edge (`out_of_canvas`). Reproduced here
+    with the exact same shape (a 3-branch decision whose branches fan out
+    to 3 different, non-adjacent earlier nodes, forcing 3 nested rails).
+    Forces the "standard" style explicitly (same search-loop convention as
+    the branch-badge placement tests above) since this bug is specific to
+    `_layout_standard_flowchart`'s own side rails, not every flow_chart
+    style."""
+    from app.render.diagram_renderer import _flow_chart_style
+
+    nodes = [
+        DiagramNode(id="start", label="Receive application"),
+        DiagramNode(id="verify", label="Verify documents"),
+        DiagramNode(id="credit", label="Check credit score"),
+        DiagramNode(id="income", label="Check income"),
+        DiagramNode(id="risk", label="Assess risk tier"),
+        DiagramNode(id="approve", label="Approve loan"),
+        DiagramNode(id="reject", label="Reject loan"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="verify"),
+        DiagramEdge(source="verify", target="credit"),
+        DiagramEdge(source="credit", target="income"),
+        DiagramEdge(source="income", target="risk"),
+        DiagramEdge(source="risk", target="approve", label="low risk"),
+        DiagramEdge(source="risk", target="reject", label="high risk"),
+        DiagramEdge(source="verify", target="reject", label="missing documents"),
+        DiagramEdge(source="credit", target="reject", label="score too low"),
+    ]
+    labels = [n.label for n in nodes]
+    title = ""
+    for i in range(300):
+        probe = f"Dense rail stress probe {i}"
+        key = probe + "|" + "|".join(labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "standard":
+            title = probe
+            break
+    assert title, "no title found that forces the standard style"
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, width, _h = render_diagram_svg(spec, TemplateTheme())
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not any(i.kind == "out_of_canvas" for i in issues), issues
+    assert f'width="{width:.0f}"' in svg_bytes.decode("utf-8")
+
+
 def test_standard_flowchart_side_rail_edge_label_also_moves_into_the_key():
     """Same fix as `test_standard_flowchart_moves_edge_labels_into_a_key_
     instead_of_the_arrow` above, but for a non-adjacent (side-rail) edge -
@@ -794,7 +851,12 @@ def test_standard_flowchart_side_rail_edge_label_also_moves_into_the_key():
     spec = DiagramSpec(kind="flow_chart", nodes=nodes, edges=edges)
     svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
     text = svg_bytes.decode("utf-8")
-    assert "Cache write; log request ID" in text  # badge's own capitalization convention
+    # Diagram-correctness audit: the badge's font floor was raised (see
+    # BRANCH_BADGE_BASE_SIZE), so a label too long for one line now wraps
+    # onto a second `<tspan>` (full badge's own capitalization convention
+    # preserved) rather than either shrinking below readability or
+    # truncating - never one unbroken string any more.
+    assert "Cache write; log" in text and "request ID" in text
     assert 'class="diagram-edge-label"' not in text
     assert "Request" in text and "Respond" in text
 
@@ -1026,6 +1088,92 @@ def test_standard_flowchart_a_decisions_dead_end_branch_never_becomes_a_page_spa
     assert not issues, issues
 
 
+def test_standard_flowchart_an_unlabelled_forward_skip_becomes_a_badge_not_a_long_rail():
+    """Client's own explicit rule: "a branch that skips ahead... never draw
+    a long line, show a badge instead." A genuine, UNLABELLED forward skip
+    (jumps past an intermediate step straight to a later node already on
+    the spine, no branch condition of its own) used to always claim a rail
+    lane and draw a long vertical side connector around the skipped node(s)
+    - confirmed via a real "fast path" shape (receive -> verify -> check
+    stock -> pack -> ship, plus an unlabelled verify -> pack shortcut).
+    Fixed the same way the earlier back-edge fix did: a short "\u21aa Skip
+    N: <target>" pointer beside the source instead of a rail. A LABELLED
+    forward skip (a genuine decision's branch condition) is untouched -
+    see the test right after this one."""
+    from app.render.diagram_renderer import _flow_chart_style
+
+    nodes = [
+        DiagramNode(id="receive", label="Receive order"),
+        DiagramNode(id="verify", label="Verify customer identity"),
+        DiagramNode(id="check_stock", label="Check stock levels"),
+        DiagramNode(id="pack", label="Pack items"),
+        DiagramNode(id="ship", label="Ship order"),
+    ]
+    edges = [
+        DiagramEdge(source="receive", target="verify"),
+        DiagramEdge(source="verify", target="check_stock"),
+        DiagramEdge(source="check_stock", target="pack"),
+        DiagramEdge(source="pack", target="ship"),
+        DiagramEdge(source="verify", target="pack"),
+    ]
+    labels = [n.label for n in nodes]
+    title = ""
+    for i in range(500):
+        probe = f"Fast path probe {i}"
+        key = probe + "|" + "|".join(labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "standard":
+            title = probe
+            break
+    assert title, "no title found that forces the standard style"
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    # Narrow available width wraps the badge onto a 2nd line (same "grow
+    # taller, never truncate" fix as `_decision_branch_badge`'s) rather than
+    # truncating the target's own label - never one unbroken string here.
+    assert "\u21aa Skip 1: Pack" in text and "items" in text
+    # Never a long rail (the 4-point path a side connector draws) for this edge.
+    assert not re.search(r'<path d="M[\d.]+,[\d.]+ L[\d.]+,[\d.]+ L[\d.]+,[\d.]+ L[\d.]+,[\d.]+"', text)
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert not issues, issues
+
+
+def test_standard_flowchart_a_labelled_forward_skip_still_uses_its_rail_and_branch_badge():
+    """Companion to the test above: a LABELLED forward skip (a genuine
+    decision's own branch condition, e.g. "missing documents" -> a shared
+    terminal further down) is deliberately left on its existing rail +
+    `_decision_branch_badge` path, unchanged - this shape already renders
+    cleanly today and the client's own duplicate-terminal convention (rule
+    3) is the right fix for it, not a skip badge that would drop the
+    condition text."""
+    from app.render.diagram_renderer import _flow_chart_style
+
+    nodes = [
+        DiagramNode(id="a", label="Request"),
+        DiagramNode(id="b", label="Validate"),
+        DiagramNode(id="c", label="Respond"),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="b"),
+        DiagramEdge(source="b", target="c"),
+        DiagramEdge(source="a", target="c", label="cache write; log request ID"),
+    ]
+    labels = [n.label for n in nodes]
+    title = ""
+    for i in range(500):
+        probe = f"Labelled skip probe {i}"
+        key = probe + "|" + "|".join(labels)
+        if _flow_chart_style(key, allow_standard_only=True) == "standard":
+            title = probe
+            break
+    assert title, "no title found that forces the standard style"
+    spec = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert "Skip" not in text and "Retry" not in text
+    assert "Cache write; log" in text and "request ID" in text
+
+
 def test_standard_flowchart_side_connectors_dont_collide_when_a_node_is_both_a_source_and_a_target():
     """A real, confirmed bug on a generated course: a node that is BOTH the
     source of one side connector (its forward merge edge, skipping over the
@@ -1119,6 +1267,120 @@ def test_standard_flowchart_gives_a_genuine_branchs_condition_its_own_badge_not_
     # when a label fell through to the Key table, never on the badge path.
     assert "Is the issue reproducible → Escalate to engineering" not in text
     assert "Is the issue reproducible → Close ticket" not in text
+
+
+def test_decision_branch_badge_text_clears_the_9pt_floor_even_at_its_most_shrunk():
+    """Diagram-correctness audit: `_decision_branch_badge` used to shrink
+    its own text down to `min_size=8.5` (base_size=11.0) to force a long
+    condition onto its single fixed-height line - confirmed in a real
+    dense side-rail render (_demo_4_dense_side_rails) actually hitting
+    10.8px raw, ~8.2px once the diagram is placed on a real page, well
+    under this module's own >=12px post-scale target (see
+    BRANCH_BADGE_BASE_SIZE's own comment). A label long enough to force
+    the worst-case shrink must still never render under that floor - it
+    grows a second line (see the fix just above this test) rather than
+    ever shrinking past it."""
+    from app.render.diagram_renderer import (
+        BRANCH_BADGE_MIN_SIZE, CONTENT_WIDTH, CANVAS_WIDTH, _decision_branch_badge,
+    )
+
+    # A long, genuinely squeezed condition (max_width deliberately tight)
+    # - exactly the shape of case that used to force the worst-case shrink.
+    svg, pill_w, pill_h = _decision_branch_badge(
+        100.0, 100.0, "if the cache is cold and the upstream service is slow", theme=TemplateTheme(), max_width=90.0,
+    )
+    sizes = [float(m) for m in re.findall(r'font-size="([\d.]+)"', svg)]
+    assert sizes, "badge drew no text at all"
+    post_scale = CONTENT_WIDTH / CANVAS_WIDTH
+    for size in sizes:
+        assert size * post_scale >= 12.0 - 0.6, (
+            f"badge text at raw {size}px renders at {size * post_scale:.2f}px post-scale, under the 12px floor"
+        )
+    assert min(sizes) >= BRANCH_BADGE_MIN_SIZE - 0.76  # _fit_boxed_text's own 0.75-step shrink can overshoot by one step
+
+
+def test_decision_branch_badge_grows_a_second_line_instead_of_shrinking_or_truncating():
+    """The actual mechanism behind the fix above: a condition too long for
+    one line at the floor-safe font now gets a second line (and a taller
+    pill_h, pre-computed BEFORE drawing) rather than ever shrinking the
+    font or silently losing text to an ellipsis."""
+    from app.render.diagram_renderer import _decision_branch_badge
+
+    svg, pill_w, pill_h = _decision_branch_badge(
+        100.0, 100.0, "weak, non-degenerate", theme=TemplateTheme(), max_width=197.0,
+    )
+    assert pill_h > 22.0, "a genuinely long condition must grow a taller pill, not stay at the 1-line default"
+    assert "\u2026" not in svg, "a condition that fits in 2 lines must never fall back to an ellipsis"
+    assert "Weak," in svg and "non-degenerate" in svg
+    assert svg.count("<tspan") >= 2
+
+
+def test_decision_branch_badge_keeps_the_ordinary_short_case_unchanged():
+    """The common case (a plain "Yes"/"No"/short condition) must keep
+    today's unchanged 22.0px single-line pill - the 2-line growth only
+    ever kicks in for a genuinely long label, never as a side effect of
+    the bigger font floor alone."""
+    from app.render.diagram_renderer import _decision_branch_badge
+
+    _svg, _pill_w, pill_h = _decision_branch_badge(100.0, 100.0, "Yes", theme=TemplateTheme())
+    assert pill_h == 22.0
+
+
+def test_status_badge_pill_text_clears_the_9pt_floor():
+    """Diagram-correctness audit: `_status_badge_pill` (the Key table's
+    "YES"/"ALLOW" chip) used to draw a hardcoded, unscaled `font-size="11"`
+    with NO shrink-to-fit protection at all - every single instance of
+    this badge, in every course ever generated, rendered at ~8.3px once
+    actually placed on a page, directly adjacent to this exact module's
+    own already-fixed `KEY_TABLE_LABEL_SIZE` detail text (16.0, raw >=15.9
+    for the identical floor) it sits right next to in the Key table."""
+    from app.render.diagram_renderer import CONTENT_WIDTH, CANVAS_WIDTH, KEY_TABLE_LABEL_SIZE, _status_badge_pill
+
+    svg, pill_w = _status_badge_pill(40.0, 100.0, "allow")
+    sizes = [float(m) for m in re.findall(r'font-size="([\d.]+)"', svg)]
+    assert sizes == [KEY_TABLE_LABEL_SIZE]
+    post_scale = CONTENT_WIDTH / CANVAS_WIDTH
+    assert sizes[0] * post_scale >= 12.0 - 0.01
+
+
+def test_retry_reference_badge_text_clears_the_9pt_floor():
+    """Diagram-correctness audit: `_retry_reference_badge` (the "↺ Retry N:
+    <target>" loop-back pointer, built earlier this same session) used
+    base_size=13.0/min_size=10.0 - still under this module's own >=12px
+    post-scale target, the same class of bug as the other two badges
+    above."""
+    from app.render.diagram_renderer import (
+        BRANCH_BADGE_MIN_SIZE, CONTENT_WIDTH, CANVAS_WIDTH, _retry_reference_badge,
+    )
+
+    svg, pill_w, pill_h = _retry_reference_badge(
+        100.0, 100.0, 1, "Validate the submitted application form thoroughly", theme=TemplateTheme(), max_width=110.0,
+    )
+    sizes = [float(m) for m in re.findall(r'font-size="([\d.]+)"', svg)]
+    assert sizes
+    post_scale = CONTENT_WIDTH / CANVAS_WIDTH
+    for size in sizes:
+        assert size * post_scale >= 12.0 - 0.6
+    assert min(sizes) >= BRANCH_BADGE_MIN_SIZE - 0.76
+
+
+def test_retry_reference_badge_grows_up_to_3_lines_instead_of_truncating_a_realistic_node_label():
+    """Real, confirmed case from a PDF fixture (`Fig 1: IAM decision flow`):
+    a 2-line growth cap (the earlier fix for the forward-skip badge's own
+    narrow-width truncation) was still not generous enough for a REALISTIC
+    node label - unlike a branch's own short condition word, this badge's
+    text IS the only place the target node's full label appears, so
+    truncating it (confirmed: "\u21ba Retry 1: Identity established" cut
+    down to "Identity…" at a realistic narrow `max_width=186.0`) silently
+    drops which step control actually returns to. Never truncates up to 3
+    lines now."""
+    from app.render.diagram_renderer import _retry_reference_badge
+
+    svg, _pill_w, _pill_h = _retry_reference_badge(
+        100.0, 100.0, 1, "Identity established", theme=TemplateTheme(), max_width=186.0,
+    )
+    assert "\u2026" not in svg
+    assert "Identity" in svg and "established" in svg
 
 
 def test_standard_flowchart_straight_edge_branch_badge_sits_beside_its_own_line_not_the_decision_shapes_width():
@@ -1695,6 +1957,399 @@ def test_flow_chart_tree_style_both_branches_merge_into_one_arrow_at_reconvergen
     assert len(arrow_landings) == 4
 
 
+def test_flow_chart_layout_shape_classifies_by_graph_structure_not_declared_kind_or_order():
+    """Phase 1 of the structure-based layout router (client spec: pick a
+    layout from the graph's own nodes/edges, never from the model's stated
+    kind/style or its declaration order - the same "structure decides"
+    precedent `flow_chart_allow_standard_only`/`flow_chart_requires_tree_
+    style` already proved for style selection). 4 representative shapes,
+    each checked against the real function rather than assumed:
+    - a plain chain -> "vertical_flow"
+    - a decision whose other branch is a short dead end that never
+      rejoins -> "decision_ladder"
+    - a decision whose branches genuinely reconverge on a shared node ->
+      "branch_and_merge"
+    - any graph containing a genuine back/retry edge -> "loop_flow",
+      checked ahead of the other three even though a cycle only forms
+      through one node's extra outgoing edge - the loop check must win
+      regardless of whether a branch is also technically present."""
+    from app.render.diagram_renderer import flow_chart_layout_shape
+
+    chain_nodes = [DiagramNode(id=f"n{i}", label=f"Step {i}") for i in range(4)]
+    chain_edges = [DiagramEdge(source=f"n{i}", target=f"n{i + 1}") for i in range(3)]
+    assert flow_chart_layout_shape(chain_nodes, chain_edges) == "vertical_flow"
+
+    ladder_nodes = [
+        DiagramNode(id="a", label="Check input"),
+        DiagramNode(id="ok", label="Process"),
+        DiagramNode(id="bad", label="Reject and log error"),
+    ]
+    ladder_edges = [
+        DiagramEdge(source="a", target="ok", label="Valid"),
+        DiagramEdge(source="a", target="bad", label="Invalid"),
+    ]
+    assert flow_chart_layout_shape(ladder_nodes, ladder_edges) == "decision_ladder"
+
+    merge_nodes = [
+        DiagramNode(id="a", label="Check input"),
+        DiagramNode(id="ok", label="Process"),
+        DiagramNode(id="bad", label="Reject"),
+        DiagramNode(id="done", label="Done"),
+    ]
+    merge_edges = [
+        DiagramEdge(source="a", target="ok", label="Valid"),
+        DiagramEdge(source="a", target="bad", label="Invalid"),
+        DiagramEdge(source="ok", target="done"),
+        DiagramEdge(source="bad", target="done"),
+    ]
+    assert flow_chart_layout_shape(merge_nodes, merge_edges) == "branch_and_merge"
+
+    loop_nodes = [DiagramNode(id=f"n{i}", label=f"Step {i}") for i in range(4)]
+    loop_edges = [DiagramEdge(source=f"n{i}", target=f"n{i + 1}") for i in range(3)] + [
+        DiagramEdge(source="n3", target="n1", label="retry"),
+    ]
+    assert flow_chart_layout_shape(loop_nodes, loop_edges) == "loop_flow"
+
+
+def test_empty_node_issues_flags_a_flow_chart_node_with_a_blank_label():
+    """Phase 1's QA-gate requirement ("khali node... = 0"). Most flow_chart
+    node shapes are safe already - `_node_block`'s process boxes fall back
+    a blank label to an em dash (`_wrap(node.label, ...) or ["—"]`), so a
+    bare-looking test using only process nodes would never actually
+    exercise this check. The real, confirmed gap is narrower: `_draw_pill`
+    (start/end) and `_draw_diamond` (decision) both feed `node.label`
+    straight into `_fit_boxed_text`, which returns `""` outright for a
+    blank string with NO fallback - a decision diamond with a blank label
+    renders as a shape with zero visible text. A normal, fully-labelled
+    flow_chart must stay clean; the blank-labelled decision node must be
+    flagged."""
+    nodes = [
+        DiagramNode(id="start", label="Receive request", role="start"),
+        DiagramNode(id="check", label="", role="decision"),
+        DiagramNode(id="ok", label="Process request"),
+        DiagramNode(id="bad", label="Reject"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="check"),
+        DiagramEdge(source="check", target="ok", label="Valid"),
+        DiagramEdge(source="check", target="bad", label="Invalid"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", title="Blank decision node probe", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert any(issue.kind == "empty_node" for issue in issues), issues
+
+    clean_nodes = [
+        DiagramNode(id="start", label="Receive request", role="start"),
+        DiagramNode(id="check", label="Valid input?", role="decision"),
+        DiagramNode(id="ok", label="Process request"),
+        DiagramNode(id="bad", label="Reject"),
+    ]
+    clean_spec = DiagramSpec(kind="flow_chart", title="Blank decision node probe", nodes=clean_nodes, edges=edges)
+    clean_svg, _w, _h = render_diagram_svg(clean_spec, TemplateTheme())
+    assert validate_rendered_svg(clean_svg, kind="flow_chart") == []
+
+
+def test_layout_router_v2_off_never_changes_an_existing_flow_charts_rendering():
+    """The router flag (`DiagramSpec.layout_router_v2`, default False) must
+    be a true no-op for every spec that doesn't explicitly opt in - the
+    whole point of gating Phase 1 behind it. Renders the exact same 2-way
+    decision-that-reconverges spec twice, with the flag left at its
+    default both times, and confirms byte-identical SVG output - proves
+    the new `layout_shape` plumbing through `_flow_chart_style` never
+    fires unless a spec asks for it."""
+    nodes = [
+        DiagramNode(id="start", label="Receive request", role="start"),
+        DiagramNode(id="check", label="Valid token?"),
+        DiagramNode(id="ok", label="Process request"),
+        DiagramNode(id="bad", label="Return 401"),
+        DiagramNode(id="done", label="Log and respond", role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="check"),
+        DiagramEdge(source="check", target="ok", label="Valid"),
+        DiagramEdge(source="check", target="bad", label="Invalid"),
+        DiagramEdge(source="ok", target="done"),
+        DiagramEdge(source="bad", target="done"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", title="Request validation", nodes=nodes, edges=edges)
+    svg_a, _, _ = render_diagram_svg(spec, TemplateTheme())
+    svg_b, _, _ = render_diagram_svg(spec, TemplateTheme())
+    # Every render gets its own random marker-id suffix by design (see
+    # render_diagram_svg's own `uuid.uuid4().hex[:8]` comment - avoids
+    # duplicate-id collisions when 2+ diagrams land on the same page) -
+    # never meaningful content, so it's stripped before comparing.
+    strip_marker_suffix = re.compile(rb"diagram-arrow-[0-9a-f]{8}")
+    assert strip_marker_suffix.sub(b"diagram-arrow", svg_a) == strip_marker_suffix.sub(b"diagram-arrow", svg_b)
+
+
+def test_layout_router_v2_forces_tree_style_for_a_reconverging_two_way_decision():
+    """Phase 1: with the router opted in, a 2-way decision whose branches
+    genuinely reconverge (`flow_chart_layout_shape` == "branch_and_merge")
+    must always render via "tree" - its clean trunk/bus/drop merge shape,
+    already fixed/tested this session - rather than today's 50/50 content-
+    hash coin flip between "standard" and "tree" that a plain 2-way
+    decision still gets with the flag off. Probes many titles so some
+    would otherwise have hashed to "standard" with the flag off, then
+    confirms every single one resolves to "tree" with it on."""
+    nodes = [
+        DiagramNode(id="start", label="Receive request", role="start"),
+        DiagramNode(id="check", label="Valid token?"),
+        DiagramNode(id="ok", label="Process request"),
+        DiagramNode(id="bad", label="Return 401"),
+        DiagramNode(id="done", label="Log and respond", role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="check"),
+        DiagramEdge(source="check", target="ok", label="Valid"),
+        DiagramEdge(source="check", target="bad", label="Invalid"),
+        DiagramEdge(source="ok", target="done"),
+        DiagramEdge(source="bad", target="done"),
+    ]
+    seen_without_flag = set()
+    seen_with_flag = set()
+    for i in range(40):
+        title = f"Branch and merge probe {i}"
+        spec_off = DiagramSpec(kind="flow_chart", title=title, nodes=nodes, edges=edges)
+        spec_on = DiagramSpec(
+            kind="flow_chart", title=title, nodes=nodes, edges=edges, layout_router_v2=True,
+        )
+        svg_off, _, _ = render_diagram_svg(spec_off, TemplateTheme())
+        svg_on, _, _ = render_diagram_svg(spec_on, TemplateTheme())
+        assert validate_rendered_svg(svg_off, kind="flow_chart") == []
+        assert validate_rendered_svg(svg_on, kind="flow_chart") == []
+        seen_without_flag.add(_rendered_flow_chart_style(svg_off))
+        seen_with_flag.add(_rendered_flow_chart_style(svg_on))
+    # Confirms the probe itself is meaningful: without the flag, this exact
+    # reconverging spec really does land on BOTH styles across different
+    # titles (today's coin flip) - otherwise "every probe resolved to tree
+    # with the flag on" could just be a coincidence of this one spec.
+    assert seen_without_flag == {"standard", "tree"}
+    assert seen_with_flag == {"tree"}
+
+
+def _rendered_flow_chart_style(svg_bytes: bytes) -> str:
+    """"standard" keeps every node in ONE single column - a decision's two
+    children ("ok"/"bad" in every test using this helper) share the exact
+    same drawn x. "tree" gives each branch its OWN column - genuinely
+    different x's. Distinguishes the two directly from the rendered SVG's
+    own node geometry, rather than re-deriving the style from the spec."""
+    text = svg_bytes.decode("utf-8")
+    ok_cx = _node_center_x(text, "ok")
+    bad_cx = _node_center_x(text, "bad")
+    return "standard" if abs(ok_cx - bad_cx) < 0.5 else "tree"
+
+
+def test_layout_router_v2_keeps_a_non_reconverging_two_way_decision_on_standard_style():
+    """Mirror-image of the test above: a 2-way decision whose alternate
+    branch is a dead end that never rejoins (`flow_chart_layout_shape` ==
+    "decision_ladder") must stay on "standard" with the router on - its
+    existing short side-badge connector already draws exactly a clean
+    "main line stays straight, side result beside it" ladder shape, with
+    no need for a second tree column."""
+    nodes = [
+        DiagramNode(id="start", label="Receive request", role="start"),
+        DiagramNode(id="check", label="Valid token?"),
+        DiagramNode(id="ok", label="Process request"),
+        DiagramNode(id="bad", label="Return 401 unauthorized"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="check"),
+        DiagramEdge(source="check", target="ok", label="Valid"),
+        DiagramEdge(source="check", target="bad", label="Invalid"),
+    ]
+    from app.render.diagram_renderer import flow_chart_layout_shape
+
+    assert flow_chart_layout_shape(nodes, edges) == "decision_ladder"
+    for i in range(40):
+        spec = DiagramSpec(
+            kind="flow_chart", title=f"Ladder probe {i}", nodes=nodes, edges=edges, layout_router_v2=True,
+        )
+        svg_bytes, _, _ = render_diagram_svg(spec, TemplateTheme())
+        assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+        assert _rendered_flow_chart_style(svg_bytes) == "standard"
+
+
+def test_layout_router_v2_renders_a_loop_flow_with_retry_badges_not_crossing_rails():
+    """Phase 1: with the router opted in, a diagram with a genuine back/
+    retry edge (`flow_chart_layout_shape` == "loop_flow") must render via
+    "standard", whose existing `_retry_reference_badge` mechanism (built
+    earlier this session) already draws every back-edge as a short
+    reference pill instead of a long crossing rail - confirmed clean on
+    the same realistic validate/escalate/retry workflow used to build that
+    mechanism in the first place."""
+    nodes = [DiagramNode(id=f"n{i}", label=lbl) for i, lbl in enumerate([
+        "Start", "Validate", "Process", "Review", "Escalate", "Approve", "Archive", "Notify",
+    ])]
+    edges = [
+        DiagramEdge(source="n0", target="n1"),
+        DiagramEdge(source="n1", target="n2"),
+        DiagramEdge(source="n2", target="n3"),
+        DiagramEdge(source="n3", target="n4"),
+        DiagramEdge(source="n4", target="n5"),
+        DiagramEdge(source="n5", target="n6"),
+        DiagramEdge(source="n6", target="n7"),
+        DiagramEdge(source="n4", target="n1", label="retry 1"),
+        DiagramEdge(source="n5", target="n2", label="retry 2"),
+        DiagramEdge(source="n6", target="n3", label="retry 3"),
+    ]
+    spec = DiagramSpec(
+        kind="flow_chart", title="Approval pipeline with loop-backs", nodes=nodes, edges=edges,
+        layout_router_v2=True,
+    )
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    assert "Retry 1: Validate" in text
+    assert "Retry 2: Process" in text
+    assert "Retry 3: Review" in text
+
+
+def _access_request_table_spec() -> DiagramSpec:
+    """The exact 7-step access-request procedure from the client's own
+    reference image (Step/Action/Next table, 10 edges including a genuine
+    retry loop and a shortcut branch) - shared by every `render_as_table`
+    test below."""
+    nodes = [
+        DiagramNode(id="n1", label="Receive request"),
+        DiagramNode(id="n2", label="Check identity"),
+        DiagramNode(id="n3", label="Check policy"),
+        DiagramNode(id="n4", label="Low-risk request?"),
+        DiagramNode(id="n5", label="Manager review"),
+        DiagramNode(id="n6", label="Grant access"),
+        DiagramNode(id="n7", label="Record in audit log"),
+    ]
+    edges = [
+        DiagramEdge(source="n1", target="n2"),
+        DiagramEdge(source="n2", target="n3", label="Valid"),
+        DiagramEdge(source="n2", target="n7", label="Invalid", edge_kind="fail"),
+        DiagramEdge(source="n3", target="n4", label="Allowed"),
+        DiagramEdge(source="n3", target="n7", label="Denied", edge_kind="fail"),
+        DiagramEdge(source="n4", target="n5", label="No"),
+        DiagramEdge(source="n4", target="n6", label="Yes: shortcut", edge_kind="shortcut"),
+        DiagramEdge(source="n5", target="n6", label="Approved"),
+        DiagramEdge(source="n5", target="n2", label="Retry", edge_kind="fail"),
+        DiagramEdge(source="n6", target="n7"),
+    ]
+    return DiagramSpec(
+        kind="flow_chart", title="Access request procedure", nodes=nodes, edges=edges, render_as_table=True,
+    )
+
+
+def test_render_as_table_draws_step_action_next_columns_with_every_edge_as_exactly_one_chip():
+    """The client's own redesigned table spec (pasted reference image,
+    replacing the earlier From/To/Condition draft): "Step" (numbered
+    badge) | "Action" (node label) | "Next" (one chip per outgoing edge,
+    stacked when a node branches). The one property that MUST hold
+    regardless of layout polish: every edge the model connected appears as
+    exactly one chip, nowhere else, nowhere missing, nowhere duplicated -
+    counted directly against the spec's own edge list, not eyeballed."""
+    spec = _access_request_table_spec()
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    assert ">Step<" in text and ">Action<" in text and ">Next<" in text
+    arrow_chip_count = text.count("\u2192 Step ")
+    assert arrow_chip_count == len(spec.edges)
+    # The one node with no outgoing edge at all ("Record in audit log")
+    # gets a single neutral "End" chip instead of an empty cell - never a
+    # dash placeholder, never a blank "Next" column.
+    assert ">End<" in text
+    assert "—" not in text
+
+
+def test_render_as_table_never_shows_a_dash_for_a_genuinely_blank_condition():
+    """The client's explicit correction to the first draft: "Don't show
+    '—' for empty conditions" - a chip for an edge with no label must read
+    as a bare "-> Step N", never "-> Step N · —"."""
+    spec = _access_request_table_spec()
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    # n1 -> n2 and n6 -> n7 both carry no edge label.
+    assert "\u2192 Step 2</tspan>" in text or "\u2192 Step 2<" in text
+    assert "\u00b7 —" not in text
+
+
+def test_render_as_table_colors_chips_from_edge_kind_never_from_label_wording():
+    """The client's explicit requirement: "Take the color from edge data,
+    don't guess it from label words. If unknown, use blue." Two edges with
+    textually similar reject-sounding labels ("Invalid"/"Denied") get RED
+    only because `edge_kind="fail"` says so; an edge with an equally
+    reject-sounding label but NO `edge_kind` set must still default to
+    BLUE - proving the colour comes from the field, not a scan of the
+    label's own wording."""
+    nodes = [
+        DiagramNode(id="a", label="Start"),
+        DiagramNode(id="b", label="Flagged"),
+        DiagramNode(id="c", label="Shortcut target"),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="b", label="Rejected", edge_kind="fail"),
+        DiagramEdge(source="a", target="c", label="Rejected"),  # same wording, no edge_kind
+        DiagramEdge(source="b", target="c", label="Go faster", edge_kind="shortcut"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", title="Edge-kind colour probe", nodes=nodes, edges=edges, render_as_table=True)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    fail_bg, fail_fg = _EDGE_TABLE_CHIP_COLORS["fail"]
+    shortcut_bg, shortcut_fg = _EDGE_TABLE_CHIP_COLORS["shortcut"]
+    default_bg, default_fg = _EDGE_TABLE_CHIP_DEFAULT_COLORS
+    assert f'fill="{fail_fg}"' in text
+    assert f'fill="{shortcut_fg}"' in text
+    assert f'fill="{default_fg}"' in text
+    # The un-annotated "Rejected" chip (a -> c) must use the DEFAULT blue,
+    # not the fail colour its wording alone might suggest.
+    assert text.count(f'fill="{fail_fg}"') == 1  # only the real edge_kind="fail" chip
+    assert text.count(f'fill="{shortcut_fg}"') == 1
+
+
+def test_render_as_table_order_comes_from_graph_structure_not_declaration_order():
+    """Same "node order from edges, never declaration order" rule every
+    other Phase-1 layout in this module already follows - nodes are listed
+    in the spec in a scrambled, non-topological order, but Step numbering
+    must still follow the real graph's own flow (entry point first, its
+    child second...)."""
+    nodes = [
+        DiagramNode(id="mid", label="Validate"),
+        DiagramNode(id="end", label="Finish"),
+        DiagramNode(id="start", label="Begin"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="mid"),
+        DiagramEdge(source="mid", target="end"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", title="Scrambled declaration order", nodes=nodes, edges=edges, render_as_table=True)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    begin_idx = text.index(">Begin<")
+    validate_idx = text.index(">Validate<")
+    finish_idx = text.index(">Finish<")
+    assert begin_idx < validate_idx < finish_idx
+
+
+def test_render_as_table_repeats_the_header_on_a_long_table():
+    """"Break long tables between rows and repeat the header" - a table
+    past `_EDGE_TABLE_ROWS_PER_HEADER` rows must redraw the column headers
+    partway down, not just once at the very top."""
+    nodes = [DiagramNode(id=f"n{i}", label=f"Step {i}") for i in range(20)]
+    edges = [DiagramEdge(source=f"n{i}", target=f"n{i + 1}") for i in range(19)]
+    spec = DiagramSpec(kind="flow_chart", title="Long linear procedure", nodes=nodes, edges=edges, render_as_table=True)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    assert text.count(">Action<") >= 2
+
+
+def test_render_as_table_keeps_every_text_size_at_or_above_the_9pt_floor():
+    """The client's explicit "at least 9pt font on the final page"
+    requirement - this module's own established post-scale convention
+    (LABEL_SIZE's own comment) treats 12px post-scale as the ~9pt floor."""
+    post_scale = CONTENT_WIDTH / CANVAS_WIDTH
+    assert _EDGE_TABLE_HEADER_SIZE * post_scale >= 12.0 - 0.01
+    assert _EDGE_TABLE_ACTION_SIZE * post_scale >= 12.0 - 0.01
+    assert _EDGE_TABLE_CHIP_SIZE * post_scale >= 12.0 - 0.01
+
+
 def test_a_three_way_decision_always_renders_via_tree_style_never_standard():
     """Root-cause regression for a real, confirmed client complaint
     ("bahut saare confusing arrows" - a WhatsApp-pasted example of a
@@ -1775,6 +2430,376 @@ def test_a_three_way_decision_renders_with_no_crossing_and_no_truncated_branch()
     assert "Can't vote yet" in text
     assert "In working years" in text
     assert "Should be retired" in text
+
+
+def _node_center_x(text: str, node_id: str) -> float:
+    """Same lookup convention as `_process_box_rect`/`_decision_diamond_
+    extent` below, but returns the node's own drawn horizontal CENTER -
+    a rect's `x + width/2`, a polygon's `(min(xs) + max(xs)) / 2`, or a
+    circle's own `cx` - whichever shape this node id actually drew."""
+    root = ET.fromstring(text)
+    for group in root.iter():
+        if _local_name(group.tag) != "g" or group.get("data-node-id") != node_id:
+            continue
+        for shape in group.iter():
+            tag = _local_name(shape.tag)
+            cls = (shape.get("class") or "").split()
+            if tag == "rect" and "diagram-box" in cls:
+                return float(shape.get("x")) + float(shape.get("width")) / 2.0
+            if tag == "polygon" and "diagram-box" in cls:
+                xs = [float(pair.split(",")[0]) for pair in shape.get("points").split()]
+                return (max(xs) + min(xs)) / 2.0
+            if tag == "circle" and "diagram-box" in cls:
+                return float(shape.get("cx"))
+    raise AssertionError(f"no diagram-box shape found for node id {node_id!r}")
+
+
+def test_flow_chart_tree_styles_decision_trunk_lands_exactly_on_its_middle_branchs_center():
+    """Real, client-reported bug (Hindi feedback on this exact pasted
+    age-bracket 3-way-branch example): the diamond's own trunk/bus line
+    visibly did NOT line up with its middle branch's own drop-arrow - two
+    independent per-row `x = (canvas_w - row_w) / 2` centering formulas
+    (one for the diamond's own lone row, one for the 3-branch row below
+    it) land on different x values whenever the branches' own box widths
+    differ (real content: different label lengths) - confirmed via direct
+    coordinate inspection of the pre-fix render: diamond cx 449.9 vs. the
+    middle branch's own cx 428.9, a real ~21px gap. Fixed by overriding a
+    lone decision's own drawn cx to the MEDIAN of its same-row-below
+    children's centers once they're positioned - for this odd (3) branch
+    count, the median lands EXACTLY on the middle child's own center
+    (never just "closer"), so the trunk and that branch's drop arrow share
+    one continuous vertical line, matching the user's own complaint that
+    they must read as "properly joined"."""
+    nodes = [
+        DiagramNode(id="age", label="Age bracket?"),
+        DiagramNode(id="minor", label="Can't vote yet"),
+        DiagramNode(id="adult", label="In working years"),
+        DiagramNode(id="senior", label="Should be retired"),
+        DiagramNode(id="done", label="Continue", role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="age", target="minor", label="0 to 17"),
+        DiagramEdge(source="age", target="adult", label="18 to 64"),
+        DiagramEdge(source="age", target="senior", label="65 plus"),
+        DiagramEdge(source="minor", target="done"),
+        DiagramEdge(source="adult", target="done"),
+        DiagramEdge(source="senior", target="done"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", title="Age bracket routing", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    assert _node_center_x(text, "age") == pytest.approx(_node_center_x(text, "adult"), abs=0.1)
+
+
+def test_flow_chart_tree_styles_merge_target_lands_exactly_on_its_middle_sources_center():
+    """Mirror-image bug of the one just above, found while re-checking this
+    exact rendered example against the client's own reference image (Hindi
+    feedback): the 3 branches' own reconvergence point ("Continue") had the
+    SAME row-centering defect, just in the opposite direction - the merge
+    bus spans its 3 real sources' own x's, but the final arrow dropping
+    into "Continue" (and, by extension, the middle branch's own line
+    feeding that bus) used "Continue"'s un-recentred, generic row-midpoint
+    cx, not the bus's own true midpoint. Confirmed via direct coordinate
+    inspection of the pre-fix render: "Continue" sat at cx 449.9, the SAME
+    wrong value the decision's own diamond used before ITS fix - genuinely
+    the identical bug, just facing fan-IN instead of fan-OUT. Fixed via the
+    same median-of-real-neighbours technique, mirrored: a lone convergent
+    target is re-centred on the median of its own real (same-row-above)
+    parents' cx."""
+    nodes = [
+        DiagramNode(id="age", label="Age bracket?"),
+        DiagramNode(id="minor", label="Can't vote yet"),
+        DiagramNode(id="adult", label="In working years"),
+        DiagramNode(id="senior", label="Should be retired"),
+        DiagramNode(id="done", label="Continue", role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="age", target="minor", label="0 to 17"),
+        DiagramEdge(source="age", target="adult", label="18 to 64"),
+        DiagramEdge(source="age", target="senior", label="65 plus"),
+        DiagramEdge(source="minor", target="done"),
+        DiagramEdge(source="adult", target="done"),
+        DiagramEdge(source="senior", target="done"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", title="Age bracket routing", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    # "Continue" is drawn as a pill with no `data-node-id` wrapper (a
+    # separate, unrelated quirk of every start/end role node in this file),
+    # so its own box is found directly by its title instead of
+    # `_node_center_x`'s usual data-node-id lookup.
+    done_box = re.search(r'<title>Continue</title><rect class="diagram-box" x="([\d.]+)"[^>]*? width="([\d.]+)"', text)
+    assert done_box is not None
+    done_cx = float(done_box.group(1)) + float(done_box.group(2)) / 2.0
+    assert done_cx == pytest.approx(_node_center_x(text, "adult"), abs=0.1)
+    assert done_cx == pytest.approx(_node_center_x(text, "age"), abs=0.1)
+
+
+def test_flow_chart_tree_styles_a_lone_start_pill_aligns_straight_onto_its_single_decision_below():
+    """A real, confirmed bug reported directly against this exact rendered
+    example: a plain one-to-one link between two lone, non-branching nodes
+    (the start pill feeding straight into the decision diamond) never goes
+    through either median-override above (both require 2+ children/
+    parents) - each still centres on its own row's independently-computed
+    canvas midpoint, which only coincides when both boxes share the same
+    width. Confirmed via direct coordinate inspection of the pre-fix
+    render: the pill sat at cx 440.0, the diamond (already correctly
+    anchored to ITS OWN 2 children by the fan-out fix) at cx 447.0 - a
+    short, ugly horizontal jog rather than one straight vertical line.
+    Fixed by telescoping that anchor up through any chain of plain
+    single-link lone nodes."""
+    nodes = [
+        DiagramNode(id="start", label="Receive request", role="start"),
+        DiagramNode(id="check", label="Valid token?"),
+        DiagramNode(id="ok", label="Process request"),
+        DiagramNode(id="bad", label="Return 401"),
+        DiagramNode(id="done", label="Log and respond", role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="start", target="check"),
+        DiagramEdge(source="check", target="ok", label="Valid"),
+        DiagramEdge(source="check", target="bad", label="Invalid"),
+        DiagramEdge(source="ok", target="done"),
+        DiagramEdge(source="bad", target="done"),
+    ]
+    spec = DiagramSpec(
+        kind="flow_chart", title="Request validation with shared logging",
+        nodes=nodes, edges=edges, layout_router_v2=True,
+    )
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    # "Receive request" is a pill with no `data-node-id` wrapper, same
+    # quirk as "Continue" above - found directly by its own title instead.
+    start_box = re.search(
+        r'<title>Receive request</title><rect class="diagram-box" x="([\d.]+)"[^>]*? width="([\d.]+)"', text,
+    )
+    assert start_box is not None
+    start_cx = float(start_box.group(1)) + float(start_box.group(2)) / 2.0
+    assert start_cx == pytest.approx(_node_center_x(text, "check"), abs=0.1)
+
+
+def test_flow_chart_tree_styles_decision_trunk_alignment_generalizes_to_an_even_branch_count():
+    """Same fix as the test just above, but for an EVEN branch count (4),
+    where no single middle child exists - the median is the midpoint of
+    the two middle children's own centers instead, confirming the fix
+    generalizes rather than only happening to work for the odd-count
+    reproduction."""
+    nodes = [
+        DiagramNode(id="region", label="Shipping region?"),
+        DiagramNode(id="n1", label="North hub"),
+        DiagramNode(id="n2", label="South hub"),
+        DiagramNode(id="n3", label="East hub"),
+        DiagramNode(id="n4", label="West hub"),
+        DiagramNode(id="done", label="Dispatch", role="end"),
+    ]
+    edges = [
+        DiagramEdge(source="region", target="n1", label="North"),
+        DiagramEdge(source="region", target="n2", label="South"),
+        DiagramEdge(source="region", target="n3", label="East"),
+        DiagramEdge(source="region", target="n4", label="West"),
+        DiagramEdge(source="n1", target="done"),
+        DiagramEdge(source="n2", target="done"),
+        DiagramEdge(source="n3", target="done"),
+        DiagramEdge(source="n4", target="done"),
+    ]
+    spec = DiagramSpec(kind="flow_chart", title="Shipping region routing", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
+    text = svg_bytes.decode("utf-8")
+    mid_lo = min(_node_center_x(text, "n2"), _node_center_x(text, "n3"))
+    mid_hi = max(_node_center_x(text, "n2"), _node_center_x(text, "n3"))
+    decision_cx = _node_center_x(text, "region")
+    assert mid_lo <= decision_cx <= mid_hi
+    assert decision_cx == pytest.approx((mid_lo + mid_hi) / 2, abs=0.1)
+
+
+def test_decision_tree_styles_decision_trunk_lands_exactly_on_its_middle_outcomes_center():
+    """Same duplicated bug and fix as `test_flow_chart_tree_styles_
+    decision_trunk_lands_exactly_on_its_middle_branchs_center` above -
+    confirmed via grep that `_layout_decision_tree` independently
+    duplicates the exact same `x = (canvas_w - row_w) / 2` row-centering
+    pattern as `_layout_flow_chart_tree` (not shared code, a duplicated
+    pattern with a duplicated defect), so it needed the identical median-
+    based override, applied separately here."""
+    nodes = [
+        DiagramNode(id="tier", label="Customer tier?"),
+        DiagramNode(id="basic", label="Standard support queue"),
+        DiagramNode(id="plus", label="Priority support queue"),
+        DiagramNode(id="vip", label="Dedicated account manager"),
+    ]
+    edges = [
+        DiagramEdge(source="tier", target="basic", label="Basic"),
+        DiagramEdge(source="tier", target="plus", label="Plus"),
+        DiagramEdge(source="tier", target="vip", label="VIP"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", title="Customer tier routing", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
+    text = svg_bytes.decode("utf-8")
+    assert _node_center_x(text, "tier") == pytest.approx(_node_center_x(text, "plus"), abs=0.1)
+
+
+def test_decision_tree_styles_merge_target_lands_exactly_on_its_middle_sources_center():
+    """Same duplicated bug/fix as `test_flow_chart_tree_styles_merge_
+    target_lands_exactly_on_its_middle_sources_center` above, but this one
+    was a genuine, previously-UNFIXED gap, not just a duplicated pattern:
+    `_layout_decision_tree` never got the fan-in median-override mirror
+    `_layout_flow_chart_tree` received earlier this session (confirmed via
+    grep: no `parent_xs` loop existed in this function at all) - decision_
+    tree's own cascading shape reconverges just as often, so a lone
+    convergent outcome fed by 2+ decisions had the same un-recentred,
+    generic row-midpoint cx bug as flow_chart's "Continue" node did."""
+    nodes = [
+        DiagramNode(id="risk", label="Risk level?"),
+        DiagramNode(id="low", label="Auto-approve"),
+        DiagramNode(id="med", label="Manager review"),
+        DiagramNode(id="high", label="Escalate to compliance"),
+        DiagramNode(id="done", label="Record decision"),
+    ]
+    edges = [
+        DiagramEdge(source="risk", target="low", label="Low"),
+        DiagramEdge(source="risk", target="med", label="Medium"),
+        DiagramEdge(source="risk", target="high", label="High"),
+        DiagramEdge(source="low", target="done"),
+        DiagramEdge(source="med", target="done"),
+        DiagramEdge(source="high", target="done"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", title="Risk-based approval routing", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
+    text = svg_bytes.decode("utf-8")
+    assert _node_center_x(text, "done") == pytest.approx(_node_center_x(text, "med"), abs=0.1)
+    assert _node_center_x(text, "done") == pytest.approx(_node_center_x(text, "risk"), abs=0.1)
+
+
+def test_decision_tree_styles_a_lone_decision_aligns_straight_onto_its_single_child_below():
+    """Same duplicated bug/fix as `test_flow_chart_tree_styles_a_lone_
+    start_pill_aligns_straight_onto_its_single_decision_below` above: a
+    plain one-to-one link between two lone, non-branching nodes never goes
+    through either median-override, so each still centres on its own
+    row's independently-computed canvas midpoint - which only coincides
+    when both boxes share the same width. A root diagnostic gate feeding a
+    single real decision below it is exactly this shape - deliberately
+    reusing the SAME asymmetric-width 3-way branch as the fan-in test just
+    above (not a symmetric one): a first draft of this test used uniform-
+    width outcomes, under which the branch decision's own median-override
+    happens to land exactly on the shared canvas midpoint too, by sheer
+    symmetry - passing even with this fix's own code removed entirely, a
+    false-confidence trap this file has hit before. Asymmetric widths make
+    the branch decision's own corrected cx genuinely differ from the
+    natural canvas-midpoint position the lone gate above it would
+    otherwise default to, so the test only passes once this fix actually
+    telescopes that correction upward."""
+    nodes = [
+        DiagramNode(id="intake", label="Application received"),
+        DiagramNode(id="risk", label="Risk level?"),
+        DiagramNode(id="low", label="Auto-approve"),
+        DiagramNode(id="med", label="Manager review"),
+        DiagramNode(id="high", label="Escalate to compliance"),
+    ]
+    edges = [
+        DiagramEdge(source="intake", target="risk"),
+        DiagramEdge(source="risk", target="low", label="Low"),
+        DiagramEdge(source="risk", target="med", label="Medium"),
+        DiagramEdge(source="risk", target="high", label="High"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", title="Risk-based approval routing", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
+    text = svg_bytes.decode("utf-8")
+    assert _node_center_x(text, "intake") == pytest.approx(_node_center_x(text, "risk"), abs=0.1)
+
+
+def test_flow_chart_standard_style_retry_loops_land_as_short_reference_badges_not_crossing_rails():
+    """Real, client-reported bug (reference screenshot of a clean Mermaid-
+    style flowchart using short "Retry N: <step>" side badges instead of
+    long loop-back rails): a realistic validate -> escalate -> retry /
+    approve -> retry / archive -> retry workflow, with 3 loop-back edges
+    whose spans PARTIALLY OVERLAP WITHOUT ONE FULLY CONTAINING THE OTHER (a
+    "staircase" of crossing intervals - [1,4], [2,5], [3,6] in edge-index
+    terms), can NOT be drawn crossing-free by any lane-ordering scheme -
+    a mathematically fundamental limit of lane-based routing, confirmed by
+    hand-reverting this fix (restoring plain side-rail routing for these
+    edges) and re-rendering: genuinely produces real edges_cross issues.
+    Fixed by routing every genuine back/loop-back edge as a short,
+    self-contained "Retry N: <target>" reference badge instead of a rail
+    reaching all the way back to the actual target - this sidesteps the
+    unsolvable crossing case entirely rather than attempting ever more
+    elaborate lane routing. A second, deeper bug found while fixing this
+    one: `_linearize_flow_chart_order` (called before this edge detection)
+    was itself scrambling node order for this exact shape, because a node
+    with both a forward edge AND a retry edge (out-degree 2) was treated
+    as a genuine "decision" whose branches get smallest-subtree-first
+    ordering, and a retry edge's already-visited target was wrongly
+    counted as a second "real predecessor" needing join-defer - stalling
+    every retry target's placement until its own (later) retry source was
+    visited too. Fixed at the root by excluding any edge that closes a
+    real cycle from both the branch-ranking and the join-predecessor
+    computation, leaving genuine joins (never part of a cycle)
+    unaffected."""
+    nodes = [DiagramNode(id=f"n{i}", label=lbl) for i, lbl in enumerate([
+        "Start", "Validate", "Process", "Review", "Escalate", "Approve", "Archive", "Notify",
+    ])]
+    edges = [
+        DiagramEdge(source="n0", target="n1"),
+        DiagramEdge(source="n1", target="n2"),
+        DiagramEdge(source="n2", target="n3"),
+        DiagramEdge(source="n3", target="n4"),
+        DiagramEdge(source="n4", target="n5"),
+        DiagramEdge(source="n5", target="n6"),
+        DiagramEdge(source="n6", target="n7"),
+        DiagramEdge(source="n4", target="n1", label="retry 1"),
+        DiagramEdge(source="n5", target="n2", label="retry 2"),
+        DiagramEdge(source="n6", target="n3", label="retry 3"),
+    ]
+    spec = DiagramSpec(
+        kind="flow_chart",
+        title="Approval pipeline with several loop-backs",
+        nodes=nodes,
+        edges=edges,
+        style_override="standard",
+    )
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    issues = validate_rendered_svg(svg_bytes, kind="flow_chart")
+    assert issues == []
+    text = svg_bytes.decode("utf-8")
+    assert "Retry 1: Validate" in text
+    assert "Retry 2: Process" in text
+    assert "Retry 3: Review" in text
+
+
+def test_linearize_flow_chart_order_never_treats_a_retry_edges_target_as_a_join():
+    """Direct unit check for the deeper root cause behind the test just
+    above: a node fed by both a genuine earlier forward edge AND a later
+    retry/back edge must linearize using ONLY its real forward
+    predecessor - the retry edge's own source must never be counted
+    towards it, since that would (and, before this fix, did) defer
+    placing it until a node that is itself placed much later in the walk.
+    Confirmed via the exact order a real 8-node retry-loop chain
+    linearizes to: strictly sequential, n0 through n7, never scrambled by
+    any of the 3 retry edges."""
+    from app.render.diagram_renderer import _linearize_flow_chart_order
+
+    nodes = [DiagramNode(id=f"n{i}", label=lbl) for i, lbl in enumerate([
+        "Start", "Validate", "Process", "Review", "Escalate", "Approve", "Archive", "Notify",
+    ])]
+    edges = [
+        DiagramEdge(source="n0", target="n1"),
+        DiagramEdge(source="n1", target="n2"),
+        DiagramEdge(source="n2", target="n3"),
+        DiagramEdge(source="n3", target="n4"),
+        DiagramEdge(source="n4", target="n5"),
+        DiagramEdge(source="n5", target="n6"),
+        DiagramEdge(source="n6", target="n7"),
+        DiagramEdge(source="n4", target="n1", label="retry 1"),
+        DiagramEdge(source="n5", target="n2", label="retry 2"),
+        DiagramEdge(source="n6", target="n3", label="retry 3"),
+    ]
+    ordered = _linearize_flow_chart_order(nodes, edges)
+    assert [n.id for n in ordered] == [f"n{i}" for i in range(8)]
 
 
 def test_flow_chart_tree_style_a_source_with_a_plain_and_a_converging_child_has_one_trunk():
@@ -2183,6 +3208,41 @@ def test_hierarchy_a_shared_child_with_multiple_parents_never_has_overlapping_la
     edges = [
         DiagramEdge(source="root", target="a"), DiagramEdge(source="root", target="b"),
         DiagramEdge(source="a", target="shared"), DiagramEdge(source="b", target="shared"),
+    ]
+    spec = DiagramSpec(kind="hierarchy", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="hierarchy") == []
+
+
+def test_hierarchy_reorders_siblings_to_avoid_crossing_parent_buses():
+    """A real, confirmed gap this session's own diagram-renderer audit
+    found: unlike flow_chart_tree/decision_tree/architecture_diagram,
+    `_layout_hierarchy` used to keep the model's own AUTHORED sibling
+    order with no notion of which parent each child's own edge actually
+    comes from - a hierarchy with two parents whose own children were
+    authored in an order that interleaves the two groups (Parent A's
+    children on either side of Parent B's) drew both parents' own
+    horizontal bus lines at the SAME y, with overlapping x-ranges -
+    reading as one ambiguous merged line, not two distinct connectors.
+
+    Hand-verified (monkeypatching `_barycenter_order` to a no-op,
+    reproducing the pre-fix behaviour): this exact content rendered with
+    `shared_edge_segment` ("two different edges both run horizontal
+    along 202.0 for 214px") before the barycenter-reordering fix below
+    existed. With it, children are reordered so each parent's own two
+    children sit adjacent to each other, and the two buses no longer
+    overlap at all."""
+    nodes = [
+        DiagramNode(id="a", label="Parent A", level=0),
+        DiagramNode(id="b", label="Parent B", level=0),
+        DiagramNode(id="w", label="Child W", level=1),
+        DiagramNode(id="x", label="Child X", level=1),
+        DiagramNode(id="y", label="Child Y", level=1),
+        DiagramNode(id="z", label="Child Z", level=1),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="x"), DiagramEdge(source="a", target="z"),
+        DiagramEdge(source="b", target="w"), DiagramEdge(source="b", target="y"),
     ]
     spec = DiagramSpec(kind="hierarchy", title="t", nodes=nodes, edges=edges)
     svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
@@ -3833,14 +4893,15 @@ async def test_oversized_flow_chart_consolidation_retry_may_switch_to_phased_pro
 
 async def test_diagram_is_withheld_when_consolidation_retry_still_exceeds_the_cap(service, monkeypatch):
     """Visual-generation policy fix: when even the consolidation retry still
-    exceeds the kind's node cap (`is_usable()` false), the block is withheld
-    - never a silently truncated diagram, and never an unrelated AI
-    illustration. Multi-diagram splitting (see `_linear_chain_split`) now
-    carves out the ONE case this no longer applies to - a PURE, non-
-    branching chain splits into two linked diagrams instead (see
+    exceeds the kind's node cap (`is_usable()` false), the block is never
+    silently truncated and never swapped for an unrelated AI illustration.
+    Multi-diagram splitting (see `_linear_chain_split`) carves out a PURE,
+    non-branching chain, which splits into two linked diagrams instead (see
     test_oversized_pure_chain_diagram_splits_into_two_linked_blocks_instead_
-    of_withholding above) - so this fixture adds one branching edge to stay
-    a genuine, still-withheld case."""
+    of_withholding above) - this fixture's branching edge keeps it out of
+    that path. `_branching_table_fallback` then rescues exactly this case
+    (a genuine branch a position-based split can't touch) with a lossless
+    "Step | Action | Next" table instead of withholding."""
     template = load_template("technical")
     block = _diagram_block()
     original_structured = service.ai.structured
@@ -3861,9 +4922,11 @@ async def test_diagram_is_withheld_when_consolidation_retry_still_exceeds_the_ca
         course_id="course_diagram_still_too_many", block=block, template=template, course_title="Test Course"
     )
 
-    assert ok is True  # handled (withheld), not a failure the caller must fall back from
-    assert block.content.get("path") is None
-    assert block.content.get("omitted_after_qa_failure") is True
+    assert ok is True  # handled (rendered as a table), not a failure the caller must fall back from
+    assert block.content.get("path") is not None
+    assert block.content.get("omitted_after_qa_failure") is False
+    assert block.content["spec"]["render_as_table"] is True
+    assert len(block.content["spec"]["edges"]) == 20  # every edge kept - none dropped
 
 
 # ---------------------------------------------------------------------------
@@ -4021,11 +5084,11 @@ async def test_diagram_with_too_many_edges_gets_a_consolidation_retry(service, m
             return await original_structured(schema=schema, **kwargs)
         calls.append(kwargs.get("user", ""))
         if len(calls) == 1:
-            # 6 nodes -> cap is max(6, round(6*1.5)) == 9; all 15 distinct
+            # 6 nodes -> cap is max(4, round(6*1.2)) == 7; all 15 distinct
             # pairs among 6 nodes is well over (this spec only ever triggers
             # the retry, it's discarded and never rendered/QA'd).
             return _many_edges_spec(6, 20)
-        return _many_edges_spec(6, 8)  # the consolidation retry: within the cap, distinct pairs
+        return _many_edges_spec(6, 6)  # the consolidation retry: within the cap, distinct pairs
 
     monkeypatch.setattr(service.ai, "structured", sequenced_structured)
 
@@ -4045,8 +5108,20 @@ async def test_diagram_with_too_many_edges_gets_a_consolidation_retry(service, m
 
 def test_max_edges_for_scales_with_node_count_for_relationship_heavy_kinds():
     for kind in ("concept_map", "er_diagram", "network_mesh"):
-        assert max_edges_for(kind, 4) == 6  # floor
-        assert max_edges_for(kind, 10) == 15  # round(10 * 1.5)
+        assert max_edges_for(kind, 4) == 5  # round(4 * 1.2), above the floor
+        assert max_edges_for(kind, 2) == 4  # floor
+        assert max_edges_for(kind, 10) == 12  # round(10 * 1.2)
+
+
+def test_max_edges_for_catches_the_real_aws_iam_style_complaint_case():
+    """Real, confirmed client complaint: a 6-node diagram with 8 edges (over
+    half of all 15 possible pairs) rendered as a confusing wall of arrows,
+    yet sailed through the old 1.5x/floor-6 cap (max(6, round(6*1.5)) == 9).
+    The tightened 1.2x/floor-4 cap must actually catch this exact case."""
+    for kind in ("concept_map", "er_diagram", "network_mesh"):
+        cap = max_edges_for(kind, 6)
+        assert cap == 7
+        assert 8 > cap
 
 
 def test_max_edges_for_is_effectively_unbounded_for_other_kinds():
@@ -4582,11 +5657,13 @@ async def test_a_very_long_pure_chain_splits_into_more_than_two_parts(service, m
     assert pending[0]["spec"]["nodes"][-1]["id"] == pending[1]["spec"]["nodes"][0]["id"]
 
 
-async def test_oversized_branching_diagram_still_withholds_rather_than_split(service, monkeypatch):
+async def test_oversized_branching_diagram_renders_as_a_table_rather_than_split(service, monkeypatch):
     """The safety net for when a lossless split ISN'T possible - a
-    genuinely branching oversized diagram must still fall back to today's
-    existing withhold behaviour, never silently drop the branch to force a
-    split through."""
+    genuinely branching oversized diagram must never silently drop the
+    branch to force a position-based split through. `_branching_table_
+    fallback` rescues it as a lossless "Step | Action | Next" table
+    instead of today's withhold, carrying every edge the model
+    connected."""
     template = load_template("technical")
     block = _diagram_block(prompt="A 16-step procedure with a side branch")
     oversized = _pure_chain_flow_chart(16)
@@ -4605,9 +5682,11 @@ async def test_oversized_branching_diagram_still_withholds_rather_than_split(ser
     )
 
     assert ok is True
-    assert block.content.get("omitted_after_qa_failure") is True
-    assert block.content.get("path") is None
+    assert block.content.get("omitted_after_qa_failure") is False
+    assert block.content.get("path") is not None
     assert not block.content.get("pending_diagram_splits")
+    assert block.content["spec"]["render_as_table"] is True
+    assert len(block.content["spec"]["edges"]) == len(oversized.edges)  # every edge kept - none dropped
 
 
 async def test_diagram_consistency_overrides_icon_across_two_blocks_in_the_same_course(service, monkeypatch):
@@ -9351,6 +10430,65 @@ def test_er_diagram_relationship_lands_between_its_two_entities_even_when_listed
     assert places_box[2] <= order_box[0]
 
 
+def test_er_diagram_skip_edge_bows_around_the_entity_sitting_between_its_two_ends():
+    """A real, confirmed bug: `_layout_er`'s edge-drawing loop always drew a
+    plain straight `<line>` with zero clearance checking, no matter how far
+    apart its two entities sat in the chain `_ordered_er_main_nodes` built.
+    A "skip" edge - one connecting two entities that are NOT adjacent in
+    that chain, e.g. a cross-reference from the first entity straight to
+    the last - drew its line right through every entity box physically
+    sitting between them. Fixed by checking the straight line against every
+    other entity's box first (`_segment_clears_boxes`, the same helper
+    `_layout_concept_map` already uses for its own satellite-to-satellite
+    edges) and bowing it into a quadratic curve, verified clear the same
+    way, when it doesn't."""
+    nodes = [
+        DiagramNode(id="a", label="Customer"),
+        DiagramNode(id="b", label="Order"),
+        DiagramNode(id="c", label="Shipment"),
+        DiagramNode(id="d", label="Invoice"),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="b", label="places"),
+        DiagramEdge(source="b", target="c", label="ships as"),
+        DiagramEdge(source="c", target="d", label="billed as"),
+        # the skip edge: Customer is not adjacent to Invoice in the chain -
+        # Order and Shipment both sit physically between them.
+        DiagramEdge(source="a", target="d", label="billed to"),
+    ]
+    spec = DiagramSpec(kind="er_diagram", title="Order lifecycle", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    root = ET.fromstring(svg_bytes)
+
+    def rect_bbox(el: ET.Element) -> tuple[float, float, float, float]:
+        x, y = float(el.get("x")), float(el.get("y"))
+        w, h = float(el.get("width")), float(el.get("height"))
+        return x, y, x + w, y + h
+
+    boxes_by_title = {}
+    for g in root.iter():
+        if g.tag.endswith("g") and "diagram-node" in (g.get("class") or ""):
+            title_el = next((c for c in g if c.tag.endswith("title")), None)
+            rect_el = next((c for c in g if c.tag.endswith("rect")), None)
+            if title_el is not None and rect_el is not None:
+                boxes_by_title[title_el.text] = rect_bbox(rect_el)
+
+    order_box = boxes_by_title["Order"]
+    shipment_box = boxes_by_title["Shipment"]
+    # the skip edge must have been bowed into a curve - a plain straight
+    # line between the first and last entity in this layout is geometrically
+    # guaranteed to cut through both boxes sitting between them.
+    assert "<path" in text and " Q" in text
+    for match in re.finditer(r'<path d="M([-\d.]+),([-\d.]+) Q([-\d.]+),([-\d.]+) ([-\d.]+),([-\d.]+)"', text):
+        x1, y1, cx, cy, x2, y2 = (float(v) for v in match.groups())
+        for box in (order_box, shipment_box):
+            bx1, by1, bx2, by2 = box
+            # a generous sample along the curve's midpoint-ish control
+            # region must clear every box strictly between the endpoints
+            assert not (bx1 - 5 <= cx <= bx2 + 5 and by1 - 5 <= cy <= by2 + 5)
+
+
 # ---------------------------------------------------------------------------
 # swimlane: one column per lane, cross-lane connectors
 # ---------------------------------------------------------------------------
@@ -12293,14 +13431,59 @@ class TestFlowNetworkStyle:
         assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
 
     def test_an_adjacent_row_edge_still_uses_the_plain_curve_not_the_rail(self):
-        """A one-row hop never needs the margin rail at all - confirmed by
-        the canvas staying at its un-widened width (no `rail_margin`
-        reserved), not just by the absence of QA issues."""
+        """A one-row hop never needs any reference-badge margin at all -
+        confirmed by the canvas staying at its un-widened width (no
+        `badge_margin` reserved), not just by the absence of QA issues."""
         nodes = [DiagramNode(id="a", label="A"), DiagramNode(id="b", label="B")]
         edges = [DiagramEdge(source="a", target="b")]
         svg_bytes, w, _h = self._render(nodes, edges)
         assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
         assert w == CANVAS_WIDTH
+
+    def test_a_node_targeted_by_a_badge_only_loop_back_still_gets_a_dead_straight_incoming_line(self):
+        """A real, confirmed bug: `landing_x`'s own convergence-spacing
+        counted EVERY edge landing on a target, including a loop-back or
+        skip-forward edge - even after both stopped drawing any line near
+        their own target at all (see the back_edges/skip_forward_pairs
+        block, now a reference pill beside the SOURCE only). A node fed by
+        one ordinary edge, and ALSO the target of one of these now-line-
+        less edges, still had its one real incoming line needlessly offset
+        off-centre into a visible dog-leg jog, as if 2 lines genuinely
+        converged on it. Confirmed real: monkeypatching the exclusion away
+        (back_edges/skip_forward_pairs no longer skipped in the
+        `landing_count` scan) reproduces the jog on this exact fixture."""
+        nodes = [DiagramNode(id=f"n{i}", label=f"Stage {i}") for i in range(3)]
+        edges = [
+            DiagramEdge(source="n0", target="n1"),
+            DiagramEdge(source="n1", target="n2"),
+            DiagramEdge(source="n2", target="n1"),  # genuine loop-back onto n1
+        ]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        text = svg_bytes.decode("utf-8")
+        match = re.search(r'<path d="M([\d.]+),[\d.]+ L([\d.]+),[\d.]+ L([\d.]+),[\d.]+ L([\d.]+),[\d.]+"', text)
+        assert match is not None
+        xs = [float(g) for g in match.groups()]
+        assert len(set(xs)) == 1, f"n0->n1's own line should stay perfectly vertical, got x values {xs}"
+
+    def test_siblings_reorder_to_avoid_two_parents_crossing_into_each_others_column(self):
+        """The identical crossing-reduction gap `_layout_hierarchy`/
+        `_layout_org_chart`/`_layout_class_diagram` had, ported here: two
+        parents whose own single children were authored in a CROSSED order
+        (each parent's own child sits under the OTHER parent's column)
+        drew both edges' straight orthogonal turn at the exact same
+        mid-row y across the exact same x-range - a full
+        `shared_edge_segment` overlap (confirmed, hand-verified by
+        monkeypatching `_barycenter_order` to a no-op: this exact content
+        renders with that issue before the fix below). With it, each
+        child is reordered under its own real parent's column and the two
+        edges run straight down with no shared segment at all."""
+        nodes = [
+            DiagramNode(id="p1", label="Parent 1"), DiagramNode(id="p2", label="Parent 2"),
+            DiagramNode(id="cy", label="Child Y"), DiagramNode(id="cx", label="Child X"),
+        ]
+        edges = [DiagramEdge(source="p1", target="cx"), DiagramEdge(source="p2", target="cy")]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
 
     def test_several_edges_converging_on_the_same_target_never_land_at_the_identical_point(self):
         nodes = [
@@ -12315,9 +13498,22 @@ class TestFlowNetworkStyle:
         assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
 
     def test_a_skip_edge_and_a_loop_back_coexist_without_crossing_or_colliding(self):
-        """Both special-routing mechanisms (skip-forward and genuine loop-
-        back) share one rail-margin/offset budget - confirmed clean even
-        when both are present in the same diagram."""
+        """A real, confirmed bug this test's own `== []` assertion never
+        actually caught before: `edge_crossing_issues` was not even gated
+        to run for `flow_network` yet, so this docstring's old claim
+        ("confirmed clean") was never genuinely verified. Once the gate
+        was added (see diagram_render_qa.py), this exact fixture failed in
+        every lane/rail scheme tried - a skip-forward and a genuine
+        loop-back routed through the same margin, or through separate
+        left/right margins, still ended up crossing an ordinary sibling's
+        own exit stub or each other's own landing stub in some combination
+        of overlapping rows (confirmed via this function's own git
+        history). Root-cause fixed, not lane-tuned again: reuses
+        `_layout_standard_flowchart`'s own `_retry_reference_badge` fix for
+        the identical shape - neither edge draws a line anywhere near its
+        own target at all, just a short "↺ Retry N: <target>"/
+        "↪ Skip N: <target>" reference pill beside the SOURCE, so there is
+        no long path left for either to cross anything with."""
         nodes = [DiagramNode(id=f"n{i}", label=f"Stage {i}") for i in range(5)]
         edges = [
             DiagramEdge(source="n0", target="n1"),
@@ -12329,6 +13525,15 @@ class TestFlowNetworkStyle:
         ]
         svg_bytes, _w, _h = self._render(nodes, edges)
         assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        text = svg_bytes.decode("utf-8")
+        assert "Skip 1: Stage 3" in text
+        assert "Retry 1: Stage 1" in text
+        # Neither edge draws any long connector toward its own target - the
+        # only lines touching n0/n4 are the short stubs to their own pill.
+        for el in ET.fromstring(svg_bytes).iter():
+            if el.tag.endswith("path") and el.get("d") and "diagram-loopback-arrow" in (el.get("marker-end") or ""):
+                xs = [float(n) for n in re.findall(r"[-\d.]+", el.get("d"))][0::2]
+                assert max(xs) - min(xs) < 120.0
 
     def test_a_self_loop_renders_as_a_small_arc_instead_of_being_silently_dropped(self):
         """Real, confirmed gap: a genuine self-loop (a state transitioning
@@ -15443,6 +16648,14 @@ def test_hourglass_diagram_splits_nodes_into_two_opposing_halves():
 
 
 def test_org_chart_connects_parent_to_child_with_an_orthogonal_path():
+    """Two siblings sharing one parent now draw that parent's own exit
+    stub and merge bus exactly ONCE (1 trunk + 1 bus + one drop per
+    child = 4 paths for 2 children), never one fully independent elbow
+    per edge - the same `_layout_hierarchy` shared-stem fix (see that
+    layout's own docstring), ported here because org_chart had the
+    identical bug: two children's own independent elbows each drew their
+    own copy of the parent's short vertical exit stub, perfectly
+    overlapping along it."""
     theme = load_template("technical").theme
     nodes = [
         DiagramNode(id="lead", label="Project Director", detail="Jane Doe", level=0),
@@ -15459,7 +16672,7 @@ def test_org_chart_connects_parent_to_child_with_an_orthogonal_path():
     cards = [el for el in root.iter() if _local_name(el.tag) == "rect" and "diagram-box" in (el.get("class") or "").split()]
     assert len(cards) == 3
     connectors = [el for el in root.iter() if _local_name(el.tag) == "path"]
-    assert len(connectors) == 2  # one orthogonal connector per parent -> child edge
+    assert len(connectors) == 4  # 1 shared trunk + 1 shared bus + one drop per child
     assert validate_rendered_svg(svg, kind="org_chart") == []
 
 
@@ -15494,6 +16707,64 @@ def test_org_chart_cards_get_a_shadow_and_per_depth_colour_like_every_other_kind
     assert fills == {c for c, _s in _HIERARCHY_LEVEL_COLORS[:3]}
     assert text.count(f'id="{_SHADOW_FILTER_ID}"') == 1
     assert validate_rendered_svg(svg, kind="org_chart") == []
+
+
+def test_org_chart_reorders_siblings_to_avoid_crossing_parent_buses():
+    """The identical gap `_layout_hierarchy` had, ported here: with no
+    sibling reordering, two managers whose own direct reports were
+    authored in an interleaved order drew both managers' own horizontal
+    merge buses at the SAME y with overlapping x-ranges. Hand-verified
+    (monkeypatching `_barycenter_order` to a no-op, reproducing the
+    pre-fix behaviour) that this exact content renders with a
+    `shared_edge_segment` issue before the fix; with it, each manager's
+    own reports sit adjacent to each other and the two buses no longer
+    overlap."""
+    nodes = [
+        DiagramNode(id="a", label="Manager A", level=0),
+        DiagramNode(id="b", label="Manager B", level=0),
+        DiagramNode(id="w", label="Report W", level=1),
+        DiagramNode(id="x", label="Report X", level=1),
+        DiagramNode(id="y", label="Report Y", level=1),
+        DiagramNode(id="z", label="Report Z", level=1),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="x"), DiagramEdge(source="a", target="z"),
+        DiagramEdge(source="b", target="w"), DiagramEdge(source="b", target="y"),
+    ]
+    spec = DiagramSpec(kind="org_chart", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="org_chart") == []
+
+
+def test_org_chart_shrinks_wide_rows_instead_of_growing_the_canvas_unbounded():
+    """The identical unbounded-canvas-width gap `_layout_hierarchy` had,
+    ported here: a row with many siblings used to grow the canvas without
+    limit to fit every sibling at one shared width, eventually scaling
+    down to illegible text on a real page - the client's own "not legible"
+    complaint. A realistic row (6 short department names, the common
+    org-chart shape) must now stay within the normal page width with zero
+    QA issues - a real, confirmed regression this fix's own first attempt
+    hit: naively reusing `_layout_hierarchy`'s word-wrap-oriented per-node
+    width floor under-counted a genuine two-word title ("Engineering
+    Lead") in this kind's own fixed-height, non-wrapping card, truncating
+    it to "Engineering…" even once the row was "wide enough" by that
+    floor's own (wrong) measure."""
+    from app.render.diagram_renderer import CANVAS_WIDTH
+
+    nodes = [DiagramNode(id="lead", label="CEO", level=0)]
+    edges = []
+    for i, label in enumerate(["Sales", "Legal", "HR", "IT", "Finance", "Operations"]):
+        nid = f"n{i}"
+        nodes.append(DiagramNode(id=nid, label=label, detail=f"Director {i}", level=1))
+        edges.append(DiagramEdge(source="lead", target=nid))
+    spec = DiagramSpec(kind="org_chart", title="t", nodes=nodes, edges=edges)
+    svg_bytes, w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert w == CANVAS_WIDTH
+    assert "…" not in text
+    for label in ["Sales", "Legal", "HR", "IT", "Finance", "Operations"]:
+        assert label in text
+    assert validate_rendered_svg(svg_bytes, kind="org_chart") == []
 
 
 # ---------------------------------------------------------------------------
@@ -17772,30 +19043,32 @@ def test_sequence_diagram_scales_actor_spacing_to_clear_the_readability_floor():
     assert validate_rendered_svg(svg_bytes, kind="sequence_diagram") == []
 
 
-def test_sequence_diagram_style_rotation_covers_lifeline_and_narrative_and_is_deterministic():
-    """Diagram-variety fix (same client complaint the flow_chart/smart_art/
-    layered_diagram/chevron_process/staircase_process style rotations
-    already address): a sequence_diagram used to ALWAYS draw as the
-    original UML lifeline style, the only sequence_diagram look in this
-    entire module - two different courses' request/response exchanges
-    always rendered identically. `_sequence_diagram_style` now picks
-    between that and a new "narrative" numbered-card style,
-    deterministically per diagram."""
+def test_sequence_diagram_style_is_chosen_by_density_not_a_content_hash():
+    """Real, confirmed gap: the original style rotation picked "lifeline"
+    vs "narrative" from a sha256 digest of the diagram's own title/node
+    labels - content-unrelated variety, so a genuinely crowded exchange
+    (many actors or a long back-and-forth) could land on "lifeline" (whose
+    columns narrow and whose separate key table below only gets taller)
+    purely by the luck of its title's own hash, while a tiny 2-actor
+    exchange could just as easily land on "narrative" for no reason either.
+    `_sequence_diagram_style` now picks by the diagram's own real
+    structure: a small, simple exchange (few actors, a short back-and-
+    forth) gets the classic "lifeline" look; content dense enough to crowd
+    lifeline's columns (4+ actors) or make its key table a long list
+    (7+ messages) gets "narrative" instead - and, being pure arithmetic on
+    real counts, the same structure always picks the same style."""
     from app.render.diagram_renderer import _sequence_diagram_style
 
-    def key_for(title: str) -> str:
-        labels = ["User", "Agent", "Tool", "LLM"]
-        return title + "|" + "|".join(labels)
-
-    seen_styles = set()
-    for i in range(200):
-        seen_styles.add(_sequence_diagram_style(key_for(f"Sequence probe {i}")))
-    assert seen_styles == {"lifeline", "narrative"}
-
-    k = key_for("Determinism check")
-    first = _sequence_diagram_style(k)
+    assert _sequence_diagram_style(2, 3) == "lifeline"
+    assert _sequence_diagram_style(3, 6) == "lifeline"
+    assert _sequence_diagram_style(4, 2) == "narrative"
+    assert _sequence_diagram_style(2, 7) == "narrative"
+    assert _sequence_diagram_style(5, 10) == "narrative"
+    # Deterministic: the same (actor_count, message_count) always picks
+    # the same style, regardless of the diagram's own title/labels.
     for _ in range(5):
-        assert _sequence_diagram_style(k) == first
+        assert _sequence_diagram_style(2, 3) == "lifeline"
+        assert _sequence_diagram_style(4, 2) == "narrative"
 
 
 def test_sequence_diagram_narrative_style_renders_cleanly_with_consistent_actor_colours():
@@ -17806,17 +19079,6 @@ def test_sequence_diagram_narrative_style_renders_cleanly_with_consistent_actor_
     actor the SAME colour in every FROM/TO pill it appears in - the "who"
     cue lifeline columns gave, carried over without the columns."""
     from app.render.diagram_renderer import _sequence_diagram_style
-
-    def key_for(title: str) -> str:
-        return title + "|" + "|".join(["Client", "Service A", "Service B", "Database"])
-
-    title = None
-    for i in range(300):
-        probe = f"Narrative probe {i}"
-        if _sequence_diagram_style(key_for(probe)) == "narrative":
-            title = probe
-            break
-    assert title is not None
 
     theme = load_template("technical").theme
     nodes = [
@@ -17833,7 +19095,10 @@ def test_sequence_diagram_narrative_style_renders_cleanly_with_consistent_actor_
         DiagramEdge(source="svc_b", target="svc_a", label="Response"),
         DiagramEdge(source="svc_a", target="client", label="Final response"),
     ]
-    spec = DiagramSpec(kind="sequence_diagram", title=title, nodes=nodes, edges=edges)
+    # 4 actors already meets the density threshold on its own (see
+    # `_sequence_diagram_style`'s own docstring) - no probing needed.
+    assert _sequence_diagram_style(len(nodes), len(edges)) == "narrative"
+    spec = DiagramSpec(kind="sequence_diagram", title="Narrative style", nodes=nodes, edges=edges)
     svg_bytes, _w, _h = render_diagram_svg(spec, theme)
     text = svg_bytes.decode("utf-8")
     assert validate_rendered_svg(svg_bytes, kind="sequence_diagram") == []
@@ -17846,7 +19111,7 @@ def test_sequence_diagram_narrative_style_renders_cleanly_with_consistent_actor_
     assert len(set(fills)) == 1
 
 
-def test_sequence_diagram_narrative_connector_line_never_crosses_a_badges_own_number():
+def test_sequence_diagram_narrative_connector_line_never_crosses_a_badges_own_number(monkeypatch):
     """Real, client-reported bug (an actual generated course screenshot): the
     vertical line connecting two consecutive step badges was drawn CENTRE to
     CENTRE, running straight across the full radius of both circles it
@@ -17855,19 +19120,16 @@ def test_sequence_diagram_narrative_connector_line_never_crosses_a_badges_own_nu
     badge was already drawn) painted on top of - and so visibly cut across -
     the previous badge's own number. The fix starts/ends the line at each
     badge's own edge instead of its centre, so it can never overlap either
-    circle's own number regardless of draw order."""
-    from app.render.diagram_renderer import _sequence_diagram_style
+    circle's own number regardless of draw order.
 
-    def key_for(title: str) -> str:
-        return title + "|" + "|".join(["Client", "OIDC IdP", "AWS STS"])
+    This 3-actor/3-message OIDC exchange is genuinely simple - under the
+    real density rule (`_sequence_diagram_style`) it would pick "lifeline",
+    not the narrative style this test is actually about - so the style is
+    forced here rather than padded with fake actors/messages just to clear
+    the threshold."""
+    import app.render.diagram_renderer as diagram_renderer
 
-    title = None
-    for i in range(300):
-        probe = f"Badge line probe {i}"
-        if _sequence_diagram_style(key_for(probe)) == "narrative":
-            title = probe
-            break
-    assert title is not None
+    monkeypatch.setattr(diagram_renderer, "_sequence_diagram_style", lambda *_a, **_k: "narrative")
 
     nodes = [
         DiagramNode(id="client", label="Client"),
@@ -17879,7 +19141,7 @@ def test_sequence_diagram_narrative_connector_line_never_crosses_a_badges_own_nu
         DiagramEdge(source="idp", target="client", label="Return ID token"),
         DiagramEdge(source="client", target="sts", label="Assume role"),
     ]
-    spec = DiagramSpec(kind="sequence_diagram", title=title, nodes=nodes, edges=edges)
+    spec = DiagramSpec(kind="sequence_diagram", title="Badge line check", nodes=nodes, edges=edges)
     svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
     text = svg_bytes.decode("utf-8")
     assert validate_rendered_svg(svg_bytes, kind="sequence_diagram") == []
@@ -17911,25 +19173,22 @@ def test_sequence_diagram_narrative_connector_line_never_crosses_a_badges_own_nu
         )
 
 
-def test_sequence_diagram_narrative_style_ends_with_an_explanatory_key_table():
+def test_sequence_diagram_narrative_style_ends_with_an_explanatory_key_table(monkeypatch):
     """Real, client-reported gap: this style's own `_layout_sequence_
     diagram` lifeline sibling closes with a plain numbered Key table
     summarising every real relationship - this style was collecting the
     exact same entries (`key_entries`) but never actually rendering them,
     leaving the diagram with no scannable, textbook-style summary of the
-    whole exchange underneath it, unlike every other diagram kind."""
-    from app.render.diagram_renderer import _sequence_diagram_style
+    whole exchange underneath it, unlike every other diagram kind.
 
-    def key_for(title: str) -> str:
-        return title + "|" + "|".join(["Client", "OIDC IdP", "AWS STS"])
+    This 3-actor/3-message OIDC exchange is genuinely simple - under the
+    real density rule (`_sequence_diagram_style`) it would pick "lifeline",
+    not the narrative style this test is actually about - so the style is
+    forced here rather than padded with fake actors/messages just to clear
+    the threshold."""
+    import app.render.diagram_renderer as diagram_renderer
 
-    title = None
-    for i in range(300):
-        probe = f"Key table probe {i}"
-        if _sequence_diagram_style(key_for(probe)) == "narrative":
-            title = probe
-            break
-    assert title is not None
+    monkeypatch.setattr(diagram_renderer, "_sequence_diagram_style", lambda *_a, **_k: "narrative")
 
     nodes = [
         DiagramNode(id="client", label="Client"),
@@ -17941,7 +19200,7 @@ def test_sequence_diagram_narrative_style_ends_with_an_explanatory_key_table():
         DiagramEdge(source="idp", target="client", label="Return ID token"),
         DiagramEdge(source="client", target="sts", label="Assume role"),
     ]
-    spec = DiagramSpec(kind="sequence_diagram", title=title, nodes=nodes, edges=edges)
+    spec = DiagramSpec(kind="sequence_diagram", title="Key table check", nodes=nodes, edges=edges)
     svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
     text = svg_bytes.decode("utf-8")
     assert validate_rendered_svg(svg_bytes, kind="sequence_diagram") == []
@@ -18411,6 +19670,56 @@ def test_class_diagram_inheritance_edge_that_skips_an_intervening_row_never_cros
     svg_bytes, _w, _h = render_diagram_svg(spec, load_template("technical").theme)
     issues = validate_rendered_svg(svg_bytes, kind="class_diagram")
     assert issues == []
+
+
+def test_class_diagram_reorders_siblings_to_avoid_crossing_inheritance_curves():
+    """The identical crossing-reduction gap `_layout_hierarchy`/`_layout_
+    org_chart` had, ported here: two base classes whose own subclasses
+    were authored in an order that interleaves the two groups drew their
+    adjacent-row inheritance curves visibly crossing each other.
+    `edge_crossing_issues` is deliberately gated off this kind (a class_
+    diagram's OTHER relationship edges can legitimately cross), so this
+    is confirmed by directly sampling the two bezier curves' own points
+    for a real geometric intersection (hand-verified: 3 genuine crossing
+    points before the barycenter-reordering fix below, 0 after)."""
+    nodes = [
+        DiagramNode(id="a", label="Base A", level=0),
+        DiagramNode(id="b", label="Base B", level=0),
+        DiagramNode(id="w", label="Sub W", level=1),
+        DiagramNode(id="x", label="Sub X", level=1),
+        DiagramNode(id="y", label="Sub Y", level=1),
+        DiagramNode(id="z", label="Sub Z", level=1),
+    ]
+    edges = [
+        DiagramEdge(source="x", target="a", label="extends:"),
+        DiagramEdge(source="z", target="a", label="extends:"),
+        DiagramEdge(source="w", target="b", label="extends:"),
+        DiagramEdge(source="y", target="b", label="extends:"),
+    ]
+    spec = DiagramSpec(kind="class_diagram", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, load_template("technical").theme)
+    text = svg_bytes.decode("utf-8")
+    import re as _re
+    from app.services.diagram_render_qa import _walk_path
+
+    paths = _re.findall(r'<path d="([^"]+)"[^>]*marker-end="url\(#class-hollow-tri[^"]*\)"', text)
+    assert len(paths) == 4
+    polylines = [_walk_path(p) for p in paths]
+
+    def _segs_intersect(p0, p1, q0, q1):
+        def ccw(a, b, c):
+            return (c[1] - a[1]) * (b[0] - a[0]) > (b[1] - a[1]) * (c[0] - a[0])
+        return ccw(p0, q0, q1) != ccw(p1, q0, q1) and ccw(p0, p1, q0) != ccw(p0, p1, q1)
+
+    crossings = 0
+    for i in range(len(polylines)):
+        for j in range(i + 1, len(polylines)):
+            for a0, a1 in zip(polylines[i], polylines[i][1:]):
+                for b0, b1 in zip(polylines[j], polylines[j][1:]):
+                    if _segs_intersect(a0, a1, b0, b1):
+                        crossings += 1
+    assert crossings == 0
+    assert validate_rendered_svg(svg_bytes, kind="class_diagram") == []
 
 
 def test_class_diagram_sibling_with_many_classes_wraps_into_several_visual_rows():
