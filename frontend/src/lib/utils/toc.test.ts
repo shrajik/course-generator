@@ -17,9 +17,11 @@ import {
   moveWithinParent,
   pruneBeyondDepth,
   removeAtPath,
+  resolveImproveTocBase,
   setAtPath,
+  toTocItems,
 } from "./toc.ts";
-import type { TocSection } from "../types/course.ts";
+import type { ImproveTocResponse, TocItem, TocSection } from "../types/course.ts";
 
 function tree(): TocSection[] {
   return [
@@ -166,4 +168,40 @@ test("flattenDescendantTitles on an empty tree", () => {
 
 test("countAllNodes counts every node at every depth", () => {
   assert.equal(countAllNodes(tree()), 6); // A, A.1, A.1.1, A.2, B, B.1
+});
+
+function improveResponse(suggestedToc: TocItem[]): ImproveTocResponse {
+  return {
+    suggested_toc: suggestedToc,
+    changes: [],
+    reasoning: "",
+    missing_concepts: [],
+    duplicate_topics: [],
+  };
+}
+
+test("toTocItems fills in missing sections/notes defensively", () => {
+  const raw = [{ title: "Chapter" } as TocItem];
+  assert.deepEqual(toTocItems(raw), [{ title: "Chapter", sections: [], notes: "" }]);
+});
+
+test("resolveImproveTocBase uses the original TOC when there is no suggestion yet", () => {
+  const original: TocItem[] = [{ title: "Original chapter", sections: [], notes: "" }];
+  assert.deepEqual(resolveImproveTocBase(original, null), original);
+});
+
+test("resolveImproveTocBase builds on the prior suggestion, not the original, once one exists", () => {
+  // Client bug this guards against: "Regenerate with this" (typing a
+  // follow-up instruction after already seeing a suggestion) always re-sent
+  // the pre-AI original as the base to improve, silently discarding
+  // whatever the first pass had already proposed - see this function's own
+  // docstring for the full trace.
+  const original: TocItem[] = [{ title: "Original chapter", sections: [], notes: "" }];
+  const suggested: TocItem[] = [
+    { title: "Original chapter", sections: [], notes: "" },
+    { title: "AI-proposed new chapter", sections: [], notes: "" },
+  ];
+  const result = resolveImproveTocBase(original, improveResponse(suggested));
+  assert.deepEqual(result, suggested);
+  assert.notDeepEqual(result, original);
 });

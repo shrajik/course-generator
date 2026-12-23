@@ -5,6 +5,8 @@ progression, not a list of disconnected chapters.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from app.agents.prompts import TOC_SYSTEM, toc_user
@@ -50,6 +52,38 @@ def test_toc_system_teaches_the_apps_own_page_hour_formula():
     assert "x 3" in TOC_SYSTEM or "* 3" in TOC_SYSTEM
     assert "pages / 15" in lowered or "pages/15" in lowered
     assert "overriding that count" in lowered
+
+
+def test_toc_system_lets_an_explicit_add_chapter_request_override_the_target_count():
+    """Client bug: asked (via the "Improve with AI" instruction box) to add
+    a specific new chapter on a course whose TARGET CHAPTER COUNT was fixed
+    at 1, the AI silently declined - `suggested_toc` came back identical to
+    the input, `reasoning` only discussed unrelated quality fixes, and the
+    requested chapter never appeared. The prompt gave an explicit override
+    for a stated page/duration target (`test_toc_system_teaches_the_apps_
+    own_page_hour_formula` above) but never said an explicit add/split
+    request wins the same way - the model reasonably treated the numeric
+    TARGET CHAPTER COUNT as a hard ceiling instead. This closes that gap."""
+    # Collapsed to single spaces - this rule's own source wraps across
+    # several short lines for readability (same as the rest of this prompt),
+    # which would otherwise break a literal multi-word substring check on
+    # whichever word lands right at a wrap.
+    collapsed = re.sub(r"\s+", " ", TOC_SYSTEM.lower())
+    assert "overrides a target chapter count" in collapsed
+    assert "add what was asked for even if it changes the total count" in collapsed
+
+
+def test_toc_system_never_lets_connectivity_excuse_refusing_an_explicit_request():
+    """Same client bug, second half: the AI's own `reasoning` explicitly
+    invoked the "no unrelated, disconnected topic" connectivity rule as its
+    justification for adding nothing - a rule meant to stop the AI
+    inventing unprompted tangents on its own, never a reason to refuse
+    something the USER REQUEST explicitly asked for. The prompt must say so
+    plainly, and must tell the AI to integrate the request (give it a place
+    in the sequence, add bridging context) rather than drop it."""
+    collapsed = re.sub(r"\s+", " ", TOC_SYSTEM.lower())
+    assert "never a reason to refuse something the user request explicitly asked for" in collapsed
+    assert "bridging" in collapsed
 
 
 def test_chapter_count_is_rejected_outside_the_sane_range():

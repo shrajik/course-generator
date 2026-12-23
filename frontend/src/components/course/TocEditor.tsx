@@ -18,7 +18,9 @@ import {
   maxSectionDepth,
   moveWithinParent,
   removeAtPath,
+  resolveImproveTocBase,
   setAtPath,
+  toTocItems,
   validateTocStructure,
 } from "@/lib/utils/toc";
 
@@ -144,11 +146,16 @@ export function TocEditor() {
     setDialogOpen(true);
     setImproving(true);
     setImproveError(null);
+    // See resolveImproveTocBase's own docstring: a prior suggestion, once
+    // one exists, is the base this regenerate call refines - never the
+    // pre-AI original - or a follow-up instruction silently loses whatever
+    // the first pass already proposed.
+    const baseToc = resolveImproveTocBase(toc, suggestion);
     setSuggestion(null);
     try {
       const response = await improveToc({
         course_title: draft.courseTitle,
-        toc,
+        toc: baseToc,
         audience: draft.targetAudience,
         template: draft.template,
         dos: draft.dos,
@@ -169,11 +176,7 @@ export function TocEditor() {
 
   const applySuggestion = () => {
     if (!suggestion) return;
-    const nextToc = suggestion.suggested_toc.map((item) => ({
-      title: item.title,
-      sections: item.sections ?? [],
-      notes: item.notes ?? "",
-    }));
+    const nextToc = toTocItems(suggestion.suggested_toc);
     // The backend already guarantees suggested_toc has no duplicate/blank
     // titles or over-deep nesting (ImproveTocResponse's own validator) -
     // this re-check is defense-in-depth on the exact object about to be

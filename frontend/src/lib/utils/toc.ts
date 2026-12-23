@@ -11,7 +11,7 @@
  * it always has.
  */
 
-import type { TocItem, TocSection } from "@/lib/types/course";
+import type { ImproveTocResponse, TocItem, TocSection } from "@/lib/types/course";
 
 /** How deep a TOC may nest below the chapter - 2 for 3-Level (Section,
  * Subsection), 3 for 4-Level (+ Topic). Mirrors MAX_TOC_DEPTH - 2 in
@@ -184,4 +184,37 @@ export function validateTocStructure(toc: TocItem[]): string[] {
     walkSectionProblems(chapter.sections, problems);
   }
   return problems;
+}
+
+/** Normalizes one `ImproveTocResponse.suggested_toc` entry into a plain
+ * `TocItem` - defensive against `sections`/`notes` coming back missing even
+ * though the type claims they're required (an API response boundary, not
+ * really enforced at runtime). */
+export function toTocItems(items: TocItem[]): TocItem[] {
+  return items.map((item) => ({
+    title: item.title,
+    sections: item.sections ?? [],
+    notes: item.notes ?? "",
+  }));
+}
+
+/** Client bug: "Regenerate with this" (typing a follow-up instruction after
+ * already seeing a suggestion) always re-sent the ORIGINAL, unmodified TOC
+ * as the "current table of contents" to improve - discarding whatever the
+ * prior round had already proposed instead of building on it. A user who
+ * saw real improvements suggested, then typed a further instruction (e.g.
+ * "also add a CI/CD chapter") and regenerated, lost those improvements
+ * entirely: the AI reviewed the untouched original from scratch again and
+ * could independently reach a different, sometimes near-identical-to-
+ * original conclusion, making it look like NEITHER the earlier suggestions
+ * NOR the new instruction took effect. Once a suggestion already exists, it
+ * is the base being refined, not the pre-AI original - the same "keep
+ * building on the latest draft" behavior a multi-turn chat about one
+ * evolving document would have, instead of silently restarting from
+ * scratch on every regenerate. */
+export function resolveImproveTocBase(
+  currentToc: TocItem[],
+  suggestion: ImproveTocResponse | null,
+): TocItem[] {
+  return suggestion ? toTocItems(suggestion.suggested_toc) : currentToc;
 }

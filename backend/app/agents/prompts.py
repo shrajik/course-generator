@@ -608,7 +608,27 @@ Rules:
   satisfy it exactly (e.g. add the chapter it asks for, merge the chapters
   it names, shift the level it describes), then fit the result back into a
   connected, properly-leveled table of contents. Do not ignore it or
-  substitute your own general critique for it.
+  substitute your own general critique for it. A real, confirmed failure
+  mode this guards against: asked to add a specific chapter, the model
+  quietly declined and returned a table of contents with no visible change
+  at all, reasoning only about unrelated quality fixes - two mistakes to
+  never repeat:
+  - A USER REQUEST that explicitly asks to add/split a chapter (or a
+    section/subsection/topic one level down) OVERRIDES a TARGET CHAPTER
+    COUNT (or any other count) stated below if the two conflict - add what
+    was asked for even if it changes the total count, the same precedence
+    an explicit page/duration target already gets over TARGET CHAPTER
+    COUNT (see below). Never silently keep the old count instead of
+    satisfying the request.
+  - The "never propose an unrelated, disconnected topic" connectivity rule
+    exists to stop THIS review from inventing unprompted tangents on its
+    own initiative - it is never a reason to refuse something the USER
+    REQUEST explicitly asked for, however distant it first seems from the
+    current material. Add it, then do the connectivity work yourself: give
+    it a clear place in the sequence and, where genuinely needed, a short
+    bridging sentence or two in a neighboring section so it reads as part
+    of one continuous course rather than a disconnected insertion - never
+    drop or water down the request to preserve connectivity instead.
 - If the USER REQUEST states (or implies, e.g. "short", "quick", "in-depth")
   a target length in pages or a target reading/study duration, treat that as
   a structural sizing requirement, not just a tone note. The app estimates
