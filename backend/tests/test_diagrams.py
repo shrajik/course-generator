@@ -9,6 +9,7 @@ from xml.sax.saxutils import escape
 
 import pytest
 
+import app.render.diagram_renderer as diagram_renderer_module
 import app.services.mock_ai as mock_ai_module
 from app.agents.writer import WriterAgent
 from app.core.errors import AIServiceError
@@ -8635,6 +8636,82 @@ def test_concept_map_without_relationships_is_not_usable():
     assert DiagramSpec(
         kind="concept_map", nodes=three_bare_nodes, edges=[DiagramEdge(source="a", target="b")]
     ).is_usable()
+
+
+def test_concept_map_satellite_order_minimizes_satellite_to_satellite_crossings():
+    """Root-cause fix for a real, confirmed gap (Part 4 of the diagram-
+    audit plan): `_layout_concept_wheel`'s satellite-to-satellite bows
+    only ever checked they cleared every NODE's circle, never each
+    OTHER - two relationships that each individually cleared every
+    circle could still cross each other in open space once their
+    satellites happened to land on opposite sides of the ring by input
+    order alone. `_concept_map_satellite_order` closes this by
+    reordering satellites BEFORE ring angles are assigned, scoring a
+    candidate order purely from which pairs of ring positions interleave
+    (two chords on a circle cross iff their endpoints do) - tested here
+    directly against that crossing-count math, rather than through a
+    full SVG render, since a sufficiently dense/verbose concept_map can
+    trip several OTHER, pre-existing, unrelated render bugs (confirmed
+    by hand: `_curve_clears_nodes`'s own bulge-widening search still
+    degrades to a node-clipping curve for some wheels, independent of
+    satellite order) that would make a full-render assertion flaky for
+    reasons that have nothing to do with this fix."""
+    from app.render.diagram_renderer import _concept_map_satellite_order
+
+    satellites = [DiagramNode(id=x, label=x) for x in ("a", "b", "c", "d", "e", "f")]
+    # a-d and b-e: with the plain input order (a,b,c,d,e,f at ring
+    # positions 0-5), these two chords interleave (b's position 1 falls
+    # strictly between a's 0 and d's 3, while e's 4 does not) - a
+    # genuine, confirmed crossing for this exact pair.
+    edges = [DiagramEdge(source="a", target="d"), DiagramEdge(source="b", target="e")]
+
+    def _crossings(order: list[DiagramNode]) -> int:
+        pos = {n.id: i for i, n in enumerate(order)}
+        pairs = [(pos[e.source], pos[e.target]) for e in edges]
+        total = 0
+        for i in range(len(pairs)):
+            a1, a2 = sorted(pairs[i])
+            for j in range(i + 1, len(pairs)):
+                b1, b2 = sorted(pairs[j])
+                if (a1 < b1 < a2) != (a1 < b2 < a2):
+                    total += 1
+        return total
+
+    assert _crossings(satellites) == 1, "this fixture's own input order must genuinely cross for this test to prove anything"
+    reordered = _concept_map_satellite_order(satellites, edges)
+    assert sorted(n.id for n in reordered) == sorted(n.id for n in satellites), "reordering must never drop or duplicate a satellite"
+    assert _crossings(reordered) == 0, "the reorder must actually eliminate this fixture's own genuine crossing"
+
+
+def test_concept_map_renders_cleanly_with_crossing_minimized_satellite_order():
+    """End-to-end wiring check for the fix above: a real concept_map spec
+    whose satellites have a genuine satellite-to-satellite relationship
+    renders with zero render-QA issues through the real pipeline
+    (`DiagramSpec` -> `render_diagram_svg` -> `validate_rendered_svg`),
+    confirming `_concept_map_satellite_order` is actually wired into
+    `_layout_concept_wheel`'s own satellite list, not just correct in
+    isolation."""
+    nodes = [
+        DiagramNode(id="sys", label="System"),
+        DiagramNode(id="a", label="Alpha"),
+        DiagramNode(id="b", label="Beta"),
+        DiagramNode(id="c", label="Gamma"),
+        DiagramNode(id="d", label="Delta"),
+        DiagramNode(id="e", label="Epsilon"),
+    ]
+    edges = [
+        DiagramEdge(source="sys", target="a", label="has"),
+        DiagramEdge(source="sys", target="b", label="has"),
+        DiagramEdge(source="sys", target="c", label="has"),
+        DiagramEdge(source="sys", target="d", label="has"),
+        DiagramEdge(source="sys", target="e", label="has"),
+        DiagramEdge(source="a", target="c", label="feeds"),
+        DiagramEdge(source="b", target="e", label="feeds"),
+    ]
+    spec = DiagramSpec(kind="concept_map", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    issues = validate_rendered_svg(svg_bytes, kind="concept_map")
+    assert not issues, issues
 
 
 # ---------------------------------------------------------------------------

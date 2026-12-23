@@ -776,13 +776,18 @@ _MIN_CROSSINGS_TO_FLAG = 2
 # a real, actionable layout defect (the same reasoning `edge_crosses_node`
 # already uses for every kind), not content forcing an unavoidable one -
 # so a retry has a genuine chance of actually fixing it, unlike a kind
-# whose own order is never reduced for crossings at all (concept_map,
-# er_diagram, class_diagram), where retrying the same way would just as
-# likely reproduce the same crossing.
+# whose own order is never reduced for crossings at all (er_diagram,
+# class_diagram), where retrying the same way would just as likely
+# reproduce the same crossing. concept_map joined this tuple once its
+# own satellite order started going through the same kind of bounded
+# crossing-reduction search (`_concept_map_satellite_order`, Part 4 of
+# the diagram-audit plan) - a different model phrasing of the same
+# relationships on retry has a genuine chance of landing on an order
+# this search didn't reach from the original one.
 CROSSING_MINIMIZED_KINDS = (
     "flow_chart", "process", "decision_tree", "fishbone",
     "data_flow_diagram", "org_chart", "hierarchy", "flow_network",
-    "network_mesh",
+    "network_mesh", "concept_map",
 )
 
 
@@ -864,17 +869,23 @@ def _segment_intersection_point(
     return x1 + t * (x2 - x1), y1 + t * (y2 - y1)
 
 
-def diagonal_edge_crossing_issues(root: ET.Element) -> list[RenderQAIssue]:
+def diagonal_edge_crossing_issues(root: ET.Element, *, min_crossings: int = 1) -> list[RenderQAIssue]:
     """Two DIFFERENT edges' own straight segments crossing each other at a
-    genuine interior point - for a kind (currently only network_mesh)
-    whose own layout deliberately guarantees a crossing-free arrangement
-    BEFORE a diagram ever reaches this check (`_reduce_mesh_crossings`'s
-    exhaustive ring-order search, app.render.diagram_renderer, falls
-    through to a lossless table instead whenever no crossing-free order
-    exists) - so, unlike `edge_crossing_issues` above, any crossing found
-    here is a genuine renderer defect, never a structurally-necessary
-    consequence of real content, and is always flagged (no
-    `_MIN_CROSSINGS_TO_FLAG` floor the way that check has).
+    genuine interior point - for the ring-shaped kinds whose own layout
+    reduces or outright guarantees a crossing-free arrangement, rather
+    than drawing content's own implied order verbatim. network_mesh
+    deliberately GUARANTEES one (its own node-clearance-and-crossing
+    check on a force-directed layout falls through to a lossless table
+    instead whenever no crossing-free arrangement exists,
+    app.render.diagram_renderer) - called with the default, unconditional
+    `min_crossings=1` there, since any crossing found is a genuine
+    renderer defect, never a structurally-necessary consequence of real
+    content. concept_map only ever REDUCES one (`_concept_map_satellite_
+    order`'s own bounded local search, same module) - called with
+    `edge_crossing_issues`'s own `_MIN_CROSSINGS_TO_FLAG` floor there
+    instead, the same "a COUNT problem, not a zero-tolerance one" floor
+    that check already uses for content that can still genuinely force a
+    few.
 
     `edge_crossing_issues` only ever detects an orthogonal (horizontal-
     vs-vertical) crossing, since every DAG/tree kind it covers only ever
@@ -901,7 +912,7 @@ def diagonal_edge_crossing_issues(root: ET.Element) -> list[RenderQAIssue]:
                         "edges_cross",
                         f"edge {i} crosses edge {j} at ({point[0]:.1f}, {point[1]:.1f})",
                     ))
-    return issues
+    return issues if len(issues) >= min_crossings else []
 
 
 # Complexity safeguard, not a crossing check: `_layout_standard_flowchart`'s
@@ -1480,11 +1491,23 @@ def validate_rendered_svg(svg_bytes: bytes, *, kind: str = "") -> list[RenderQAI
         # (or falls through to a table instead) BEFORE this ever runs - a
         # STRONGER guarantee than the barycenter-ordered kinds above (those
         # only reduce crossings; this one verifies zero or falls back) -
-        # see `diagonal_edge_crossing_issues`' own docstring for why it
+        # see `diagonal_edge_crossing_issues`'s own docstring for why it
         # needs its own, non-orthogonal check rather than reusing
         # `edge_crossing_issues` above, which is structurally blind to
-        # diagonal ring chords.
+        # diagonal ring chords. concept_map only ever REDUCES crossings
+        # (`_concept_map_satellite_order`, app.render.diagram_renderer -
+        # Part 4 of the diagram-audit plan), the same weaker guarantee
+        # the barycenter-ordered kinds above have, so it gets the same
+        # `_MIN_CROSSINGS_TO_FLAG` floor those get via `edge_crossing_
+        # issues`, not network_mesh's unconditional one. er_diagram is
+        # deliberately NOT included: its own layout never reorders for
+        # crossings at all, so one there can still be a structurally-
+        # necessary consequence of real content.
         *(diagonal_edge_crossing_issues(root) if kind == "network_mesh" else []),
+        *(
+            diagonal_edge_crossing_issues(root, min_crossings=_MIN_CROSSINGS_TO_FLAG)
+            if kind == "concept_map" else []
+        ),
         # Only `_layout_standard_flowchart` (flow_chart/process) ever
         # writes the `data-side-rail-count` marker this reads - see
         # `excessive_side_rail_issues`' own docstring - so gating here is

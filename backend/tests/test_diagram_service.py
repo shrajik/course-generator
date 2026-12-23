@@ -642,22 +642,26 @@ async def test_case7b_edges_cross_withholds_for_a_crossing_minimized_kind(monkey
 
 
 async def test_case7c_edges_cross_stays_cosmetic_for_a_non_crossing_minimized_kind(monkeypatch):
-    """The other half of Phase C item 2's condition: concept_map's own node
+    """The other half of Phase C item 2's condition: er_diagram's own node
     order never runs through any crossing-reduction pass (see
-    `CROSSING_MINIMIZED_KINDS`'s own comment), so a crossing there can be an
-    unavoidable consequence of the real content - `edges_cross` must stay
-    the existing, unchanged "ship anyway, flagged" cosmetic treatment,
-    exactly as it already was for every kind before this change."""
+    `CROSSING_MINIMIZED_KINDS`'s own comment - concept_map moved INTO that
+    set once `_concept_map_satellite_order` gave it a genuine crossing-
+    reduction pass of its own, so er_diagram, whose chain layout never
+    reorders for crossings, is this test's kind now), so a crossing there
+    can be an unavoidable consequence of the real content - `edges_cross`
+    must stay the existing, unchanged "ship anyway, flagged" cosmetic
+    treatment, exactly as it already was for every kind before this
+    change."""
 
-    def _concept_map_builder(user: str) -> dict:
+    def _er_diagram_builder(user: str) -> dict:
         return {
-            "kind": "concept_map",
+            "kind": "er_diagram",
             "title": "Simple",
-            "nodes": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
-            "edges": [{"source": "a", "target": "b", "label": "relates to"}],
+            "nodes": [{"id": "a", "label": "Orders"}, {"id": "b", "label": "Customers"}],
+            "edges": [{"source": "a", "target": "b", "label": "placed by"}],
         }
 
-    monkeypatch.setitem(mock_ai_module._BUILDERS, "DiagramSpec", _concept_map_builder)
+    monkeypatch.setitem(mock_ai_module._BUILDERS, "DiagramSpec", _er_diagram_builder)
     monkeypatch.setattr(
         diagram_service_module, "validate_rendered_svg",
         lambda svg, kind: [RenderQAIssue("edges_cross", "two edges cross in open space")],
@@ -665,7 +669,7 @@ async def test_case7c_edges_cross_stays_cosmetic_for_a_non_crossing_minimized_ki
 
     settings = get_settings()
     svc = DiagramService(ai=MockAIClient(settings), settings=settings)
-    block = _diagram_block(purpose="A simple relationship", diagram_kind="concept_map")
+    block = _diagram_block(purpose="A simple relationship", diagram_kind="er_diagram")
     template = load_template("technical")
 
     ok = await svc.generate_for_block(

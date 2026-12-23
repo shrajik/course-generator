@@ -6424,6 +6424,82 @@ def _shorten_to_circle_edge(
     return start, end
 
 
+def _concept_map_satellite_order(
+    satellites: list[DiagramNode], edges: list[DiagramEdge],
+) -> list[DiagramNode]:
+    """Reorders `satellites` around the ring to minimize how many
+    satellite-to-satellite relationship edges cross each other once
+    placed at equally-spaced ring angles in this order. A real, confirmed
+    gap this closes (Part 4 of the diagram-audit plan): satellites used
+    to sit in whatever order the model happened to list them in, so two
+    satellites that relate to EACH OTHER but landed on opposite sides of
+    the ring forced their own connector to bow across most of the
+    diagram - often crossing an unrelated relationship doing the same
+    thing, since neither `_layout_concept_wheel` nor the dead box version
+    it was adapted from ever checked a bowed curve against any OTHER
+    curve, only against node circles/boxes and already-placed labels.
+    Spokes to the focal node never cross anything regardless of order
+    (every one is a radius from the same shared centre) - only
+    satellite-to-satellite edges matter here. Scores a candidate order
+    purely from ring POSITION (two chords on a circle cross iff their
+    endpoints interleave around it - no coordinates needed yet, since
+    every satellite sits at the same radius), then runs a bounded
+    pairwise local search (try a swap, keep it only if it reduces the
+    total crossing count, same bounded-descent principle `_barycenter_
+    order` already uses for row ordering) - deterministic, and cheap at
+    the small satellite counts this kind's own complexity cap already
+    allows. A reduced (not necessarily zero) crossing count is then a
+    genuinely actionable signal for `diagonal_edge_crossing_issues`
+    (app.services.diagram_render_qa, gated to this kind with the same
+    thresholded floor `edge_crossing_issues` itself uses) to flag, and
+    for `CROSSING_MINIMIZED_KINDS` (same module) to promote toward a
+    retry - a retry now has a genuine chance of fixing it, since a
+    different model phrasing of the same relationships can land on a
+    genuinely crossing-free order this search didn't reach from the
+    original one."""
+    n = len(satellites)
+    if n < 4:
+        return satellites  # fewer than 4 points on a ring can never have a chord crossing at all
+    index_of = {sat.id: i for i, sat in enumerate(satellites) if sat.id}
+    sat_pairs = [
+        (index_of[e.source], index_of[e.target])
+        for e in edges
+        if e.source in index_of and e.target in index_of and index_of[e.source] != index_of[e.target]
+    ]
+    if not sat_pairs:
+        return satellites
+
+    def _crossings(order: list[int]) -> int:
+        pos = {node_index: slot for slot, node_index in enumerate(order)}
+        total = 0
+        for i in range(len(sat_pairs)):
+            a1, a2 = sorted((pos[sat_pairs[i][0]], pos[sat_pairs[i][1]]))
+            for j in range(i + 1, len(sat_pairs)):
+                b1, b2 = sorted((pos[sat_pairs[j][0]], pos[sat_pairs[j][1]]))
+                if (a1 < b1 < a2) != (a1 < b2 < a2):
+                    total += 1
+        return total
+
+    order = list(range(n))
+    best = _crossings(order)
+    for _ in range(6):
+        if best == 0:
+            break
+        improved = False
+        for i in range(n):
+            for j in range(i + 1, n):
+                order[i], order[j] = order[j], order[i]
+                candidate = _crossings(order)
+                if candidate < best:
+                    best = candidate
+                    improved = True
+                else:
+                    order[i], order[j] = order[j], order[i]
+        if not improved:
+            break
+    return [satellites[i] for i in order]
+
+
 def _layout_concept_wheel(
     nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
 ) -> tuple[list[str], float, float]:
@@ -6499,7 +6575,7 @@ def _layout_concept_wheel(
     if not nodes:
         return [], CANVAS_WIDTH, 0.0
     focal = _focal_node(nodes, edges)
-    satellites = [n for n in nodes if n is not focal]
+    satellites = _concept_map_satellite_order([n for n in nodes if n is not focal], edges)
     count = max(len(satellites), 1)
 
     sat_radius, focal_radius = 60.0, 76.0
@@ -6884,7 +6960,26 @@ def _layout_concept_wheel(
             collision check above is) against every OTHER node's real
             position/radius - the two nodes this edge actually connects
             are deliberately excluded, since the curve legitimately touches
-            both of those at its own ends."""
+            both of those at its own ends - but ONLY near each end (t < 0.08
+            for `skip_ids[0]`'s own node, t > 0.92 for `skip_ids[1]`'s own
+            node), not for the curve's entire length. Root-cause fix (Part
+            4 of the diagram-audit plan): a large enough bulge/angle jitter
+            can swing the control point so far that the quadratic doubles
+            back and re-enters its OWN start or end node's circle well
+            before reaching the opposite side - a real, confirmed case
+            (`_concept_map_satellite_order` landing two satellites at a
+            combination the unordered input never produced, where every
+            tried bulge for one edge failed to clear an UNRELATED node, so
+            the scoring above picked the one tried attempt that genuinely
+            avoided every other node - at the cost of a wild enough bulge
+            to loop back into its own start circle instead, something this
+            check's blanket `skip_ids` exclusion could never catch, by
+            construction, before this fix). Excluding only the immediate
+            vicinity of each true touch point keeps the legitimate,
+            intentional contact at the very ends allowed, while still
+            catching a mid-curve re-entry into the same circle as a real
+            clip - a sane bulge's distance from its own endpoint's centre
+            only ever grows past that point, never loops back near it."""
             # Sampled far more densely than the original 7 fixed points - a
             # real, confirmed gap: the final deterministic render-QA check
             # (`edge_crosses_node` in app.services.diagram_render_qa)
@@ -6901,7 +6996,9 @@ def _layout_concept_wheel(
                 x = mt * mt * p0[0] + 2 * mt * t * ctrl[0] + t * t * p2[0]
                 y = mt * mt * p0[1] + 2 * mt * t * ctrl[1] + t * t * p2[1]
                 for node_id, (nx, ny, nr) in positions.items():
-                    if node_id in skip_ids:
+                    if node_id == skip_ids[0] and t < 0.08:
+                        continue
+                    if node_id == skip_ids[1] and t > 0.92:
                         continue
                     if math.hypot(x - nx, y - ny) < nr + 6.0:
                         return False
@@ -7045,6 +7142,30 @@ def _layout_concept_wheel(
                 # labels, started overlapping a node once its own labels
                 # legitimately grew to 3 real lines).
                 _ANGLE_JITTERS = (0.0, 10.0, -10.0, 18.0, -18.0, 26.0, -26.0)
+                # Root-cause fix (Part 4 of the diagram-audit plan, surfaced
+                # by `_concept_map_satellite_order` landing two satellites
+                # at a ring-position combination the previous, unordered
+                # input never produced): this loop used to just `break` on
+                # the first fully-clean attempt and otherwise fall through
+                # to whatever the LAST (attempt=15, by construction the
+                # single LARGEST bulge/angle jitter tried) left `ctrl`/`mid`
+                # set to - never scored against any attempt tried earlier.
+                # Confirmed by direct trace: a topology with no fully-clean
+                # bulge at any angle can still have attempt 0 or 1 sit much
+                # CLOSER to clean than attempt 15's deliberately maximal
+                # bulge, which can swing `ctrl` far outside the canvas
+                # entirely and curve the edge straight back through an
+                # uninvolved node on its way - exactly the shape of a real
+                # `edge_crosses_node` finding this produced. Every attempt
+                # is now scored (a node-clip weighted far above a label
+                # collision or an off-canvas label, the same relative
+                # priority `_label_overlap_depth`'s own scoring already
+                # uses for spoke labels above) and the best-scoring one
+                # actually tried is kept - the same "keep the best result
+                # actually tried, not just whichever ran last" contract
+                # `best_overlap`/`best_state` already use for this
+                # function's own outer retry.
+                best_bulge_ctrl, best_bulge_mid, best_bulge_score = None, None, float("inf")
                 for attempt in range(16):
                     bulge = base_bulge + attempt * 42.0
                     this_theta = theta + math.radians(_ANGLE_JITTERS[attempt % len(_ANGLE_JITTERS)])
@@ -7066,20 +7187,27 @@ def _layout_concept_wheel(
                     in_canvas = (
                         mid[0] - label_half_w >= MARGIN and mid[0] + label_half_w <= canvas_w - MARGIN
                     )
-                    if (
-                        in_canvas
-                        and _curve_clears_nodes(start, ctrl, end, skip_ids=(edge.source, edge.target))
-                        and not _label_collides(mid, label_half_w, label_half_h)
-                        and _label_clears_circles(
-                            mid, edge.label, CONCEPT_MAP_LABEL_MAX_WIDTH,
-                            max_lines=CONCEPT_MAP_EDGE_LABEL_MAX_LINES, allow_shrink=True,
-                        )
-                    ):
+                    clears_nodes = _curve_clears_nodes(start, ctrl, end, skip_ids=(edge.source, edge.target))
+                    clears_labels = not _label_collides(mid, label_half_w, label_half_h)
+                    clears_node_labels = _label_clears_circles(
+                        mid, edge.label, CONCEPT_MAP_LABEL_MAX_WIDTH,
+                        max_lines=CONCEPT_MAP_EDGE_LABEL_MAX_LINES, allow_shrink=True,
+                    )
+                    score = (
+                        (0.0 if clears_nodes else 1e6)
+                        + (0.0 if clears_labels else 1e3)
+                        + (0.0 if clears_node_labels else 1e3)
+                        + (0.0 if in_canvas else 1e2)
+                    )
+                    if score < best_bulge_score:
+                        best_bulge_score, best_bulge_ctrl, best_bulge_mid = score, ctrl, mid
+                    if score <= 0.0:
                         break
-                # Final safety net: even the LAST (best-effort) attempt
-                # above must never place the label fully off-canvas - an
-                # unusual topology with no clean bulge at all still clamps
-                # back onto the canvas rather than clipping the word.
+                ctrl, mid = best_bulge_ctrl, best_bulge_mid
+                # Final safety net: even the best-scoring attempt above
+                # must never place the label fully off-canvas - an unusual
+                # topology with no clean bulge at all still clamps back
+                # onto the canvas rather than clipping the word.
                 mid = (
                     min(max(mid[0], MARGIN + label_half_w), canvas_w - MARGIN - label_half_w),
                     mid[1],
