@@ -758,6 +758,27 @@ _SPLITTABLE_LIST_KEYS: dict[BlockType, str] = {
     # repeating on the continuation fragment, the same contract every
     # other entry in this table already gets for its own title/heading.
     BlockType.QUIZ: "questions",
+    # Root-cause fix for a real, confirmed bug (reported as "page 2 of the
+    # exported PDF is completely blank"): EXERCISE/CHALLENGE/TABLE were
+    # never in this table, so a long exercise or a many-row table that
+    # alone exceeded a page's height hit `flow_blocks`'s own "Fresh page,
+    # unsplittable and taller than a page" fallback - the same mechanism
+    # the QUIZ fix above already documents, just never extended to these
+    # kinds. `paginate_for_print` can only repair that for a CODE_CELL
+    # (`split_code_cell`), so the grown page's own trailing sliver spilled
+    # past the next `.page` div's own CSS height, landing on its own
+    # near/fully-blank physical PDF sheet while the footer - anchored to
+    # the GROWN page's bottom, not the sheet's - rode along onto the
+    # fragment after it. EXERCISE/CHALLENGE split on "steps" - their
+    # largest, most variable field by far - with `_split_list`'s own
+    # special-case below moving `instructions`/`hints`/`expected_outcome`
+    # to whichever fragment they logically belong on. TABLE splits on
+    # "rows" - the header (`columns`) is untouched content, so it
+    # naturally repeats on a continuation fragment, exactly as a reader
+    # expects a table's header to carry over a page break.
+    BlockType.EXERCISE: "steps",
+    BlockType.CHALLENGE: "steps",
+    BlockType.TABLE: "rows",
 }
 
 MIN_FRAGMENT_HEIGHT = 70.0
@@ -790,11 +811,43 @@ def split_block(block: Block, available: float) -> tuple[Block, Block] | None:
     if t is BlockType.CODE:
         return _split_lines(block, content.get("code", ""), available, key="code")
 
+    # Root-cause fix for the same "page 2 of the exported PDF is completely
+    # blank" bug the EXERCISE/CHALLENGE/TABLE entries in
+    # `_SPLITTABLE_LIST_KEYS` above fix: CALLOUT/TIP/WARNING/STORY/QUOTE's
+    # bulk is a single `text` string (see their own `estimate_height`
+    # branches), not a list, so they can't go through `_split_list` at all -
+    # they were simply never splittable, same unsplittable-and-taller-than-
+    # a-page fallback as before.
+    if t in (BlockType.CALLOUT, BlockType.TIP, BlockType.WARNING, BlockType.STORY, BlockType.QUOTE):
+        return _split_prose_block(block, available)
+
     list_key = _SPLITTABLE_LIST_KEYS.get(t)
     if list_key:
         return _split_list(block, list_key, available)
 
     return None
+
+
+def _split_prose_block(block: Block, available: float) -> tuple[Block, Block] | None:
+    """Splits CALLOUT/TIP/WARNING/STORY/QUOTE exactly like a PARAGRAPH - same
+    sentence-then-word fallback as `_split_text`, which this reuses as-is.
+    `title` (CALLOUT/TIP/WARNING/STORY) is a prefix: shown once, on the first
+    fragment only, cleared from the tail - the same "don't repeat a label
+    the reader already saw" contract `_split_list` already gives its own
+    kinds' `title`/`intro`. A trailing field that logically comes AFTER the
+    text (STORY's `takeaway`, QUOTE's `attribution`) is the exact mirror:
+    held off the head (which hasn't reached it yet) and kept only on the
+    tail, the final fragment."""
+    result = _split_text(block, block.content.get("text", ""), available, key="text")
+    if result is None:
+        return None
+    head, tail = result
+    if block.type in (BlockType.CALLOUT, BlockType.TIP, BlockType.WARNING, BlockType.STORY):
+        tail.content["title"] = ""
+    trailing_key = {BlockType.STORY: "takeaway", BlockType.QUOTE: "attribution"}.get(block.type)
+    if trailing_key:
+        head.content[trailing_key] = ""
+    return head, tail
 
 
 def _fits(block: Block, available: float) -> bool:
@@ -869,6 +922,21 @@ def _split_list(block: Block, key: str, available: float) -> tuple[Block, Block]
                 # numbers (`cell_line_offset`) - course.html.j2 adds this to
                 # `loop.index` when rendering.
                 tail_content["question_offset"] = int(block.content.get("question_offset") or 0) + cut
+            if key == "steps":
+                # `instructions` sets up the exercise before step 1 - shown
+                # only on the first fragment, never repeated (same "title"/
+                # "intro" contract above). `hints`/`expected_outcome` come
+                # AFTER the steps are done - held off the head (which
+                # hasn't reached them yet) and kept only on the tail, the
+                # exact mirror of `instructions`.
+                tail_content["instructions"] = ""
+                head.content["hints"] = []
+                head.content["expected_outcome"] = ""
+            if key == "rows":
+                # A table's caption describes the whole table once, not
+                # each page fragment of it - same "don't repeat a label
+                # the reader already saw" contract as "title" above.
+                tail_content["caption"] = ""
             return head, _clone(block, tail_content, continued=True)
     return None
 

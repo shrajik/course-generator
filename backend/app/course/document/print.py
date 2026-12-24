@@ -89,10 +89,27 @@ def paginate_for_print(document: CourseDocument, template: CourseTemplate) -> Co
             page.size.height,
         )
         for blocks in laid_out:
+            resized = _page_size_for(blocks, sheet)
+            if resized.height > sheet.height + _TOLERANCE:
+                # Visibility backstop for the same bug class `layout.py`'s
+                # `_SPLITTABLE_LIST_KEYS` now covers for every known block
+                # type: if some OTHER, still-unsplittable block (a future
+                # kind, or a single list item too tall on its own) makes it
+                # here anyway, this page will still render past the sheet
+                # and produce the exact "near/fully-blank physical PDF
+                # page, footer riding onto the fragment after it" symptom -
+                # logged loudly rather than shipped silently, so it surfaces
+                # in production logs instead of only in a client's PDF.
+                log.warning(
+                    "PRINT_REPAGINATION_STILL_OVERSIZED page=%s height=%s sheet_height=%s",
+                    page.page_number,
+                    resized.height,
+                    sheet.height,
+                )
             pages.append(
                 page.model_copy(
                     update={
-                        "size": _page_size_for(blocks, sheet),
+                        "size": resized,
                         "blocks": blocks,
                     }
                 )

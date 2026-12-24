@@ -1432,8 +1432,9 @@ How to produce blocks:
   * `diagram_kind: flow_network` for a process/data flow that genuinely
     BRANCHES, MERGES, or LOOPS BACK - not a single-file chain
     (`data_flow_diagram`/`flow_chart`/`process`), not naturally grouped
-    into roles/actors (`swimlane`, restricted - never choose it), and not
-    an ecosystem with no natural top-to-bottom order and no central hub
+    into roles/actors (use `swimlane` instead for that - one lane per
+    role/actor/system), and not an ecosystem with no natural top-to-bottom
+    order and no central hub
     (`radial_flow`, also restricted - never choose it; use `flow_network`
     here too if the real directed connections matter, or `smart_art` if
     they don't) - e.g. a request that fans out to several services and a
@@ -1709,8 +1710,8 @@ How to produce blocks:
   tell which one was B, the surface normal, or the sign convention).
 - Set `diagram_kind` whenever you can tell which shape fits (flow_chart,
   process, cycle, concept_map, hierarchy, comparison, smart_art,
-  data_flow_diagram, er_diagram, sequence_diagram (NEVER swimlane,
-  radial_flow or radial_mindmap, all three restricted - see DIAGRAM_
+  data_flow_diagram, er_diagram, sequence_diagram, swimlane (NEVER
+  radial_flow or radial_mindmap, both restricted - see DIAGRAM_
   SYSTEM's own reasoning), pyramid, funnel, honeycomb,
   puzzle_pieces, gears_process, matrix, venn,
   chevron_process, timeline, staircase_process, balance_comparison,
@@ -2448,9 +2449,11 @@ Rules:
   concept_map for an abstract structure's components and how they relate,
   hierarchy, comparison, smart_art, data_flow_diagram for a system/pipeline
   walkthrough needing distinct external-caller/data-store shapes, er_diagram
-  for a genuine multi-table database schema, sequence_diagram for a process
-  where which role/actor/system does each step is itself part of the point -
-  NEVER swimlane, which is restricted; see DIAGRAM_SYSTEM's own reasoning) -
+  for a genuine multi-table database schema, sequence_diagram for a
+  request/response exchange between a few named actors where the order of
+  messages is itself part of the point, or swimlane when a longer process
+  genuinely crosses roles/actors/systems and WHO does each step matters
+  (one lane per role) -
   never diagram the course/lesson itself, only the subject matter. Leave `kind`
   as "illustration" (the default) for a photographic/artistic scene - this
   includes a coordinate-axis graph or curve (a supply-and-demand curve, a

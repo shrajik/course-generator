@@ -93,9 +93,18 @@ class Settings(BaseSettings):
     fallback_model: str = "gpt-5"
     image_model: str = "gpt-image-1"
     image_size: str = "1024x1024"
-    #  Diagrams ask for *structure* (nodes/edges), not pixels, so a cheaper
-    #  reasoning-tier model is enough - the same tier as the planner/reviewer.
-    diagram_model: str = "gpt-5-mini"
+    #  Upgraded from "gpt-5-mini" to the same full tier `writer_model`/
+    #  `editor_model` already use: diagram generation returns *structure*
+    #  (nodes/edges/kind), not pixels, but getting that structure right -
+    #  the correct kind, a clean edge count, content that survives this
+    #  module's own extensive QA/consolidation retries on the first try -
+    #  is itself a real reasoning task, and `diagram_service.py`'s own size
+    #  (hundreds of lines of retry/guardrail logic for exactly these
+    #  mistakes) is evidence the mini tier was making them often enough to
+    #  need code-side compensation. Confirmed via a direct side-by-side
+    #  generation on the same complex prompt (see the project's own compare
+    #  script/output) before switching the default.
+    diagram_model: str = "gpt-5"
 
     # --- image provider ------------------------------------------------------
     #  Migrated from "openai" to "azure" (default, as of this setting):

@@ -214,6 +214,153 @@ def test_an_oversized_quiz_no_longer_grows_a_page_past_sheet_height():
     assert total_questions == 30
 
 
+def test_callout_blocks_split_and_keep_the_title_only_on_the_first_fragment():
+    """Root-cause fix for a real, confirmed bug (reported as "page 2 of the
+    exported PDF is completely blank"): CALLOUT/TIP/WARNING/STORY/QUOTE's
+    whole content is a single `text` string (see their own `estimate_height`
+    branches), not a list, so `_SPLITTABLE_LIST_KEYS` could never cover them
+    - they were simply unsplittable, hitting `flow_blocks`'s own "Fresh
+    page, unsplittable and taller than a page" fallback exactly like QUIZ
+    used to before its own fix above."""
+    text = "This is a placeholder sentence inside a long callout block. " * 60
+    block = Block(
+        type=BlockType.CALLOUT,
+        content={"title": "On the job", "text": text},
+        style=BlockStyle(font_size=15, padding=18),
+    )
+    result = split_block(block, 400)
+    assert result is not None
+    head, tail = result
+    assert head.content["title"] == "On the job"
+    # The continuation fragment never repeats the callout's own title -
+    # same contract every other splittable kind already gets.
+    assert tail.content["title"] == ""
+    assert len((head.content["text"] + " " + tail.content["text"]).split()) == len(text.split())
+    assert estimate_height(head) <= 400
+
+
+def test_an_oversized_callout_no_longer_grows_a_page_past_sheet_height():
+    """End-to-end regression guard mirroring the quiz one above: a callout
+    this long used to leave ONE page taller than CONTENT_HEIGHT; it must
+    now split across ordinary, correctly-sized pages instead."""
+    text = "This is a placeholder sentence inside a long callout block. " * 150
+    block = Block(
+        type=BlockType.CALLOUT,
+        content={"title": "On the job", "text": text},
+        style=BlockStyle(font_size=15, padding=18),
+    )
+    pages = flow_blocks([block])
+    assert len(pages) > 1
+    for page in pages:
+        last = page[-1]
+        assert last.layout.y + last.layout.height <= PAGE_MARGIN_TOP + CONTENT_HEIGHT + NEAR_FIT_TOLERANCE + 1
+
+
+def test_quote_blocks_hold_the_attribution_off_the_head_fragment():
+    """QUOTE's `attribution` comes logically AFTER the quoted text - it must
+    never show up on the head fragment (which hasn't "reached" it yet),
+    only once, on the tail."""
+    text = "A short memorable line worth repeating in full. " * 60
+    block = Block(
+        type=BlockType.QUOTE,
+        content={"text": text, "attribution": "— Someone Notable"},
+        style=BlockStyle(font_size=15, padding=18),
+    )
+    result = split_block(block, 400)
+    assert result is not None
+    head, tail = result
+    assert head.content["attribution"] == ""
+    assert tail.content["attribution"] == "— Someone Notable"
+
+
+def _exercise_steps(n: int) -> list[str]:
+    return [f"Step {i}: do a reasonably long and specific thing here." for i in range(n)]
+
+
+def test_exercise_blocks_split_on_steps_and_move_hints_to_the_last_fragment():
+    """Root-cause fix for the same blank-page bug: an EXERCISE/CHALLENGE's
+    `steps` list is by far its most variable field, but `instructions` sets
+    the exercise up BEFORE step 1 (shown once, on the first fragment only)
+    and `hints`/`expected_outcome` only make sense AFTER every step is read
+    (held off the head, shown once, on the final fragment) - the exact
+    mirror of `instructions`, same "don't show it before its place" rule
+    QUOTE's `attribution` gets above."""
+    block = Block(
+        type=BlockType.EXERCISE,
+        content={
+            "title": "Try it yourself",
+            "instructions": "Read this carefully before starting. " * 20,
+            "steps": _exercise_steps(40),
+            "hints": ["Remember this important hint."],
+            "expected_outcome": "A working result that passes validation.",
+        },
+        style=BlockStyle(font_size=15, padding=18),
+    )
+    result = split_block(block, 600)
+    assert result is not None
+    head, tail = result
+    assert len(head.content["steps"]) + len(tail.content["steps"]) == 40
+    assert head.content["steps"][0] == _exercise_steps(40)[0]
+    assert tail.content["steps"][-1] == _exercise_steps(40)[-1]
+    assert tail.content["instructions"] == ""
+    assert head.content["hints"] == []
+    assert head.content["expected_outcome"] == ""
+    assert tail.content["hints"] == ["Remember this important hint."]
+    assert tail.content["expected_outcome"] == "A working result that passes validation."
+    assert estimate_height(head) <= 600
+
+
+def test_an_oversized_exercise_no_longer_grows_a_page_past_sheet_height():
+    """End-to-end regression guard: the real, confirmed case this session's
+    bug report traced back to - a long EXERCISE block, not a quiz."""
+    block = Block(
+        type=BlockType.EXERCISE,
+        content={
+            "title": "Try it yourself",
+            "instructions": "Read this carefully before starting. " * 20,
+            "steps": _exercise_steps(60),
+            "hints": ["Remember this important hint.", "And this one too."],
+            "expected_outcome": "A working result that passes validation.",
+        },
+        style=BlockStyle(font_size=15, padding=18),
+    )
+    pages = flow_blocks([block])
+    assert len(pages) > 1
+    for page in pages:
+        last = page[-1]
+        assert last.layout.y + last.layout.height <= PAGE_MARGIN_TOP + CONTENT_HEIGHT + NEAR_FIT_TOLERANCE + 1
+    total_steps = sum(
+        len(b.content.get("steps") or []) for page in pages for b in page if b.type is BlockType.EXERCISE
+    )
+    assert total_steps == 60
+
+
+def test_table_blocks_split_on_rows_and_the_caption_stays_on_the_first_fragment():
+    """TABLE's `rows` splits like any other list; the header (`columns`) is
+    untouched content so it naturally repeats on the continuation fragment
+    (a reader expects a table's header to carry over a page break) - the
+    `caption`, by contrast, describes the whole table once and must not
+    repeat, same contract as every other kind's own `title`."""
+    block = Block(
+        type=BlockType.TABLE,
+        content={
+            "caption": "Table 1: a long reference table",
+            "columns": ["Term", "Definition"],
+            "rows": [{"cells": [f"term_{i}", f"a reasonably long definition for term {i}"]} for i in range(40)],
+        },
+        style=BlockStyle(font_size=15, padding=18),
+    )
+    result = split_block(block, 400)
+    assert result is not None
+    head, tail = result
+    assert len(head.content["rows"]) + len(tail.content["rows"]) == 40
+    assert head.content["caption"] == "Table 1: a long reference table"
+    assert tail.content["caption"] == ""
+    assert head.content["columns"] == ["Term", "Definition"]
+    assert tail.content["columns"] == ["Term", "Definition"]
+    assert estimate_height(head) <= 400
+
+
 def test_headings_are_not_orphaned_at_the_page_bottom():
     blocks = [_paragraph(45) for _ in range(9)]
     blocks.append(Block(type=BlockType.HEADING, content={"text": "New Section"}))

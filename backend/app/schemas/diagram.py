@@ -683,6 +683,27 @@ def max_nodes_for(kind: str) -> int:
         # 14 matches `bowtie_diagram`'s own "more nodes, still readable"
         # precedent above, well past the generic default of 9.
         return 14
+    if kind == "flow_network":
+        # Real, confirmed gap: with no entry here, this kind fell through
+        # to the generic default of 9 below - but `flow_network` exists
+        # specifically to replace `swimlane` for content a simple sequence
+        # can't express (genuine branching, multi-parent convergence,
+        # skip-ahead, loop-back - see this kind's own prompt section), so
+        # it routinely NEEDS more nodes than a plain sequential chain to
+        # say anything real: a realistic CI/CD release pipeline or a
+        # zero-trust access flow with several converging revocation
+        # triggers both confirmed at 13-14 nodes on a genuine, otherwise
+        # clean generation - the 9-node cap forced BOTH into a needless
+        # consolidation retry purely on count, independent of model
+        # quality. 16, not just the generic SEQUENTIAL_KINDS ceiling of
+        # 14 - a branching/converging DAG's own layered-row layout stays
+        # legible past a plain chain's own "wall of boxes" complaint
+        # (`flow_chart`/`process`'s own tighter cap just above exists for
+        # exactly that complaint, which doesn't apply here: several
+        # nodes share a row instead of stacking one long single-file
+        # column), so a little more headroom than a pure sequence is
+        # safe.
+        return 16
     if kind in ("flow_chart", "process", "data_flow_diagram"):
         # A real, confirmed complaint ("itne bde flow chart ache ni lgte" -
         # a flowchart this big doesn't look good): the generic SEQUENTIAL_
@@ -857,6 +878,21 @@ class DiagramNode(BaseModel):
     #   abstract class - its own name is drawn in italics (the real UML
     #   convention for an abstract class/method). "" (default) = an
     #   ordinary concrete class.
+    # swimlane: "exit" = a negative/rejecting terminal outcome (e.g. "Deny",
+    #   "Access denied", "Request failed") - drawn as a red pill, and NEVER
+    #   placed at its own natural grid row: every edge that targets it gets
+    #   its own small duplicate copy of this node, drawn beside its own
+    #   source (same row, one short horizontal connector), so a result
+    #   several different steps can independently reach never collapses
+    #   multiple incoming rails onto one shared box. "pass" = a positive/
+    #   successful terminal outcome (e.g. "Allow", "Approved") - drawn as a
+    #   green pill, but placed and connected exactly like an ordinary node
+    #   (it may still have its own onward edge, e.g. to a logging step).
+    #   "" (default) = an ordinary process step, a plain box with a subtle
+    #   rounded corner. A purely structural, model/editor-set signal -
+    #   colour and shape are never inferred from words in the node's own
+    #   `label`, which wouldn't generalise past a fixed list of English
+    #   keywords.
     shape_role: str = ""
     # er_diagram only, and only meaningful when shape_role == "attribute":
     # the id of the entity/relationship node this attribute belongs to -

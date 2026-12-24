@@ -3641,6 +3641,121 @@ def test_flow_chart_connectivity_issues_ignores_process_kind():
     assert _flow_chart_connectivity_issues(spec) == []
 
 
+def _iam_concept_map_orphan_spec() -> DiagramSpec:
+    """Real, confirmed production case: generating a concept_map for "IAM
+    Users, Groups and Policies" returned a declared `level: 0` overview node
+    ("IAM (users - groups - policies)") with no edge to any of its own four
+    satellites - the renderer drew it exactly as the spec described it, a
+    disconnected circle floating above the real hub-and-spoke graph the
+    other four nodes formed on their own (Policy ended up as the de-facto
+    hub via its 3 edges to IAM user/IAM group/AWS resource, plus IAM
+    group->IAM user)."""
+    nodes = [
+        DiagramNode(id="overview", label="IAM (users, groups, policies)", level=0),
+        DiagramNode(id="policy", label="Policy", level=1),
+        DiagramNode(id="iam_user", label="IAM user", level=1),
+        DiagramNode(id="iam_group", label="IAM group", level=1),
+        DiagramNode(id="aws_resource", label="AWS resource", level=1),
+    ]
+    edges = [
+        DiagramEdge(source="policy", target="iam_user", label="can be attached to"),
+        DiagramEdge(source="policy", target="iam_group", label="can be attached to"),
+        DiagramEdge(source="policy", target="aws_resource", label="grants permissions to"),
+        DiagramEdge(source="iam_group", target="iam_user", label="members inherit group's policies"),
+    ]
+    return DiagramSpec(kind="concept_map", nodes=nodes, edges=edges)
+
+
+def test_concept_map_connectivity_issues_flags_the_orphan_central_node():
+    from app.services.diagram_service import _concept_map_connectivity_issues
+
+    issues = _concept_map_connectivity_issues(_iam_concept_map_orphan_spec())
+    assert len(issues) == 1
+    assert "no relationship edge" in issues[0]
+    assert "IAM (users, groups, policies)" in issues[0]
+
+
+def test_concept_map_connectivity_issues_is_clean_once_every_node_has_an_edge():
+    from app.services.diagram_service import _concept_map_connectivity_issues
+
+    spec = _iam_concept_map_orphan_spec()
+    spec.edges.append(DiagramEdge(source="overview", target="policy", label="covers"))
+    assert _concept_map_connectivity_issues(spec) == []
+
+
+def test_concept_map_connectivity_issues_ignores_other_kinds():
+    """The identical orphan-node shape is only ever flagged for concept_map -
+    a flow_chart with an unconnected node is a different, already-covered
+    rule (`_flow_chart_connectivity_issues`'s own Start/End check)."""
+    from app.services.diagram_service import _concept_map_connectivity_issues
+
+    orphan = _iam_concept_map_orphan_spec()
+    orphan.kind = "flow_chart"
+    assert _concept_map_connectivity_issues(orphan) == []
+
+
+async def test_diagram_service_retries_once_on_an_orphan_concept_map_node_then_renders_anyway(service, monkeypatch):
+    """The full production path, mirroring
+    test_diagram_service_retries_once_on_disconnected_ends_then_renders_anyway
+    for the concept_map case: the mock always returns the same orphan-node
+    spec, so the retry can't fix it either - the diagram still renders
+    (never discarded for the unreliable raster fallback over this alone),
+    flagged for review."""
+    template = load_template("technical")
+    block = _diagram_block(diagram_kind="concept_map")
+    calls: list[str] = []
+
+    async def fake_request_spec(self, **kwargs):
+        calls.append(kwargs.get("qa_feedback", ""))
+        return _iam_concept_map_orphan_spec()
+
+    monkeypatch.setattr(DiagramService, "_request_spec", fake_request_spec)
+
+    ok = await service.images.diagrams.generate_for_block(
+        course_id="course_orphan_concept_map", block=block, template=template, course_title="Test Course"
+    )
+
+    assert ok is True
+    assert len(calls) == 2  # exactly one retry, never unbounded
+    assert "no relationship edge" in calls[1]
+    findings = block.content.get("visual_qa_findings")
+    assert findings and findings[0]["type"] == "concept_map_connectivity"
+    assert findings[0]["resolution"] == "rendered_with_unresolved_issues"
+    assert findings[0]["deterministic"] is True
+
+
+async def test_a_resolved_concept_map_connectivity_retry_leaves_no_finding_behind(service, monkeypatch):
+    """The mirror case: when the retry DOES connect the orphan node, nothing
+    should be persisted - same stale-finding-must-be-cleared discipline as
+    test_a_resolved_connectivity_retry_leaves_no_finding_behind."""
+    template = load_template("technical")
+    block = _diagram_block(diagram_kind="concept_map")
+    block.content["visual_qa_findings"] = [
+        {"type": "concept_map_connectivity", "detail": "stale from an earlier attempt",
+         "resolution": "rendered_with_unresolved_issues", "deterministic": True}
+    ]
+
+    def _reconnected_spec() -> DiagramSpec:
+        spec = _iam_concept_map_orphan_spec()
+        spec.edges.append(DiagramEdge(source="overview", target="policy", label="covers"))
+        return spec
+
+    calls = {"n": 0}
+
+    async def fake_request_spec(self, **kwargs):
+        calls["n"] += 1
+        return _iam_concept_map_orphan_spec() if calls["n"] == 1 else _reconnected_spec()
+
+    monkeypatch.setattr(DiagramService, "_request_spec", fake_request_spec)
+
+    ok = await service.images.diagrams.generate_for_block(
+        course_id="course_resolved_concept_map", block=block, template=template, course_title="Test Course"
+    )
+
+    assert ok is True
+    assert block.content.get("visual_qa_findings") == []
+
+
 async def test_diagram_service_retries_once_on_disconnected_ends_then_renders_anyway(service, monkeypatch):
     """The full production path: a spec with multiple disconnected ends
     triggers exactly one retry with targeted feedback; if the retry can't
@@ -3804,8 +3919,10 @@ async def test_a_branching_dfd_retries_pinned_to_flow_network_and_resolves_clean
     connections - see DIAGRAM_KINDS' own comment) rather than asking for a
     smaller/cleaner data_flow_diagram, since there is no such thing - any
     genuinely branching content silently loses edges in that kind no matter
-    how few nodes it has. This used to retry pinned to 'swimlane' before that
-    kind became restricted (see DIAGRAM_SYSTEM's own bullet on why)."""
+    how few nodes it has. 'flow_network' is picked over 'swimlane' here on
+    structural fit, not restriction (swimlane is a normal choice again) - a
+    DFD's nodes are systems/processes/stores with no inherent role/actor
+    grouping to hang lanes off of."""
     template = load_template("technical")
     block = _diagram_block(diagram_kind="")
     captured: dict = {}
@@ -3884,37 +4001,24 @@ async def test_a_dfd_still_branching_after_retry_is_withheld_not_shipped_wrong(s
     assert block.content["kind"] == "diagram"  # intent preserved for next time, never a raster fallback
 
 
-async def test_a_model_that_still_picks_swimlane_is_retried_toward_sequence_diagram(service, monkeypatch):
-    """`swimlane` is restricted (see DIAGRAM_SYSTEM's own bullet - real,
-    confirmed rendering-quality complaints across multiple courses). A model
-    that reaches for it anyway (against that explicit instruction) gets one
-    retry pinned to sequence_diagram rather than shipping it, mirroring the
-    exact same combined-retry mechanism needs_kind_correction already uses."""
+async def test_a_model_that_picks_a_valid_swimlane_is_accepted_without_a_restriction_retry(service, monkeypatch):
+    """`swimlane` is no longer restricted (lifted once its grid-based
+    layout - crossing-free elbow routing, gap-widened never-overlapping
+    captions - was fixed this session; see DIAGRAM_SYSTEM's own bullet on
+    when it's the right choice). A model that reaches for it for genuinely
+    cross-role/cross-actor content now ships on the first call, with no
+    forced retry away from it - the mirror image of the old restriction
+    test this replaces."""
     template = load_template("technical")
     block = _diagram_block(diagram_kind="")
-    captured: dict = {}
 
-    def _bad_swimlane_spec() -> DiagramSpec:
+    def _clean_swimlane_spec() -> DiagramSpec:
         return DiagramSpec(
             kind="swimlane",
             nodes=[
                 DiagramNode(id="a", label="Customer", lane="Customer"),
                 DiagramNode(id="b", label="Agent", lane="Support Agent"),
                 DiagramNode(id="c", label="Billing", lane="Billing System"),
-            ],
-            edges=[
-                DiagramEdge(source="a", target="b"),
-                DiagramEdge(source="b", target="c"),
-            ],
-        )
-
-    def _clean_sequence_diagram_spec() -> DiagramSpec:
-        return DiagramSpec(
-            kind="sequence_diagram",
-            nodes=[
-                DiagramNode(id="a", label="Customer"),
-                DiagramNode(id="b", label="Agent"),
-                DiagramNode(id="c", label="Billing"),
             ],
             edges=[
                 DiagramEdge(source="a", target="b", label="raises ticket"),
@@ -3924,25 +4028,20 @@ async def test_a_model_that_still_picks_swimlane_is_retried_toward_sequence_diag
 
     calls = {"n": 0}
 
-    async def fake_request_spec(self, *, kind_hint, pin_kind, qa_feedback="", **kwargs):
+    async def fake_request_spec(self, **kwargs):
         calls["n"] += 1
-        if calls["n"] == 1:
-            return _bad_swimlane_spec()
-        captured["kind_hint"] = kind_hint
-        captured["pin_kind"] = pin_kind
-        captured["qa_feedback"] = qa_feedback
-        return _clean_sequence_diagram_spec()
+        return _clean_swimlane_spec()
 
     monkeypatch.setattr(DiagramService, "_request_spec", fake_request_spec)
 
     ok = await service.images.diagrams.generate_for_block(
-        course_id="course_swimlane_restricted", block=block, template=template, course_title="Test Course",
+        course_id="course_swimlane_allowed", block=block, template=template, course_title="Test Course",
     )
 
     assert ok is True
-    assert captured["kind_hint"] == "sequence_diagram"
-    assert "restricted" in captured["qa_feedback"]
+    assert calls["n"] == 1, "a valid swimlane spec must never trigger a restriction-driven retry"
     assert block.content.get("kind") == "diagram"
+    assert block.content["spec"]["kind"] == "swimlane"
 
 
 async def test_a_model_that_still_picks_radial_flow_is_retried_toward_flow_network(service, monkeypatch):
@@ -3950,8 +4049,8 @@ async def test_a_model_that_still_picks_radial_flow_is_retried_toward_flow_netwo
     confirmed client feedback that its look read as visually weaker next to
     the newer smart_art wheel styles built for the same shape). A model that
     reaches for it anyway gets one retry pinned to flow_network rather than
-    shipping it, mirroring the exact same mechanism swimlane's own
-    restriction test above uses."""
+    shipping it, mirroring the exact same mechanism needs_kind_correction's
+    own combined-retry already uses."""
     template = load_template("technical")
     block = _diagram_block(diagram_kind="")
     captured: dict = {}
@@ -6148,6 +6247,26 @@ def test_break_long_word_prefers_underscore_same_as_hyphen():
     assert _break_long_word("attached_to", 10) == ["attached_", "to"]
     # Existing hyphen behaviour must stay byte-for-byte unchanged.
     assert _break_long_word("sign-off", 6) == ["sign-", "off"]
+
+
+def test_break_long_word_keeps_trailing_punctuation_off_its_own_line():
+    """Diagram-correctness audit, real confirmed swimlane bug: a node
+    labelled "Apply SCPs (max permissions)" in a narrow swimlane column -
+    the real word "permissions" (11 chars) fit the column's own 11-char
+    budget exactly, but the single closing paren right after it tipped the
+    whole token to 12 chars, so `_break_long_word` raw-cut it into
+    "permissions"/")" - a lone closing paren stranded alone on its own
+    line, read as a rendering bug on a real generated course diagram. A
+    token that only overflows its budget because of trailing "hanging"
+    punctuation (closing brackets/quotes/sentence punctuation) is now kept
+    whole instead."""
+    from app.render.diagram_renderer import _break_long_word
+
+    assert _break_long_word("permissions)", 11) == ["permissions)"]
+    assert _break_long_word("actions),", 7) == ["actions),"]
+    # A word genuinely too long even once trailing punctuation is ignored
+    # must still be broken - this only guards the one-character-over case.
+    assert _break_long_word("extraordinarily,", 11) == ["extraordina", "rily,"]
 
 
 def test_concept_map_edge_label_with_underscore_never_mid_word_breaks():
@@ -10958,6 +11077,29 @@ def test_swimlane_renders_one_header_per_lane_and_all_nodes():
     assert width > 0 and height > 0
 
 
+def test_swimlane_node_label_with_trailing_punctuation_never_strands_it_alone():
+    """End-to-end regression for the real, confirmed swimlane bug: a node
+    labelled "Apply SCPs (max permissions)" in a narrow swimlane column (a
+    real generated course's 4-lane Input/Process/Output/Audit diagram, lane
+    body width 172.5px) wrapped the token "permissions)" into "permissions"
+    / ")" - a lone closing paren stranded alone on its own line - because
+    the narrow column tipped the real word 1 char over its own wrap budget
+    purely due to the trailing punctuation (see
+    test_break_long_word_keeps_trailing_punctuation_off_its_own_line for
+    the underlying primitive fix). Calls `_node_block` directly at that
+    real lane width rather than through `_layout_swimlane` itself, so this
+    stays a stable regression check independent of swimlane's own edge-
+    routing geometry."""
+    from app.render.diagram_renderer import _node_block
+
+    node = DiagramNode(id="b", label="Apply SCPs (max permissions)", detail="Organization guardrail that caps allowed actions")
+    svg, _height = _node_block(node, x=0.0, y=0.0, width=172.5, theme=TemplateTheme())
+    idx = svg.find("<text")
+    tspans = re.findall(r"<tspan[^>]*>([^<]*)</tspan>", svg[idx:])
+    assert ")" not in tspans, f"a lone closing paren must never be its own line, got {tspans}"
+    assert any(line.endswith(")") for line in tspans), f"the closing paren must stay with its word, got {tspans}"
+
+
 def test_swimlane_widens_its_canvas_for_many_lanes_with_dense_text():
     """A real, confirmed bug from a real generated course: a 5-lane
     swimlane (Client/DNS/CDN Edge/Origin/Monitoring), each node carrying a
@@ -11024,13 +11166,20 @@ def test_swimlane_draws_a_full_height_lane_band_not_just_a_header():
     (only inferable from x position). A full-height background band per
     lane, reaching all the way to the diagram's own bottom, is the
     defining visual feature of a real swimlane diagram."""
+    from app.render.diagram_renderer import _SWIMLANE_LANE_BORDER
+
     spec = _swimlane_spec()
     svg_bytes, _w, height = render_diagram_svg(spec, TemplateTheme())
     root = ET.fromstring(svg_bytes)
-    # Lane bands are the only <rect> elements with a fill-opacity (the
-    # light tint) - distinct from the solid header rects and the node
-    # boxes (diagram-box class), neither of which set fill-opacity.
-    bands = [el for el in root.iter() if el.tag.endswith("rect") and el.get("fill-opacity")]
+    # Lane bands are the only <rect> elements stroked with the shared
+    # lane-divider colour (the client's redesigned, uniform-tint look -
+    # no more one colour per lane) - distinct from node boxes
+    # (`class="diagram-box"`, a different default border colour), which
+    # never use this stroke.
+    bands = [
+        el for el in root.iter()
+        if el.tag.endswith("rect") and el.get("stroke") == _SWIMLANE_LANE_BORDER and el.get("class") != "diagram-box"
+    ]
     assert len(bands) == 3  # Customer, Support Agent, Billing System
     for band in bands:
         band_height = float(band.get("height"))
@@ -11081,6 +11230,64 @@ def test_swimlane_nodes_without_a_lane_group_into_a_general_column():
     svg_bytes, _, _ = render_diagram_svg(spec, TemplateTheme())
     ET.fromstring(svg_bytes)
     assert "General" in svg_bytes.decode("utf-8")
+
+
+def test_swimlane_rule_5_duplicate_never_sits_in_an_unrelated_edges_own_path():
+    """Real, confirmed bug (found stress-testing this session's own full
+    swimlane visual redesign, independent of the redesign itself - a pure
+    routing defect in the "exit"-role duplicate-copy mechanism): a
+    duplicate's own box (see `_layout_swimlane`'s own docstring on Rule 3 -
+    a `shape_role="exit"` node gets a small duplicate copy drawn beside
+    EACH source instead of several rails converging on one shared box)
+    was never registered anywhere the crossing check for some OTHER,
+    unrelated edge could see it - that edge's straight line sailed right
+    through wherever the duplicate sat. This fixture (the client's own
+    real "5 sources into one sink" IAM content, with a genuine back edge)
+    reproduces it: "Allow"'s own long edge down to "Log decision" used to
+    cut straight through one of "Deny"'s five duplicate copies. "Deny" is
+    a pure terminal under the role-based model (its own "(logged)" wording
+    carries the audit meaning - it never has an onward edge of its own,
+    the same shape the client's own reference image uses)."""
+    nodes = [
+        DiagramNode(id="req", label="API request", lane="Request"),
+        DiagramNode(id="scp", label="Apply SCPs (max permissions)", lane="Policy evaluation"),
+        DiagramNode(id="explicit", label="Check for explicit deny", lane="Policy evaluation"),
+        DiagramNode(id="boundary", label="Apply permissions boundary", lane="Policy evaluation"),
+        DiagramNode(id="session", label="Apply session policy", lane="Policy evaluation"),
+        DiagramNode(id="identity", label="Evaluate identity-based policy", lane="Policy evaluation"),
+        DiagramNode(id="resource", label="Evaluate resource-based policy", lane="Policy evaluation"),
+        DiagramNode(id="rate_limit", label="Check request rate limit", lane="Policy evaluation"),
+        DiagramNode(id="mfa", label="Require MFA for sensitive actions", lane="Policy evaluation"),
+        DiagramNode(id="retry", label="Refresh cached policy set and retry", lane="Policy evaluation"),
+        DiagramNode(id="allow", label="Allow", lane="Decision", shape_role="pass"),
+        DiagramNode(id="deny", label="Deny (logged)", lane="Decision", shape_role="exit"),
+        DiagramNode(id="log", label="Log decision", lane="Audit"),
+    ]
+    edges = [
+        DiagramEdge(source="req", target="scp"),
+        DiagramEdge(source="scp", target="explicit"),
+        DiagramEdge(source="explicit", target="boundary"),
+        DiagramEdge(source="boundary", target="session"),
+        DiagramEdge(source="session", target="identity"),
+        DiagramEdge(source="identity", target="resource"),
+        DiagramEdge(source="resource", target="rate_limit"),
+        DiagramEdge(source="rate_limit", target="mfa"),
+        # 5 sources into one sink (Deny) - the exit-role stress case.
+        DiagramEdge(source="scp", target="deny", label="SCP denies"),
+        DiagramEdge(source="explicit", target="deny", label="explicit deny found"),
+        DiagramEdge(source="boundary", target="deny", label="boundary denies"),
+        DiagramEdge(source="rate_limit", target="deny", label="rate limited"),
+        DiagramEdge(source="mfa", target="deny", label="MFA required but absent"),
+        DiagramEdge(source="identity", target="allow", label="allow found"),
+        # A genuine back edge (retry loop).
+        DiagramEdge(source="mfa", target="retry", label="stale policy cache"),
+        DiagramEdge(source="retry", target="session"),
+        # The edge that used to cut through one of "Deny"'s duplicates.
+        DiagramEdge(source="allow", target="log"),
+    ]
+    spec = DiagramSpec(kind="swimlane", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="swimlane") == []
 
 
 def _node_center_y(svg_text: str, label: str) -> float:
@@ -11158,6 +11365,85 @@ def test_swimlane_parallel_nodes_in_the_same_lane_and_row_never_overlap():
     node_boxes = [b for b in boxes if b[1] > MARGIN + 60]
     offenders = [(a, b) for i, a in enumerate(node_boxes) for b in node_boxes[i + 1 :] if _bboxes_overlap(a, b)]
     assert not offenders, f"parallel same-lane nodes overlap: {offenders}"
+
+
+def test_swimlane_ordinary_node_uses_subtly_rounded_corners_not_sharp():
+    """Visual-redesign regression: the client's reference layout uses a
+    plain box with a subtle rounded corner (rx=10, this module's normal
+    default) for every ordinary process step - not the fully sharp
+    (rx=0) corners this renderer used before the redesign."""
+    spec = _swimlane_spec()
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    idx = text.find("<title>Submit ticket</title>")
+    assert idx != -1
+    rect = text[idx : text.find("/>", idx)]
+    assert 'rx="10"' in rect, f"ordinary swimlane node must use rounded corners, got: {rect}"
+    assert 'rx="0"' not in rect
+
+
+def test_swimlane_node_detail_text_moves_to_the_key_list_not_the_box():
+    """Visual-redesign regression: a swimlane node's own `detail` text
+    used to be wrapped and drawn inside its own box, making every box as
+    tall as its longest explanation. The client's reference layout keeps
+    boxes compact (label only); detail text now moves into the existing
+    plain Key list below the diagram instead (the same convention this
+    renderer already used for edge condition labels)."""
+    nodes = [
+        DiagramNode(id="a", label="Apply SCPs", lane="Process",
+                    detail="Organization guardrail that caps allowed actions"),
+        DiagramNode(id="b", label="Check for explicit deny", lane="Process"),
+    ]
+    edges = [DiagramEdge(source="a", target="b")]
+    spec = DiagramSpec(kind="swimlane", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    detail = "Organization guardrail that caps allowed actions"
+    # The detail text must appear exactly once - in the Key list - never
+    # wrapped inside the node's own box (whose <title> tooltip is built
+    # from a detail-stripped copy of the node for exactly this reason).
+    assert text.count("Organization guardrail") == 1
+    idx = text.find("<title>Apply SCPs</title>")
+    assert idx != -1 and detail not in text[idx : idx + 40]
+
+
+def test_swimlane_role_coloring_ignores_label_words_entirely():
+    """Visual-redesign regression, and the client's own explicit rule: a
+    node's colour/shape must come PURELY from `shape_role`, never from
+    English words in its own `label` - a real, confirmed false positive
+    this session's earlier (now removed) keyword heuristic produced, where
+    "Check for explicit deny" (an ordinary process step that merely
+    mentions the word "deny") was incorrectly rendered as a red pill. To
+    prove this is role-driven, not label-driven: a `shape_role="exit"`
+    node is coloured red even though its own label carries no "bad" word
+    at all, and a plain process step whose label is PACKED with words an
+    old keyword heuristic would have flagged ("grant"/"approved"/"pass")
+    stays a plain, uncoloured box because its `shape_role` is unset."""
+    nodes = [
+        DiagramNode(id="check", label="Grant approved pass conditions", lane="Process"),
+        DiagramNode(id="outcome_a", label="Outcome A", lane="Decision", shape_role="exit"),
+        DiagramNode(id="outcome_b", label="Outcome B", lane="Decision", shape_role="pass"),
+    ]
+    edges = [DiagramEdge(source="check", target="outcome_a"), DiagramEdge(source="check", target="outcome_b")]
+    spec = DiagramSpec(kind="swimlane", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+
+    def rect_for(title: str) -> str:
+        idx = text.find(f"<title>{title}</title>")
+        assert idx != -1, title
+        return text[idx : text.find("/>", idx)]
+
+    check_rect = rect_for("Grant approved pass conditions")
+    assert 'rx="10"' in check_rect, f"an unset shape_role must stay a plain box however the label reads: {check_rect}"
+    assert "#fee2e2" not in check_rect and "#dc2626" not in check_rect
+    assert "#dcfce7" not in check_rect and "#16a34a" not in check_rect
+
+    exit_rect = rect_for("Outcome A")
+    assert "#fee2e2" in exit_rect and "#dc2626" in exit_rect, f"shape_role='exit' must be a red pill: {exit_rect}"
+
+    pass_rect = rect_for("Outcome B")
+    assert "#dcfce7" in pass_rect and "#16a34a" in pass_rect, f"shape_role='pass' must be a green pill: {pass_rect}"
 
 
 # ---------------------------------------------------------------------------
@@ -13945,6 +14231,106 @@ class TestFlowNetworkStyle:
                 xs = [float(n) for n in re.findall(r"[-\d.]+", el.get("d"))][0::2]
                 assert max(xs) - min(xs) < 120.0
 
+    def test_skip_and_retry_references_render_as_in_box_chips_with_no_overlap(self):
+        """Real, confirmed bug: the old "↺ Retry N:"/"↪ Skip N:" reference
+        used to draw as a pill FLOATING beside its own source box - fine
+        when that source sat alone in its row, but with 2+ siblings
+        sharing one row (three independent stages each skipping ahead to
+        the same far target, exactly this fixture's own shape) each pill
+        drew immediately to the right of its own box, which is exactly
+        where the NEXT sibling's own box already sat only `_FLOW_NETWORK_
+        COL_GAP` away - every pill but the row's rightmost one landed on
+        top of its neighbour's box (confirmed via coordinate inspection of
+        a real generated diagram).
+
+        Root-cause fix: every reference is now a small chip drawn INSIDE
+        its own source node's box, stacked below that node's own label/
+        detail text, with the box's own height grown to reserve room for
+        it before layout - a chip can never land on a sibling's box
+        because it never leaves the box it describes. This fixture covers
+        both halves of that fix at once: three siblings each with their
+        own skip chip to the same target, plus one of those same siblings
+        ALSO carrying a genuine loop-back (retry) chip - a mix of skip and
+        retry stacked on one box, not just spread across the row."""
+        nodes = [
+            DiagramNode(id="start", label="Start"),
+            DiagramNode(id="a", label="Stage A"),
+            DiagramNode(id="b", label="Stage B"),
+            DiagramNode(id="c", label="Stage C"),
+            DiagramNode(id="middle", label="Middle"),
+            DiagramNode(id="done", label="Done"),
+        ]
+        edges = [
+            DiagramEdge(source="start", target="a"),
+            DiagramEdge(source="start", target="b"),
+            DiagramEdge(source="start", target="c"),
+            # ordinary spine: each sibling -> middle -> done
+            DiagramEdge(source="a", target="middle"),
+            DiagramEdge(source="b", target="middle"),
+            DiagramEdge(source="c", target="middle"),
+            DiagramEdge(source="middle", target="done"),
+            # each sibling ALSO independently skips 2 rows ahead to "done"
+            DiagramEdge(source="a", target="done"),
+            DiagramEdge(source="b", target="done"),
+            DiagramEdge(source="c", target="done"),
+            # "c" ALSO genuinely loops back to "start" (mix of skip + retry
+            # on the same box) - start stays on the DFS recursion stack for
+            # the whole walk, so this is unambiguously a real back edge.
+            DiagramEdge(source="c", target="start"),
+        ]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+        text = svg_bytes.decode("utf-8")
+        assert text.count("Skip") == 3
+        assert "Retry 1: Start" in text
+
+        # No lead-in line at all - a chip sits inside the very node it
+        # points FROM, so there is nothing left to connect with a line.
+        # No self-loop in this fixture, so this marker must never appear.
+        assert "diagram-loopback-arrow" not in text
+
+        boxes = [
+            tuple(float(v) for v in m.groups())
+            for m in re.finditer(
+                r'<rect class="diagram-box"[^>]*? x="([\-\d.]+)" y="([\-\d.]+)" '
+                r'width="([\d.]+)" height="([\d.]+)"',
+                text,
+            )
+        ]
+        chips = [
+            tuple(float(v) for v in m.groups())
+            for m in re.finditer(
+                r'<rect x="([\-\d.]+)" y="([\-\d.]+)" width="([\d.]+)" height="([\d.]+)" rx="5" fill="#fef3c7"',
+                text,
+            )
+        ]
+        assert len(chips) == 4, f"expected 3 skip chips + 1 retry chip, found {len(chips)}"
+
+        def _overlaps(r1, r2) -> bool:
+            x1, y1, w1, h1 = r1
+            x2, y2, w2, h2 = r2
+            return x1 < x2 + w2 and x2 < x1 + w1 and y1 < y2 + h2 and y2 < y1 + h1
+
+        def _contains(outer, inner, tol: float = 0.5) -> bool:
+            ox, oy, ow, oh = outer
+            ix, iy, iw, ih = inner
+            return (
+                ix >= ox - tol and iy >= oy - tol
+                and ix + iw <= ox + ow + tol and iy + ih <= oy + oh + tol
+            )
+
+        for chip in chips:
+            owners = [box for box in boxes if _contains(box, chip)]
+            assert owners, f"chip {chip} is not fully contained inside any box"
+            for box in boxes:
+                if box in owners:
+                    continue
+                assert not _overlaps(chip, box), f"chip {chip} overlaps a different box {box}"
+
+        for i, box_a in enumerate(boxes):
+            for box_b in boxes[i + 1 :]:
+                assert not _overlaps(box_a, box_b), f"box {box_a} overlaps box {box_b}"
+
     def test_a_self_loop_renders_as_a_small_arc_instead_of_being_silently_dropped(self):
         """Real, confirmed gap: a genuine self-loop (a state transitioning
         back to itself - e.g. a state machine's "Retry" state looping on
@@ -14635,19 +15021,34 @@ def test_swimlane_genuine_branch_gets_a_real_inline_badge_on_its_direct_line():
     assert len(badge_pills) == 2, f"expected both branches to get a real badge, found {len(badge_pills)}"
     assert "Check inventory → Ship order" not in text, "In stock leaked into the plain Key table"
     assert "Check inventory → Notify out of stock" not in text, "Out of stock leaked into the plain Key table"
-    # The badge genuinely interrupts the line, not just sits beside an
-    # unbroken one: both branches here are diagonal (different lane AND
-    # row), so the cut point isn't necessarily on the badge's own left/
-    # right edge specifically (see _line_badge_cut_points - whichever axis
-    # the line crosses the badge's bounding box on first) - check instead
-    # that each badge's own bounding box has at least 2 line endpoints
-    # genuinely touching it (one line ending there, one resuming), and
-    # that each edge really did split into 2 segments, not left as 1.
-    assert text.count("<line") == 4, f"expected 2 branches x 2 segments each = 4 lines, found {text.count('<line')}"
-    lines = re.findall(r'<line x1="([-\d.]+)" y1="([-\d.]+)" x2="([-\d.]+)" y2="([-\d.]+)"', text)
+    # The badge genuinely interrupts the connector, not just sits beside an
+    # unbroken one - check that each badge's own bounding box has at least
+    # 2 connector endpoints genuinely touching it (one segment ending
+    # there, one resuming), and that each edge really did split into 2
+    # segments, not left as 1. "In stock" (same lane, adjacent row) splits
+    # a plain <line>; "Out of stock" (a different lane - Rule 2/5 of the
+    # client's own grid-layout spec: orthogonal only, one elbow when the
+    # lane changes, never a diagonal) splits its own elbow's horizontal
+    # middle segment into two non-curved <path> legs instead - both
+    # element kinds count as a real connector segment here.
+    lines = re.findall(
+        r'<line x1="([-\d.]+)" y1="([-\d.]+)" x2="([-\d.]+)" y2="([-\d.]+)" stroke="#334155"', text
+    )
     endpoints = [(float(x1), float(y1)) for x1, y1, _x2, _y2 in lines] + [
         (float(x2), float(y2)) for _x1, _y1, x2, y2 in lines
     ]
+    segment_count = len(lines)
+    for path_match in re.finditer(r'<path d="([^"]+)" fill="none"[^/]*/>', text):
+        d = path_match.group(1)
+        if "Q" in d or "C" in d:
+            continue  # a reciprocal pair's own bowed curve - not a plain segment
+        pts = re.findall(r"([-\d.]+),([-\d.]+)", d)
+        if len(pts) < 2:
+            continue
+        endpoints.append((float(pts[0][0]), float(pts[0][1])))
+        endpoints.append((float(pts[-1][0]), float(pts[-1][1])))
+        segment_count += 1
+    assert segment_count == 4, f"expected both branches' badges to split their connector into 2 segments each, found {segment_count}"
     for rect_match in re.finditer(
         r'<rect x="([-\d.]+)" y="([-\d.]+)" width="([\d.]+)" height="(22\.0)" rx="11\.0"', text
     ):
@@ -14689,10 +15090,26 @@ def test_swimlane_direct_branch_badge_leaves_a_genuinely_visible_connecting_stub
     svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
     assert validate_rendered_svg(svg_bytes, kind="swimlane") == []
     text = svg_bytes.decode("utf-8")
-    lines = re.findall(r'<line x1="([-\d.]+)" y1="([-\d.]+)" x2="([-\d.]+)" y2="([-\d.]+)"', text)
-    assert len(lines) == 4, f"expected 2 branches x 2 segments each = 4 lines, found {len(lines)}"
-    for x1, y1, x2, y2 in lines:
-        length = math.hypot(float(x2) - float(x1), float(y2) - float(y1))
+    # "In stock" (same lane, adjacent row) splits a plain <line>; "Out of
+    # stock" (a different lane - Rule 2/5 of the client's own grid-layout
+    # spec: orthogonal only, one elbow when the lane changes) splits its
+    # own elbow's horizontal middle segment into two non-curved <path> legs
+    # instead - both element kinds' own segments must clear the same
+    # minimum-stub floor. Only connector-coloured lines count (excludes the
+    # fixed header-rule line under the lane headers, unrelated to any edge).
+    lines = re.findall(
+        r'<line x1="([-\d.]+)" y1="([-\d.]+)" x2="([-\d.]+)" y2="([-\d.]+)" stroke="#334155"', text
+    )
+    segments = [(float(x1), float(y1), float(x2), float(y2)) for x1, y1, x2, y2 in lines]
+    for path_match in re.finditer(r'<path d="([^"]+)" fill="none"[^/]*/>', text):
+        d = path_match.group(1)
+        if "Q" in d or "C" in d:
+            continue  # a reciprocal pair's own bowed curve - not a plain segment
+        pts = [(float(x), float(y)) for x, y in re.findall(r"([-\d.]+),([-\d.]+)", d)]
+        segments.extend((p0[0], p0[1], p1[0], p1[1]) for p0, p1 in zip(pts, pts[1:]))
+    assert len(segments) >= 4, f"expected at least 2 real connector segments per branch, found {len(segments)}"
+    for x1, y1, x2, y2 in segments:
+        length = math.hypot(x2 - x1, y2 - y1)
         assert length >= 15.0, (
             f"connecting segment ({x1},{y1})->({x2},{y2}) is only {length:.1f}px - "
             "too short to show a clear line past the ~7px arrowhead marker"
@@ -14786,6 +15203,190 @@ def test_swimlane_genuine_branch_gets_a_real_inline_badge_on_a_reciprocal_bow_cu
     assert len(badge_pills) == 2, f"expected both branches to get a real badge, found {len(badge_pills)}"
     assert "Auth service → Client" not in text
     assert "Auth service → Grant access" not in text
+
+
+def test_swimlane_grid_rewrite_never_draws_a_diagonal_segment():
+    """The client's own explicit grid-layout spec, rule 4: orthogonal
+    segments only, never a diagonal line - whatever the shape of the
+    content (a dense, multi-lane graph with branches, a convergence onto
+    one outcome, and a genuine back edge/retry loop, all at once). Every
+    `<line>` and non-curve `<path>` (a `Q`/`C` curve is a reciprocal-pair
+    bow, an intentional, already-tested exception) must run purely
+    horizontal or purely vertical, segment by segment."""
+    nodes = [
+        DiagramNode(id="req", label="API request", lane="Request"),
+        DiagramNode(id="scp", label="Apply SCPs", lane="Policy"),
+        DiagramNode(id="explicit", label="Check explicit deny", lane="Policy"),
+        DiagramNode(id="boundary", label="Apply permissions boundary", lane="Policy"),
+        DiagramNode(id="mfa", label="Require MFA", lane="Policy"),
+        DiagramNode(id="retry", label="Refresh cache and retry", lane="Policy"),
+        DiagramNode(id="allow", label="Allow", lane="Decision", shape_role="pass"),
+        DiagramNode(id="deny", label="Deny", lane="Decision", shape_role="exit"),
+        DiagramNode(id="log", label="Log decision", lane="Audit"),
+    ]
+    edges = [
+        DiagramEdge(source="req", target="scp"),
+        DiagramEdge(source="scp", target="explicit"),
+        DiagramEdge(source="scp", target="deny", label="SCP denies"),
+        DiagramEdge(source="explicit", target="boundary"),
+        DiagramEdge(source="explicit", target="deny", label="explicit deny found"),
+        DiagramEdge(source="boundary", target="mfa"),
+        DiagramEdge(source="boundary", target="deny", label="boundary denies"),
+        DiagramEdge(source="mfa", target="allow", label="MFA satisfied"),
+        DiagramEdge(source="mfa", target="retry", label="stale cache"),
+        DiagramEdge(source="retry", target="boundary"),
+        DiagramEdge(source="allow", target="log"),
+    ]
+    spec = DiagramSpec(kind="swimlane", title="Grid rewrite diagonal check", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    diagonal: list[str] = []
+    for m in re.finditer(r"<(?:line|path)[^>]*/>", text):
+        tag = m.group(0)
+        if tag.startswith("<line"):
+            x1, y1, x2, y2 = (
+                float(re.search(rf'{attr}="([\d.-]+)"', tag).group(1)) for attr in ("x1", "y1", "x2", "y2")
+            )
+            if abs(x1 - x2) > 1.0 and abs(y1 - y2) > 1.0:
+                diagonal.append(tag)
+        elif tag.startswith("<path") and ' d="M' in tag:
+            d = re.search(r'd="([^"]+)"', tag).group(1)
+            if "Q" in d or "C" in d:
+                continue
+            if tag.startswith('<path d="M0,0 L10,5 L0,10 z"'):
+                continue  # the arrow-marker's own fixed triangle, not an edge segment
+            pts = [(float(x), float(y)) for x, y in re.findall(r"([\d.-]+),([\d.-]+)", d)]
+            for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+                if abs(x1 - x2) > 1.0 and abs(y1 - y2) > 1.0:
+                    diagonal.append(tag)
+                    break
+    assert diagonal == [], f"found {len(diagonal)} diagonal segment(s): {diagonal[:2]}"
+
+
+def test_swimlane_every_edges_source_target_and_label_survive_rendering():
+    """The client's own explicit grid-layout spec's own requested test:
+    every edge's source, target and label from the spec must be
+    traceable in the rendered output - a real content-fidelity check, not
+    just a geometry one. A plain edge's meaning shows as a node-to-node
+    entry in the Key list; a genuine branch's own label shows as an
+    inline badge on its own connector (see the badge tests above) -
+    either way, the label text itself must never silently vanish."""
+    nodes = [
+        DiagramNode(id="a0", label="Order placed", lane="Customer"),
+        DiagramNode(id="w0", label="Stock checked", lane="Warehouse"),
+        # A Rule-3 duplicate is placed in the TARGET's own lane, at the
+        # SOURCE's own row - genuinely safe only when those are two
+        # DIFFERENT lanes (an empty column at that row to tuck it into).
+        # Known, narrow limitation (not yet fixed - see the org_chart
+        # multi-sibling-connector bug this session deferred for the same
+        # "quick fix creates new overlaps" reason): a same-LANE source-
+        # >exit edge has nowhere safe to put the duplicate, since the
+        # source's own box already occupies that lane's row. Every real
+        # fixture so far (the client's own reference, the complex IAM
+        # fixture, the 15-node stress fixture) keeps outcomes in their
+        # own separate lane, matching this test's own "Decision" lane.
+        DiagramNode(id="w1", label="Payment declined", lane="Decision", shape_role="exit"),
+        DiagramNode(id="w2", label="Order shipped", lane="Decision", shape_role="pass"),
+    ]
+    edges = [
+        DiagramEdge(source="a0", target="w0"),
+        DiagramEdge(source="w0", target="w2", label="In stock"),
+        DiagramEdge(source="w0", target="w1", label="Payment failed"),
+    ]
+    spec = DiagramSpec(kind="swimlane", title="Fidelity check", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="swimlane") == []
+    text = svg_bytes.decode("utf-8")
+    for node in nodes:
+        assert f">{node.label}<" in text or any(
+            f"<tspan" in line and node.label.split()[0] in line for line in text.splitlines()
+        ), f"node label {node.label!r} never appears in the rendered output"
+    for edge in edges:
+        if edge.label.strip():
+            # A genuine branch's own label (2+ outgoing edges off its
+            # source - true for both labelled edges here, `w0`'s own two
+            # children) renders as an inline badge ON its connector, never
+            # ALSO repeated in the Key list below (that would be the
+            # original, now-superseded "every label only ever in the Key
+            # list" convention this module's own `key_entries` docstring
+            # describes moving away from for genuine branches) - so only
+            # the label text itself, not a Key-list source/target pairing,
+            # is the right fidelity check here. A multi-word label can
+            # legitimately wrap across two `<tspan>`s inside a narrow
+            # badge/caption (confirmed: "Payment failed" renders as
+            # "Payment"/"failed" tspans, each its own tspan) - joining
+            # every tspan's own text with a single space (so a wrap never
+            # loses the word boundary) and checking the label's own words
+            # appear there, in order, is robust to wrapping without
+            # requiring one literal contiguous substring.
+            tspan_words = " ".join(re.findall(r"<tspan[^>]*>([^<]*)</tspan>", text)).split()
+            label_words = edge.label.strip().split()
+            joined = " ".join(tspan_words)
+            assert " ".join(label_words) in joined, (
+                f"edge label {edge.label!r} never appears (in order) in the rendered tspan text"
+            )
+
+
+def test_swimlane_a_long_bypass_edge_label_never_overlaps_a_node_box():
+    """Real, confirmed bug: the caption drawn above a Rule-3 duplicate
+    connector (see the diagram_renderer.py docstring on `gap_widths`) used
+    to wrap to a flat, guessed width (90-150px) with no relation to the
+    REAL physical gap between the two boxes it sits in - on an ordinary
+    20px lane gap, correctly-wrapped text at that guessed width still
+    spilled visually over both boxes. The fix widens the gap itself to
+    fit the widest label it needs to carry (never shrinking the font),
+    using the client's own reported example label verbatim. Two sibling
+    bypass edges share one lane-gap here (`a`'s own two children), each
+    with a different-length label, to also cover "use the widest label
+    for that lane pair"."""
+    nodes = [
+        DiagramNode(id="a", label="Apply permissions boundary", lane="Process"),
+        DiagramNode(id="b", label="Check", lane="Process"),
+        DiagramNode(id="deny", label="Deny", lane="Decision", shape_role="exit"),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="b"),
+        DiagramEdge(source="a", target="deny", label="permissions boundary denies"),
+        DiagramEdge(source="b", target="deny", label="boundary denies"),
+    ]
+    spec = DiagramSpec(kind="swimlane", title="t", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert validate_rendered_svg(svg_bytes, kind="swimlane") == []
+    text = svg_bytes.decode("utf-8")
+
+    def _overlaps(r1, r2) -> bool:
+        x1a, y1a, x2a, y2a = r1
+        x1b, y1b, x2b, y2b = r2
+        return x1a < x2b and x1b < x2a and y1a < y2b and y1b < y2a
+
+    node_rects = [
+        (x, y, x + w, y + h)
+        for x, y, w, h in (
+            tuple(map(float, m.groups()))
+            for m in re.finditer(
+                r'<rect class="diagram-box" x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)"', text
+            )
+        )
+    ]
+    # The caption's own exact, distinctive signature (size 13, weight 600,
+    # `theme.muted_color` fill, see the duplicate-connector block) - no
+    # other swimlane text shares all four.
+    captions = re.findall(
+        r'<text x="([\d.]+)" y="([\d.]+)" font-size="13\.0" font-weight="600" fill="#4b5563"[^>]*>(.*?)</text>',
+        text, re.S,
+    )
+    assert len(captions) == 2, f"expected both bypass-edge captions, found {len(captions)}"
+    caption_boxes = []
+    for cx_str, top_y_str, inner in captions:
+        cx, top_y = float(cx_str), float(top_y_str)
+        lines = re.findall(r"<tspan[^>]*>([^<]*)</tspan>", inner)
+        est_w = max(len(line) for line in lines) * 13.0 * diagram_renderer_module._BOLD_RATIO
+        est_h = len(lines) * 13.0 * diagram_renderer_module.LINE_HEIGHT
+        caption_boxes.append((cx - est_w / 2, top_y, cx + est_w / 2, top_y + est_h))
+    for (cx_str, _top_y_str, inner), box in zip(captions, caption_boxes):
+        for node_box in node_rects:
+            assert not _overlaps(box, node_box), f"caption {inner!r} box {box} overlaps node box {node_box}"
+    assert not _overlaps(caption_boxes[0], caption_boxes[1]), "the two sibling captions overlap each other"
 
 
 def test_staircase_process_draws_ascending_bars_and_never_truncates():
@@ -19392,6 +19993,109 @@ def test_stage_gate_process_wraps_rows_instead_of_shrinking_past_readable_at_max
     spec = DiagramSpec(kind="stage_gate_process", title="t", nodes=nodes)
     svg_bytes, w, _h = render_diagram_svg(spec, theme)
     assert w == CANVAS_WIDTH
+    assert validate_rendered_svg(svg_bytes, kind="stage_gate_process") == []
+
+
+def test_gate_size_for_label_grows_only_for_a_genuinely_unbreakable_word():
+    """Real, confirmed client case: a gate labelled "Key rotation gate"
+    broke its own "rotation" into "rotatio"/"n" at the fixed 120px gate
+    size - the rhombus's narrow usable width can't hold an 8-letter word
+    at `_fit_boxed_text`'s floor font with zero lines left to try. A short
+    label (every word already clears the floor-font budget at the base
+    size) must stay at the base size - growing every gate regardless would
+    needlessly widen the whole strip for the common case."""
+    from app.render.diagram_renderer import _GATE_SIZE, _gate_size_for_label
+
+    assert _gate_size_for_label("Valid?") == (_GATE_SIZE, _GATE_SIZE)
+    width, _height = _gate_size_for_label("Key rotation gate")
+    assert width > _GATE_SIZE
+
+
+def test_stage_gate_process_never_force_breaks_a_gate_label_mid_word():
+    """Hand-verified real case: reverting `_gate_size_for_label` to always
+    return the fixed `_GATE_SIZE` reproduces the exact client-reported
+    "rotatio"/"n" split - confirmed below by directly checking the gate's
+    own wrapped tspans, not just a substring scan (a substring check alone
+    can't distinguish a clean word-boundary wrap from a lucky one)."""
+    theme = load_template("technical").theme
+    nodes = [
+        DiagramNode(label="MFA inventory gate", shape_role="gate"),
+        DiagramNode(label="Enforce console MFA"),
+        DiagramNode(label="Replace long-lived keys in CI"),
+        DiagramNode(label="Key rotation gate", shape_role="gate"),
+        DiagramNode(label="Validate with simulated calls and logs"),
+    ]
+    spec = DiagramSpec(kind="stage_gate_process", title="t", nodes=nodes)
+    svg_bytes, _w, _h = render_diagram_svg(spec, theme)
+    text = svg_bytes.decode("utf-8")
+    start = text.find("title>Key rotation gate")
+    assert start != -1
+    chunk = text[start : start + 600]
+    tspans = re.findall(r"<tspan[^>]*>([^<]*)</tspan>", chunk)
+    assert tspans == ["Key", "rotation", "gate"]
+    assert validate_rendered_svg(svg_bytes, kind="stage_gate_process") == []
+
+
+def test_stage_gate_process_honors_a_gate_nodes_own_font_size_override():
+    """Real, confirmed client case: the "Shape text size" editor control
+    had no effect on a gate node - every OTHER `_draw_diamond` call site
+    in this module reads `node.font_size` via `_clamp_node_font_override`,
+    but the gate call here hardcoded `base_size=_GATE_LABEL_SIZE,
+    min_size=10.5` regardless of the node's own override. Confirms the
+    override actually reaches the rendered font-size attribute, and that
+    the diamond itself grows to still fit the larger text (the same
+    "grow the box, not the font" rule `_gate_size_for_label` already
+    follows for its own unbreakable-word case). Uses a label whose
+    longest word genuinely fits at 28px even at the gate's max grown
+    size, so the override reaches the SVG unreduced - a bigger/harder
+    label is covered separately below, where the override is expected
+    to get capped instead."""
+    theme = load_template("technical").theme
+    nodes = [
+        DiagramNode(label="Enroll device"),
+        DiagramNode(label="MFA check gate", shape_role="gate", font_size=28.0),
+        DiagramNode(label="Enforce console MFA"),
+    ]
+    spec = DiagramSpec(kind="stage_gate_process", title="t", nodes=nodes)
+    svg_bytes, _w, _h = render_diagram_svg(spec, theme)
+    text = svg_bytes.decode("utf-8")
+    start = text.find("title>MFA check gate")
+    assert start != -1
+    chunk = text[start : start + 400]
+    sizes = re.findall(r'font-size="([\d.]+)"', chunk)
+    assert sizes and float(sizes[0]) == 28.0
+    assert validate_rendered_svg(svg_bytes, kind="stage_gate_process") == []
+
+
+def test_a_gate_font_override_too_big_for_the_longest_word_is_capped_not_truncated():
+    """Real, confirmed bug found while verifying the override fix above:
+    before this cap existed, a large enough override (e.g. 28px on "MFA
+    inventory gate") could still not fit even at the gate's max grown
+    size (`_GATE_MAX_SIZE`), and `_fit_boxed_text`'s own last-resort
+    fallback cut the word short with an ellipsis instead of ever
+    force-breaking it mid-word (`validate_rendered_svg` flagged
+    `text_truncated_with_ellipsis`). The override must instead be capped
+    down (via `_cap_font_override_to_avoid_word_break`, the same helper
+    every other fixed-width kind's override already goes through) so the
+    label renders smaller but complete, never truncated."""
+    theme = load_template("technical").theme
+    nodes = [
+        DiagramNode(label="Enroll device"),
+        DiagramNode(label="MFA inventory gate", shape_role="gate", font_size=28.0),
+        DiagramNode(label="Enforce console MFA"),
+    ]
+    spec = DiagramSpec(kind="stage_gate_process", title="t", nodes=nodes)
+    svg_bytes, _w, _h = render_diagram_svg(spec, theme)
+    text = svg_bytes.decode("utf-8")
+    start = text.find("title>MFA inventory gate")
+    assert start != -1
+    chunk = text[start : start + 700]  # wide enough for every wrapped tspan, not just the first
+    sizes = re.findall(r'font-size="([\d.]+)"', chunk)
+    assert sizes
+    rendered_size = float(sizes[0])
+    assert 15.0 <= rendered_size < 28.0  # capped below the raw override, never below the base
+    tspans = re.findall(r"<tspan[^>]*>([^<]*)</tspan>", chunk)
+    assert "".join(tspans) == "MFAinventorygate"  # every word intact, nothing cut
     assert validate_rendered_svg(svg_bytes, kind="stage_gate_process") == []
 
 

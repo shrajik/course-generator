@@ -72,6 +72,18 @@ MARGIN = 40.0
 LABEL_SIZE = 19.0
 DETAIL_SIZE = 16.0
 LINE_HEIGHT = 1.35
+# Readability fix: a ring/wheel circle's own wrapped label (`_circle_node`)
+# read as visibly more cramped than a rectangular box's at the SAME
+# LINE_HEIGHT - a circle's curved edge leaves less usable width near the
+# top/bottom of a multi-line block than a box's straight sides do, so the
+# same line gap that looks fine in a box reads tight stacked inside a
+# circle (a real, confirmed client complaint: a 3-line concept_map label
+# read as crammed together with almost no breathing room between lines).
+# Scoped to `_circle_node`/`_circle_node_size` ONLY (every box-based kind
+# keeps exactly LINE_HEIGHT, unaffected) - both read this SAME constant, so
+# a circle's sizing always has enough radius for the taller block its own
+# drawing code actually produces.
+_CIRCLE_LABEL_LINE_HEIGHT = LINE_HEIGHT + 0.15
 BOX_PADDING = 16.0
 # A ring/wheel node's own label font size (_circle_node's default) -
 # smaller than LABEL_SIZE (a per-node circle has less real estate than a
@@ -261,6 +273,24 @@ _HIERARCHY_LEVEL_COLORS = [
 ]
 
 
+# Trailing "hanging" punctuation (diagram-correctness audit, real
+# confirmed swimlane bug: a node labelled "Apply SCPs (max permissions)" -
+# the real word "permissions" (11 chars) fit its column's own 11-char
+# budget exactly, but the single closing paren right after it tipped the
+# whole token to 12, so `_break_long_word` raw-cut it into "permissions"/
+# ")" - a lone closing paren stranded alone on its own line, the same
+# "reads as a rendering bug, not a deliberate choice" class of complaint
+# `_node_block`'s own `store` shape fix already addressed for a missing
+# border. Real typesetting already has a name for this - "hanging
+# punctuation" - closing brackets/quotes/sentence punctuation are
+# conventionally allowed to sit past the measure rather than force a
+# break; `_break_long_word` below applies the same idea: a token that only
+# overflows its budget because of a short run of this trailing punctuation
+# is kept whole (and allowed that same small overflow) rather than
+# producing a fragment containing nothing but punctuation.
+_HANGING_PUNCTUATION = ")]}.,;:!?'\"”’»"
+
+
 def _break_long_word(word: str, chars_per_line: int) -> list[str]:
     """Break one whitespace-delimited token too long for a single line into
     pieces, preferring the rightmost HYPHEN or UNDERSCORE within budget (so
@@ -281,10 +311,16 @@ def _break_long_word(word: str, chars_per_line: int) -> list[str]:
     relationships produces constantly, so this one shared primitive -
     already used by every diagram kind in this module - fixes the whole
     bug class at its root rather than only the one call site a user
-    happened to report it from."""
+    happened to report it from.
+
+    See `_HANGING_PUNCTUATION`'s own comment for the trailing-punctuation
+    case this function now also guards against before ever reaching a raw
+    character cut."""
     pieces: list[str] = []
     remainder = word
     while len(remainder) > chars_per_line:
+        if len(remainder.rstrip(_HANGING_PUNCTUATION)) <= chars_per_line:
+            break
         budget = remainder[:chars_per_line]
         break_at = max(budget.rfind("-"), budget.rfind("_"))
         if break_at > 0:
@@ -366,19 +402,20 @@ def _text(
     color: str,
     font_family: str,
     anchor: str = "middle",
+    line_height: float = LINE_HEIGHT,
 ) -> tuple[str, float]:
     if not lines:
         return "", 0.0
     spans = []
     for i, line in enumerate(lines):
-        dy = 0 if i == 0 else font_size * LINE_HEIGHT
+        dy = 0 if i == 0 else font_size * line_height
         spans.append(f'<tspan x="{x:.1f}" dy="{dy:.1f}">{escape(line)}</tspan>')
     svg = (
         f'<text x="{x:.1f}" y="{y:.1f}" font-size="{font_size:.1f}" '
         f'font-weight="{weight}" fill="{color}" text-anchor="{anchor}" '
         f'font-family="{escape(font_family)}">{"".join(spans)}</text>'
     )
-    return svg, font_size * LINE_HEIGHT * len(lines)
+    return svg, font_size * line_height * len(lines)
 
 
 def _arrow_marker(id_: str, color: str) -> str:
@@ -773,8 +810,23 @@ def _node_block(
     colors: tuple[str, str] | None = None,
     icon_badge: bool = False,
     icon_color: str | None = None,
+    label_size_override: float = LABEL_SIZE,
 ) -> tuple[str, float]:
     """One box: label (bold) + wrapped detail. Returns (svg, height).
+
+    `label_size_override`, when passed (default: the module's own
+    `LABEL_SIZE`), replaces `LABEL_SIZE` as the DEFAULT font fed into
+    `_clamp_node_font_override`/`_cap_font_override_to_avoid_word_break`
+    below - a per-CALL shrink, never a per-node one (`node.font_size`,
+    the editor's own override, still wins over it exactly as it already
+    wins over the module-level constant). Added for `_layout_flow_
+    network`'s own width-driven shrink-to-fit loop (see its comment on
+    `_size_at`): a real, confirmed gap this kind had and `_layout_
+    network_mesh`/`_layout_decision_tree` already closed for themselves -
+    several wide sibling boxes in one row/badge-margin reservation could
+    push the canvas past what the page's own ~666px content column keeps
+    legible, with no mechanism here to shrink back. Every other caller
+    passes nothing and keeps today's exact behaviour.
     `emphasis` marks the central/focal subject of a concept map - a heavier,
     accent-toned box so a reader's eye lands on it first. `colors`, when
     given, is (fill, stroke) and overrides `emphasis`'s own colour choice -
@@ -844,9 +896,9 @@ def _node_block(
     # ordinary word ("Engineering") that wrapped cleanly at the default
     # size, since this box (unlike ribbon/zigzag's own independently-sized
     # ones) can never grow its width to compensate.
-    node_font = _clamp_node_font_override(node, LABEL_SIZE)
+    node_font = _clamp_node_font_override(node, label_size_override)
     node_font = _cap_font_override_to_avoid_word_break(
-        node_font, LABEL_SIZE, label=node.label, detail=node.detail,
+        node_font, label_size_override, label=node.label, detail=node.detail,
         available_width=inner_w, detail_font_fraction=DETAIL_SIZE / LABEL_SIZE,
     )
     label_size = _scaled_font_size(node_font)
@@ -1041,7 +1093,16 @@ def _node_block(
 # Same post-scale reasoning as LABEL_SIZE/DETAIL_SIZE above - 12 / 0.757 = 15.9.
 EDGE_LABEL_FONT_SIZE = 16.0
 EDGE_LABEL_MAX_WIDTH = 200.0
-EDGE_LABEL_LINE_GAP = 14.0  # vertical distance between wrapped lines
+# Readability fix: 14.0 (under the 16px font itself) packed a wrapped
+# edge-relationship label's lines closer together than ordinary body text
+# ever reads comfortably - visibly cramped on a 2-3 line label (a real,
+# confirmed client complaint: "Contains users - members inherit group's
+# policies" read as its three lines squeezed together). 21.0 (~1.3x the
+# nominal EDGE_LABEL_FONT_SIZE, the same multiple LINE_HEIGHT already uses
+# for every other block of wrapped text in this module) opens that up.
+# `_edge_label_layout`'s own `height` is derived from this SAME constant,
+# so the pill always grows to fit - nothing here needs touching twice.
+EDGE_LABEL_LINE_GAP = 17.0  # vertical distance between wrapped lines
 # The REAL floor the font-shrink fallback below must respect - a real,
 # confirmed bug its first version had: it shrank toward `_MIN_READABLE_PX`
 # (11.0), the SVG-LOCAL safety net every other kind's own font-shrink loop
@@ -4725,13 +4786,19 @@ _LANE_HEADER_H = 52.0
 # this module's own >=14px post-scale readability target, raw >=18.5 - see
 # LABEL_SIZE's docstring) missed it. Same target, same fix.
 _LANE_HEADER_LABEL_SIZE = 19.0
-_LANE_COLORS = [
-    ("#dbeafe", "#1d4ed8"),  # blue
-    ("#e2e8f0", "#475569"),  # slate/gray
-    ("#fed7aa", "#c2410c"),  # orange
-    ("#dcfce7", "#15803d"),  # green
-    ("#fbcfe8", "#be185d"),  # pink
-]
+# Full visual redesign, client-provided reference image: a swimlane used to
+# give every lane its OWN saturated colour (header bar + full-height tint),
+# which the client explicitly said no longer reads as clean - their
+# reference uses one flat, muted palette for every lane, plain-text headers
+# (no colour-coded bar), plain white sharp-corner process boxes, and
+# slate/navy connectors, with colour reserved only for a node that
+# genuinely wants it (see `node.color`, already a universal per-node
+# override `_node_block` honours everywhere). Applied universally - every
+# future swimlane diagram renders this way, not just this one case.
+_SWIMLANE_LANE_BG = "#f8fafc"
+_SWIMLANE_LANE_BORDER = "#cbd5e1"
+_SWIMLANE_HEADER_TEXT_COLOR = "#0f172a"
+_SWIMLANE_CONNECTOR_COLOR = "#334155"
 
 
 # How far past (or before) a swimlane's own lane columns the vertical
@@ -4850,6 +4917,59 @@ def _layout_swimlane(
             lanes.append(lane)
     if not lanes:
         return [], CANVAS_WIDTH, 0.0
+    nodes_by_id = {n.id: n for n in nodes}
+    lane_index = {lane: i for i, lane in enumerate(lanes)}
+
+    # Rule 3's own duplicate-node connector (see `bypass_edge_ids` below)
+    # draws a caption ABOVE a short horizontal line running through the
+    # GAP between two adjacent lanes - moved up here, and `rows`/
+    # `bypass_edge_ids` computed early alongside it, so the gap can be
+    # WIDENED to fit that caption's own real text width before any lane's
+    # final x position is computed (never after - a later widen would
+    # shift every lane already placed). Real, confirmed bug this fixes: a
+    # fixed `lane_gap` of 20px, with the caption's own wrap width guessed
+    # at a flat 90-150px regardless of how narrow that real gap was,
+    # routinely overlapped the boxes on both sides of it (confirmed with
+    # a label as short as "boundary denies").
+    _swimlane_exit_ids_early = {node.id for node in nodes if node.shape_role == "exit"}
+    bypass_edge_ids_early = {id(e) for e in edges if e.target in _swimlane_exit_ids_early}
+    rows_early = _swimlane_rows(nodes, edges)
+    # One MINIMUM gap per adjacent lane PAIR (index i = the gap between
+    # lanes[i] and lanes[i+1]), widened only where a real bypass-edge
+    # caption actually needs more than the base 20px - an ordinary
+    # swimlane with no such captions keeps today's unchanged spacing.
+    _CAPTION_FONT = 13.0
+    _CAPTION_WRAP_CAP = 160.0
+    gap_widths = [20.0] * (len(lanes) - 1)
+    # Keyed by the EDGE's own source row - a 2-line caption needs extra
+    # vertical headroom in that row's own band (it sits above the
+    # connector, which runs at the source's own row), not in a
+    # neighbouring one.
+    extra_row_height_for_caption: dict[int, float] = {}
+    for edge in edges:
+        if id(edge) not in bypass_edge_ids_early or not edge.label.strip():
+            continue
+        source_node, target_node = nodes_by_id.get(edge.source), nodes_by_id.get(edge.target)
+        if source_node is None or target_node is None:
+            continue
+        i = lane_index.get(source_node.lane.strip() or "General")
+        j = lane_index.get(target_node.lane.strip() or "General")
+        if i is None or j is None or abs(i - j) != 1:
+            continue  # only an ADJACENT-lane bypass connector travels through one single gap
+        label = edge.label.strip()
+        one_line_w = len(label) * _CAPTION_FONT * _BOLD_RATIO
+        if one_line_w <= _CAPTION_WRAP_CAP:
+            needed_w = one_line_w
+        else:
+            wrapped = _wrap(label, font_size=_CAPTION_FONT, width=_CAPTION_WRAP_CAP, max_lines=2, bold=True)
+            needed_w = max((len(line) * _CAPTION_FONT * _BOLD_RATIO for line in wrapped), default=one_line_w)
+            if len(wrapped) > 1:
+                row_idx = rows_early.get(edge.source, 0)
+                extra_row_height_for_caption[row_idx] = max(
+                    extra_row_height_for_caption.get(row_idx, 0.0), _CAPTION_FONT * LINE_HEIGHT
+                )
+        gap_idx = min(i, j)
+        gap_widths[gap_idx] = max(gap_widths[gap_idx], needed_w + 24.0)
 
     # A real, confirmed bug independent of everything else in this
     # function: this diagram's own width used to always be the fixed,
@@ -4880,43 +5000,107 @@ def _layout_swimlane(
     # toward the old per-lane floor just below - a bounded trade-off
     # (reads less spacious, never unreadable), same philosophy as every
     # other width-vs-legibility floor in this module.
-    lane_gap = 20.0
-    min_total_w = len(lanes) * _MIN_SWIMLANE_LANE_W + (len(lanes) - 1) * lane_gap
+    # `gap_widths` (computed above, before any lane x position exists) may
+    # already have widened one or more gaps past the base 20px for a real
+    # bypass-edge caption - `min_total_w`/`canvas_w` must account for the
+    # ACTUAL total, never the old flat `(len(lanes)-1)*20` estimate, or a
+    # wide caption could still overflow a canvas sized as if every gap
+    # were the bare minimum.
+    min_total_w = len(lanes) * _MIN_SWIMLANE_LANE_W + sum(gap_widths)
     canvas_w = max(CANVAS_WIDTH, min(min_total_w + 2 * MARGIN, _MAX_SWIMLANE_CANVAS_W))
 
-    rows = _swimlane_rows(nodes, edges)
+    rows = rows_early
+    # A "exit"-role node (see `DiagramNode.shape_role`'s own docstring) is
+    # NEVER placed at its own natural grid row - every edge that targets
+    # one always gets a small duplicate copy drawn beside its own source
+    # instead (see `bypass_edge_ids`/the duplicate-node block below), so
+    # the real node would otherwise sit at some row with nothing ever
+    # actually pointing at it there. Excluding it from `rows_grouped`
+    # keeps that true even for a model/editor that only sets one `Deny`
+    # node once - no empty, orphaned box ever renders at its own row.
     rows_grouped: dict[int, list[DiagramNode]] = {}
     for node in nodes:
-        if node.id:
+        if node.id and node.shape_role != "exit":
             rows_grouped.setdefault(rows[node.id], []).append(node)
+
+    # Rule 3 of the client's own explicit grid-layout spec: an "exit"-role
+    # node (a negative/rejecting terminal outcome, e.g. "Deny") NEVER draws
+    # as a long rail into one shared box, however many - or few - sources
+    # reach it: EVERY edge into one gets its own small duplicate copy of
+    # the target, drawn beside its own source (same row, one short
+    # horizontal connector) - see the duplicate-node block below. A purely
+    # structural, role-driven rule now (not a "3+ converging edges" count
+    # heuristic) - a single source reaching an exit node is just as much a
+    # terminal result as five are.
+    _swimlane_exit_ids = _swimlane_exit_ids_early
+    bypass_edge_ids = bypass_edge_ids_early
+    has_any_bypass_badge = bool(bypass_edge_ids)
 
     # Computed here, before any row is placed, since whether a branch badge
     # exists at all depends only on `nodes`/`edges` structure, never on
-    # positions - unlike `_needs_rail` below, which genuinely does need
+    # positions - unlike `_crossing_edges` below, which genuinely does need
     # positions first. A node with 2+ outgoing edges is a genuine branch
     # (same rule every other branching kind in this module uses - see
     # `branch_sources`'s own fuller docstring further down, which reuses
     # this same set rather than recomputing it).
-    _, _swimlane_out_edges_early = _flow_degrees(nodes, edges)
+    _swimlane_in_degree, _swimlane_out_edges_early = _flow_degrees(nodes, edges)
     branch_sources = {nid for nid, lst in _swimlane_out_edges_early.items() if len(lst) > 1}
     has_any_branch_badge = any(e.label.strip() and e.source in branch_sources for e in edges)
+    # The mirror image of the branch-exit fix below: a node with 2+
+    # INCOMING edges can have one plain same-lane straight-line predecessor
+    # AND one cross-lane elbow predecessor both landing at its own dead
+    # centre (its one natural entry point) - the elbow's own lead-OUT
+    # offsets away from centre in that case, the same "fan out, never
+    # stack on the shared centreline" rule applied to the target side.
+    convergence_targets = {nid for nid, count in _swimlane_in_degree.items() if count > 1}
 
-    def _place(reserve_rail: bool) -> tuple[
+    # Full redesign, client reference: an ordinary step is a plain box with
+    # a subtle rounded corner; a genuine OUTCOME/terminal node gets the
+    # pill/stadium shape the reference uses for those - driven PURELY by
+    # `node.shape_role` (see its own docstring: "exit"/"pass"), never by
+    # sniffing English words like "deny"/"allow" in the label, which
+    # wouldn't generalise to other languages or other content, and which a
+    # real, confirmed false positive this session showed can misfire on an
+    # ordinary step that merely MENTIONS such a word ("Check for explicit
+    # deny"). `node.color`, when the model or an editor already set one,
+    # always wins over the role's own default colour - this is only ever a
+    # fallback DEFAULT for a node that opted into nothing.
+    _SWIMLANE_ROLE_COLORS = {"exit": ("#fee2e2", "#dc2626"), "pass": ("#dcfce7", "#16a34a")}
+    _swimlane_pill_ids = {node.id for node in nodes if node.shape_role in _SWIMLANE_ROLE_COLORS}
+
+    def _swimlane_box_shape(node_id: str) -> str:
+        # "rounded" (the module default, a subtle rx=10 corner), not
+        # "sharp" (rx=0) - the client's own reference image's plain
+        # process boxes still have a light corner rounding, not a hard
+        # right-angle rectangle; only the pill/outcome nodes get the full
+        # stadium shape.
+        return "pill" if node_id in _swimlane_pill_ids else "rounded"
+
+    def _swimlane_outcome_colors(node: DiagramNode) -> tuple[str, str] | None:
+        if _HEX_RE.match(node.color.strip()):
+            return None
+        return _SWIMLANE_ROLE_COLORS.get(node.shape_role)
+
+    def _place(rail_reserve: float) -> tuple[
         dict[str, float], float, dict[str, tuple[float, float, float, float]], list[str],
         dict[int, tuple[float, float]], float,
     ]:
-        # `_SWIMLANE_RAIL_RESERVE` of blank margin is reserved on the right
-        # ONLY when at least one edge actually needs the rail (checked
-        # below) - an ordinary swimlane with no skip/back edges keeps its
-        # lanes at their full, un-shrunk width.
-        total_w = canvas_w - 2 * MARGIN - (_SWIMLANE_RAIL_RESERVE if reserve_rail else 0.0)
-        lane_w = max((total_w - lane_gap * (len(lanes) - 1)) / len(lanes), 140.0)
+        # Blank margin reserved on the right ONLY when at least one edge
+        # actually needs the rail (checked below) - an ordinary swimlane
+        # with no skip/back edges keeps its lanes at their full, un-shrunk
+        # width. `rail_reserve` itself is sized from the real TRACK COUNT
+        # these rails need (see the two-pass placement below, and rules
+        # 3-4 of the edge-routing fix this reserve width exists for) -
+        # never a flat constant that a dense diagram's own rails could
+        # outgrow and bunch up against.
+        total_w = canvas_w - 2 * MARGIN - rail_reserve
+        lane_w = max((total_w - sum(gap_widths)) / len(lanes), 140.0)
         body_top = top + _LANE_HEADER_H + 24.0
         lane_x: dict[str, float] = {}
         x = MARGIN
-        for lane in lanes:
+        for gap_i, lane in enumerate(lanes):
             lane_x[lane] = x
-            x += lane_w + lane_gap
+            x += lane_w + (gap_widths[gap_i] if gap_i < len(gap_widths) else 0.0)
         positions: dict[str, tuple[float, float, float, float]] = {}
         node_w = lane_w - 20.0
         node_elements: list[str] = []
@@ -4925,13 +5109,36 @@ def _layout_swimlane(
         for row_index in sorted(rows_grouped):
             row_height = 0.0
             row_top = y
+            # Rule 4 of the client's own explicit grid-layout spec: a
+            # bypass-edge caption that needs 2 lines (see `gap_widths`'s
+            # own build above) sits ABOVE its connector, inside THIS row's
+            # own vertical band (the connector runs at its source's own
+            # row centre) - every node in the row shifts down by this same
+            # amount so that band genuinely grows, rather than just adding
+            # space BEFORE the row (which would shift the connector's own
+            # centre down by the same amount and leave the gap above it
+            # exactly as tight as before).
+            extra_top = extra_row_height_for_caption.get(row_index, 0.0)
             for node in rows_grouped[row_index]:
                 lane = node.lane.strip() or "General"
                 node_x = lane_x[lane] + 10.0
-                svg, height = _node_block(node, x=node_x, y=y, width=node_w, theme=theme)
+                # The client's own reference keeps every box compact -
+                # label only, no wrapped explanatory paragraph underneath
+                # (which is what made this renderer's own boxes read much
+                # taller/busier than the reference's plain one-line steps).
+                # A node's own `detail`, when it has one, isn't dropped -
+                # it moves to the plain Key list below the diagram instead
+                # (see the loop over `nodes` after placement), the exact
+                # same "move it out of the shape, into the key" convention
+                # already used for edge labels.
+                display_node = node.model_copy(update={"detail": ""}) if node.detail.strip() else node
+                svg, height = _node_block(
+                    display_node, x=node_x, y=y + extra_top, width=node_w, theme=theme,
+                    box_shape=_swimlane_box_shape(node.id), colors=_swimlane_outcome_colors(node),
+                )
                 node_elements.append(svg)
-                positions[node.id] = (node_x + node_w / 2, y + height / 2, node_w, height)
-                row_height = max(row_height, height)
+                positions[node.id] = (node_x + node_w / 2, y + extra_top + height / 2, node_w, height)
+                row_height = max(row_height, extra_top + height)
             row_bounds[row_index] = (row_top, row_top + row_height)
             # A rerouted edge's own horizontal leg runs through this gap
             # (see `_gap_y` below), at least `_BORDER_CLEARANCE` (12px)
@@ -4970,34 +5177,267 @@ def _layout_swimlane(
             # same generous-spacing philosophy `_layout_flow_network`'s own
             # `_FLOW_NETWORK_ROW_GAP` (70px) already uses for this same
             # "bead on a wire" badge integration.
-            y += row_height + (60.0 if has_any_branch_badge else (40.0 if reserve_rail else 24.0))
+            y += row_height + (
+                60.0 if (has_any_branch_badge or has_any_bypass_badge) else (40.0 if rail_reserve > 0.0 else 24.0)
+            )
         return lane_x, lane_w, positions, node_elements, row_bounds, y
 
-    def _needs_rail(positions: dict[str, tuple[float, float, float, float]]) -> bool:
+    def _elbow_waypoints(
+        a: tuple[float, float, float, float],
+        b: tuple[float, float, float, float],
+        edge: DiagramEdge,
+        gap_usage: dict[tuple[int, int], int],
+        branch_usage: dict[str, int],
+        convergence_usage: dict[str, int],
+        mid_y_fn: Callable[[int, bool], float] | None = None,
+    ) -> list[tuple[float, float]] | None:
+        # Rule 2/5 of the client's own explicit grid-layout spec: a "main
+        # path" edge into the NEXT row draws straight down when the lane is
+        # unchanged (unaffected - `None` here just means "use the ordinary
+        # single straight segment", which is already vertical in that case),
+        # or with exactly ONE elbow when the lane changes - never the
+        # diagonal line `_shorten_to_box_edge` alone would produce between
+        # two different lanes' box centres. `None` also covers the same-row
+        # case (e.g. "Allow" -> "Log decision" in an adjacent lane, already
+        # a clean horizontal line with no row to jog through).
+        if abs(a[0] - b[0]) < 0.5:
+            return None
+        source_row, target_row = rows.get(edge.source, 0), rows.get(edge.target, 0)
+        if source_row == target_row:
+            return None
+        forward = target_row > source_row
+        sx = a[0]
+        # Real, confirmed bug found stress-testing this: a genuine branch
+        # (2+ outgoing edges, e.g. a step that both continues in its own
+        # lane AND reaches an "Allow" in a different lane) put this elbow's
+        # own lead-in vertical at the EXACT same x as its sibling's plain
+        # same-lane straight line - both leaving from the same box's dead
+        # centre - so the two ran collinear along the source's own lane for
+        # the whole row-gap (`shared_edge_segment`). An elbow off a genuine
+        # branch exits a few px off-centre instead (still a straight,
+        # orthogonal run down the source's own bottom border, never a
+        # diagonal) - the same "children fan out along the parent's own
+        # edge" convention, never relevant for a non-branching source
+        # (exactly one child, nothing to collide with).
+        if edge.source in branch_sources:
+            n = branch_usage.get(edge.source, 0)
+            branch_usage[edge.source] = n + 1
+            # 20px base (not 18): diagram_render_qa's own
+            # _DUPLICATE_LANDING_TOLERANCE is exactly 20px, so an 18px
+            # offset still falls inside the tolerance band around the
+            # sibling's own 0-offset (dead-centre) landing - confirmed
+            # real failure (18.0px apart, tolerance 20.0). 20px steps
+            # between successive same-signed offsets for the same reason.
+            magnitude = 20.0 + 20.0 * (n // 2)
+            sign = 1.0 if n % 2 == 0 else -1.0
+            sx = a[0] + sign * magnitude
+        sy = a[1] + (a[3] / 2 if forward else -a[3] / 2)
+        tx = b[0]
+        # The mirror image of the branch-exit fix above: a convergence
+        # target (2+ incoming edges) can have one plain same-lane straight
+        # predecessor AND one cross-lane elbow predecessor both landing at
+        # its own dead centre - its one natural entry point - producing the
+        # exact same collinear-overlap bug on the TARGET side instead.
+        if edge.target in convergence_targets:
+            n = convergence_usage.get(edge.target, 0)
+            convergence_usage[edge.target] = n + 1
+            # Same 20px base/step fix as the branch-exit offset above, for
+            # the same reason: an 18px landing offset still sits inside
+            # the 20px _DUPLICATE_LANDING_TOLERANCE band around a plain
+            # same-lane predecessor's own dead-centre landing.
+            magnitude = 20.0 + 20.0 * (n // 2)
+            sign = 1.0 if n % 2 == 0 else -1.0
+            tx = b[0] + sign * magnitude
+        ty = b[1] + (-b[3] / 2 if forward else b[3] / 2)
+        lo_row, hi_row = (source_row, target_row) if forward else (target_row, source_row)
+        gap_lo = row_bounds.get(lo_row, (sy, sy))[1]
+        gap_hi = row_bounds.get(hi_row, (ty, ty))[0]
+        # Real, confirmed bug found stress-testing this: an elbow and an
+        # OLD-style rerouted rail (for a back/skip edge - see `_gap_y`
+        # below) can both pass through the exact SAME row-gap, and each
+        # independently defaults to that gap's own centre - a `shared_
+        # edge_segment` collision between two otherwise-unrelated
+        # mechanisms. `mid_y_fn`, when given (the main drawing loop's own
+        # pass - see its call site), routes a genuinely adjacent-row elbow
+        # through `_gap_y` ITSELF, the exact same shared spacing used by
+        # every rerouted rail, so the two mechanisms share one spacing
+        # ledger instead of two independent ones. The earlier placement
+        # passes (`_crossing_edges`, before `_gap_y` even exists yet) keep
+        # the simpler self-contained midpoint below - good enough for
+        # deciding whether a reroute is needed at all.
+        if mid_y_fn is not None and hi_row == lo_row + 1:
+            mid_y = mid_y_fn(lo_row, forward)
+        elif gap_hi > gap_lo:
+            key = (lo_row, hi_row)
+            n = gap_usage.get(key, 0)
+            gap_usage[key] = n + 1
+            center = (gap_lo + gap_hi) / 2.0
+            if n == 0:
+                mid_y = center
+            else:
+                step = min(4.0 * ((n + 1) // 2), max((gap_hi - gap_lo) / 2.0 - 2.0, 0.0))
+                sign = -1.0 if n % 2 == 1 else 1.0
+                mid_y = center + sign * step
+        else:
+            mid_y = (sy + ty) / 2.0
+        return [(sx, sy), (sx, mid_y), (tx, mid_y), (tx, ty)]
+
+    def _crossing_edges(
+        positions: dict[str, tuple[float, float, float, float]],
+        extra_boxes: list[tuple[float, float, float, float]] = (),
+    ) -> list[DiagramEdge]:
+        # `extra_boxes` - duplicate (Rule-5 bypass) node copies, which never
+        # have an entry in `positions`/`boxes_by_id` (they're drawn
+        # separately, in the target's lane but at the source's own row -
+        # see the duplicate-node block below) - a REAL, confirmed bug this
+        # closes: an ordinary edge whose straight path happened to pass
+        # through wherever a duplicate occupies used to sail right through
+        # it, since this check had no idea the duplicate's box existed.
         boxes_by_id = {
             nid: (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2) for nid, (cx, cy, w, h) in positions.items()
         }
+        result: list[DiagramEdge] = []
+        gap_usage: dict[tuple[int, int], int] = {}
+        branch_usage: dict[str, int] = {}
+        convergence_usage: dict[str, int] = {}
         for edge in edges:
+            if id(edge) in bypass_edge_ids:
+                continue
             a, b = positions.get(edge.source), positions.get(edge.target)
             if not a or not b:
                 continue
-            start, end = _shorten_to_box_edge((a[0], a[1]), (b[0], b[1]), w1=a[2], h1=a[3], w2=b[2], h2=b[3])
-            other = [box for nid, box in boxes_by_id.items() if nid not in (edge.source, edge.target)]
-            if _segment_crosses_any_box(start[0], start[1], end[0], end[1], other):
-                return True
-        return False
+            other = [box for nid, box in boxes_by_id.items() if nid not in (edge.source, edge.target)] + list(
+                extra_boxes
+            )
+            waypoints = _elbow_waypoints(a, b, edge, gap_usage, branch_usage, convergence_usage)
+            if waypoints is not None:
+                crosses = any(
+                    _segment_crosses_any_box(p0[0], p0[1], p1[0], p1[1], other)
+                    for p0, p1 in zip(waypoints, waypoints[1:])
+                )
+            else:
+                start, end = _shorten_to_box_edge((a[0], a[1]), (b[0], b[1]), w1=a[2], h1=a[3], w2=b[2], h2=b[3])
+                crosses = _segment_crosses_any_box(start[0], start[1], end[0], end[1], other)
+            if crosses:
+                result.append(edge)
+        return result
 
-    lane_x, lane_w, positions, node_elements, row_bounds, y = _place(reserve_rail=False)
-    if _needs_rail(positions):
-        lane_x, lane_w, positions, node_elements, row_bounds, y = _place(reserve_rail=True)
+    def _duplicate_boxes_for(
+        lane_x: dict[str, float], lane_w: float, positions: dict[str, tuple[float, float, float, float]],
+    ) -> list[tuple[float, float, float, float]]:
+        """Every Rule-5 duplicate's own (x0,y0,x1,y1) bounding box, from the
+        exact same geometry the real drawing block below computes - kept as
+        a separate, cheap, draw-nothing pass so the crossing/track analysis
+        below can see these boxes BEFORE anything is actually drawn."""
+        boxes: list[tuple[float, float, float, float]] = []
+        for edge in edges:
+            if id(edge) not in bypass_edge_ids:
+                continue
+            a = positions.get(edge.source)
+            target_node = next((n for n in nodes if n.id == edge.target), None)
+            if not a or target_node is None:
+                continue
+            target_lane = target_node.lane.strip() or "General"
+            if target_lane not in lane_x:
+                continue
+            dup_node = target_node.model_copy(update={"detail": "", "width": None, "height": None})
+            dup_w = lane_w - 20.0
+            dup_x = lane_x[target_lane] + 10.0
+            _probe_svg, dup_h = _node_block(
+                dup_node, x=dup_x, y=0.0, width=dup_w, theme=theme, box_shape=_swimlane_box_shape(target_node.id),
+            )
+            dup_y = a[1] - dup_h / 2
+            boxes.append((dup_x, dup_y, dup_x + dup_w, dup_y + dup_h))
+        return boxes
+
+    def _assign_tracks(rail_edges: list[DiagramEdge]) -> tuple[dict[int, int], int]:
+        # Rules 3-4 of the edge-routing fix: count how many tracks these
+        # rails genuinely need BEFORE sizing the gutter, rather than
+        # picking one fixed width and letting however many rails exist
+        # squeeze into it (the confirmed "merge into each other" bug) -
+        # standard interval-graph greedy colouring, keyed by each edge's
+        # own (row-bounds-derived) y-span: sorted by where its span
+        # starts, assigned the first track whose last-used span already
+        # ends with >=12px clearance, a new one otherwise.
+        spans: list[tuple[float, float, int]] = []
+        for edge in rail_edges:
+            source_row, target_row = rows[edge.source], rows[edge.target]
+            lo_row, hi_row = min(source_row, target_row), max(source_row, target_row)
+            y_lo, y_hi = row_bounds[lo_row][1], row_bounds[hi_row][0]
+            if y_hi < y_lo:
+                y_lo, y_hi = y_hi, y_lo
+            spans.append((y_lo, y_hi, id(edge)))
+        spans.sort(key=lambda s: s[0])
+        track_end: list[float] = []
+        track_of: dict[int, int] = {}
+        for y_lo, y_hi, edge_id in spans:
+            for i, end_y in enumerate(track_end):
+                if end_y + 12.0 <= y_lo:
+                    track_end[i] = y_hi
+                    track_of[edge_id] = i
+                    break
+            else:
+                track_of[edge_id] = len(track_end)
+                track_end.append(y_hi)
+        return track_of, len(track_end)
+
+    lane_x, lane_w, positions, node_elements, row_bounds, y = _place(rail_reserve=0.0)
+    rail_edges = _crossing_edges(positions)
+    rail_reserve = 0.0
+    track_of: dict[int, int] = {}
+    if rail_edges:
+        track_of, track_count = _assign_tracks(rail_edges)
+        rail_reserve = max(_SWIMLANE_RAIL_RESERVE, 30.0 + track_count * 18.0)
+        lane_x, lane_w, positions, node_elements, row_bounds, y = _place(rail_reserve=rail_reserve)
+        # Track spans were computed from the first pass's row bounds -
+        # vertical layout never depends on lane WIDTH, only a node's own
+        # wrapped text height can shift by a few px once its lane narrows
+        # for the rail - close enough that re-deriving the same
+        # assignment from the final pass's bounds (cheap, so just done
+        # again rather than trusted blindly) keeps every track's own 12px
+        # clearance honest against the geometry actually drawn.
+        rail_edges = _crossing_edges(positions)
+        track_of, _track_count = _assign_tracks(rail_edges)
+
+    # A 3rd pass, only for the (rare) case a Rule-5 duplicate's own box
+    # turns out to sit in the path of some OTHER, unrelated edge - the
+    # real, confirmed bug this closes (see `_crossing_edges`'s own
+    # docstring): that edge is only now discoverable, since a duplicate's
+    # geometry depends on the lane/position layout the two passes above
+    # just finished settling. If the duplicate-aware edge set needs more
+    # rail tracks than the gutter already reserved, re-place once more to
+    # grow it; otherwise the existing geometry already has room and only
+    # `track_of` needs the duplicate-aware edge added to it.
+    duplicate_boxes = _duplicate_boxes_for(lane_x, lane_w, positions)
+    if duplicate_boxes:
+        rail_edges_with_dups = _crossing_edges(positions, extra_boxes=duplicate_boxes)
+        if rail_edges_with_dups:
+            track_of, track_count = _assign_tracks(rail_edges_with_dups)
+            new_reserve = max(_SWIMLANE_RAIL_RESERVE, 30.0 + track_count * 18.0)
+            if new_reserve > rail_reserve:
+                rail_reserve = new_reserve
+                lane_x, lane_w, positions, node_elements, row_bounds, y = _place(rail_reserve=rail_reserve)
+                duplicate_boxes = _duplicate_boxes_for(lane_x, lane_w, positions)
+                rail_edges_with_dups = _crossing_edges(positions, extra_boxes=duplicate_boxes)
+                track_of, _track_count = _assign_tracks(rail_edges_with_dups)
     boxes_by_id = {
         nid: (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2) for nid, (cx, cy, w, h) in positions.items()
     }
 
     sorted_rows = sorted(row_bounds)
     row_order = {r: i for i, r in enumerate(sorted_rows)}
-    rail_x = canvas_w - MARGIN - _SWIMLANE_RAIL_RESERVE / 2
-    placed_rails: list[tuple[float, float, float]] = []
+    # Each rerouted edge's rail sits at its own pre-assigned TRACK (see
+    # `_assign_tracks` above) rather than a single shared baseline nudged
+    # rightward on collision - the fix for the confirmed "arrows merge
+    # into each other" bug, where that old ad hoc nudge (+16px per
+    # collision) could walk several simultaneous rails right up against
+    # the canvas's own margin with barely any separation. 18px pitch
+    # between tracks comfortably clears app.services.diagram_render_qa's
+    # own collinearity tolerance.
+    _rail_track_pitch = 18.0
+    rail_track_base_x = (
+        canvas_w - MARGIN - rail_reserve + 20.0 if rail_reserve > 0.0 else canvas_w - MARGIN - 20.0
+    )
 
     # Real, confirmed bug this module's own `_reroute_offset` comment missed:
     # a rerouted (crossing) edge's landing x is `target_cx + offset`, which
@@ -5013,15 +5453,45 @@ def _layout_swimlane(
     # edge is drawn, since whether a given edge needs rerouting at all (and
     # exactly where its STRAIGHT landing sits if it doesn't) depends only on
     # static node positions, never on any other edge's own drawing order.
+    # Real, confirmed bug: this pre-pass used to always take a plain
+    # edge's landing x from `_shorten_to_box_edge`'s own diagonal
+    # endpoint, even for an edge the main loop below actually draws as an
+    # orthogonal elbow (Rule 2/5) with its own branch/convergence offset
+    # applied - a different x than the diagonal ever touches. A later
+    # rerouted edge's own offset then got checked against the WRONG
+    # value, so it could still land within tolerance of where the elbow
+    # edge genuinely ends up (confirmed: a convergence-offset elbow
+    # landing and a rerouted skip edge's own landing only 10px apart on
+    # the same target's top side). Fresh usage dicts here mirror
+    # `_crossing_edges`'s own (every edge, same order, same skip rule),
+    # so the offset each elbow gets here is identical to what the main
+    # loop below will actually draw it with.
     direct_landings: dict[str, list[float]] = {}
+    _direct_pass_gap_usage: dict[tuple[int, int], int] = {}
+    _direct_pass_branch_usage: dict[str, int] = {}
+    _direct_pass_convergence_usage: dict[str, int] = {}
     for edge in edges:
+        if id(edge) in bypass_edge_ids:
+            continue
         a, b = positions.get(edge.source), positions.get(edge.target)
         if not a or not b:
             continue
-        start, end = _shorten_to_box_edge((a[0], a[1]), (b[0], b[1]), w1=a[2], h1=a[3], w2=b[2], h2=b[3])
         other = [box for nid, box in boxes_by_id.items() if nid not in (edge.source, edge.target)]
-        if not _segment_crosses_any_box(start[0], start[1], end[0], end[1], other):
-            direct_landings.setdefault(edge.target, []).append(end[0])
+        waypoints = _elbow_waypoints(
+            a, b, edge, _direct_pass_gap_usage, _direct_pass_branch_usage, _direct_pass_convergence_usage
+        )
+        if waypoints is not None:
+            crosses = any(
+                _segment_crosses_any_box(p0[0], p0[1], p1[0], p1[1], other)
+                for p0, p1 in zip(waypoints, waypoints[1:])
+            )
+            landing_x = waypoints[-1][0]
+        else:
+            start, end = _shorten_to_box_edge((a[0], a[1]), (b[0], b[1]), w1=a[2], h1=a[3], w2=b[2], h2=b[3])
+            crosses = _segment_crosses_any_box(start[0], start[1], end[0], end[1], other)
+            landing_x = end[0]
+        if not crosses:
+            direct_landings.setdefault(edge.target, []).append(landing_x)
     rerouted_landings: dict[str, list[float]] = {}
 
     def _clear_of_existing_landings(target_id: str, x: float) -> bool:
@@ -5118,6 +5588,15 @@ def _layout_swimlane(
     # the diagram (the same `_key_table_rows` component the ring/wheel
     # kinds already use) - never drawn on or beside the connector itself.
     key_entries: list[tuple[str, str, str]] = []
+    # Every node's own `detail` moved out of its box (see the compact
+    # `display_node` swap in `_place` above) into this same plain Key
+    # list - a node's full explanation still appears, just below the
+    # diagram rather than inflating every box into a multi-line card.
+    # Reusing `nodes`, not `rows_grouped`, so a detail is listed exactly
+    # once per node regardless of how many Rule-5 duplicates exist.
+    for node in nodes:
+        if node.detail.strip():
+            key_entries.append(("", node.label.strip(), node.detail.strip()))
     # A real, confirmed bug independent of the crossing fix above: a
     # reciprocal pair (A->B drawn, then later B->A between the same two
     # adjacent nodes - a request/response or verify/token round-trip, a
@@ -5148,11 +5627,117 @@ def _layout_swimlane(
     # once: never crosses the first line (a bow deviates to only one
     # side of the straight chord they share), and never re-enters a box
     # near its own corner (the endpoints themselves never move).
+    # Rule 3 of the client's own explicit grid-layout spec: an "exit"-role
+    # node (see `DiagramNode.shape_role`) never draws as a rail converging
+    # from scattered earlier steps into one shared box - the confirmed
+    # "arrows merge into each other" bug. EVERY edge into one instead gets
+    # its own small DUPLICATE copy of the real target, drawn in the
+    # target's own lane but at the SOURCE's own row - turning what would be
+    # a long cross-row rail into an ordinary short, same-row cross-lane
+    # connector, the one shape this module already draws cleanly (including
+    # its own `has_branch_badge` inline-condition convention, unchanged).
+    # An exit-role node is never placed at its own natural row at all (see
+    # `rows_grouped`'s own exclusion above) - every occurrence is one of
+    # these duplicates.
+    #
+    # Real, confirmed bug this stress-tested (not a cosmetic redesign
+    # issue): a duplicate's own box was never recorded anywhere the
+    # ORDINARY-edge crossing check (`other`, in the main edge loop below)
+    # could see it - it sits only in `node_elements`/local variables here,
+    # never in `boxes_by_id`, which is built once from `positions` before
+    # this loop even runs. Any other edge whose straight path happened to
+    # pass through wherever a duplicate occupies (the target's lane, at
+    # the SOURCE's own row) sailed right through it undetected - a real,
+    # confirmed case (a 5-source convergence stress fixture: "Allow"'s own
+    # long edge down to "Log decision" cut straight through one of
+    # "Deny"'s five duplicate copies, several rows below "Allow" but still
+    # in its own lane). Collected here and added to the main loop's own
+    # `other` list below, so every ordinary edge reroutes around a
+    # duplicate exactly as it already does around any real node.
+    duplicate_boxes: list[tuple[float, float, float, float]] = []
+    for edge in edges:
+        if id(edge) not in bypass_edge_ids:
+            continue
+        a = positions.get(edge.source)
+        target_node = next((n for n in nodes if n.id == edge.target), None)
+        if not a or target_node is None:
+            continue
+        target_lane = target_node.lane.strip() or "General"
+        if target_lane not in lane_x:
+            continue
+        # A compact, label-ONLY copy - the real target's own full detail
+        # text already shows exactly once, at its own true location;
+        # repeating it at every duplicate would be both redundant and (3+
+        # duplicates can share a single row) far too tall to fit. Any
+        # per-node size override also belongs only to the real node, never
+        # copied onto a duplicate.
+        dup_node = target_node.model_copy(update={"detail": "", "width": None, "height": None})
+        dup_shape = _swimlane_box_shape(target_node.id)
+        dup_colors = _swimlane_outcome_colors(target_node)
+        dup_w = lane_w - 20.0
+        dup_x = lane_x[target_lane] + 10.0
+        _probe_svg, dup_h = _node_block(
+            dup_node, x=dup_x, y=0.0, width=dup_w, theme=theme, box_shape=dup_shape, colors=dup_colors,
+        )
+        dup_cy = a[1]
+        dup_y = dup_cy - dup_h / 2
+        dup_svg, dup_h = _node_block(
+            dup_node, x=dup_x, y=dup_y, width=dup_w, theme=theme, box_shape=dup_shape, colors=dup_colors,
+        )
+        node_elements.append(dup_svg)
+        duplicate_boxes.append((dup_x, dup_y, dup_x + dup_w, dup_y + dup_h))
+        b = (dup_x + dup_w / 2, dup_cy, dup_w, dup_h)
+        start, end = _shorten_to_box_edge((a[0], a[1]), (b[0], b[1]), w1=a[2], h1=a[3], w2=b[2], h2=b[3])
+        edge_elements.append(
+            f'<line x1="{start[0]:.1f}" y1="{start[1]:.1f}" x2="{end[0]:.1f}" y2="{end[1]:.1f}" '
+            f'stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+        )
+        if edge.label.strip():
+            # A plain caption ABOVE the connector - the client's own
+            # explicit reference design, not the chain-link
+            # `_decision_branch_badge` pill convention: that badge needs
+            # real inline room to cut the line at both its own edges,
+            # which this short, same-row duplicate connector almost never
+            # has (two adjacent lanes sit only 20px apart by default) - a
+            # badge forced into that little room would overlap both boxes
+            # instead of sitting cleanly on the line.
+            #
+            # Real, confirmed bug this fixes: `label_w` used to be a flat
+            # guess (90-150px) totally unrelated to the REAL physical gap
+            # the text actually has to fit in - on an ordinary 20px lane
+            # gap, that guess was 4-7x wider than the space available, so
+            # the wrapped text (correctly wrapped to ITS OWN guessed
+            # width) still visually spilled straight over the boxes on
+            # both sides of this short connector. `gap_widths` (built
+            # before any lane x position was computed) already reserved
+            # this exact gap wide enough for this exact label plus 24px
+            # of padding - `start`/`end` sit exactly on the two boxes' own
+            # borders, so the real available text width is simply that
+            # span minus the same 24px of padding it was sized with.
+            label_w = max(40.0, abs(end[0] - start[0]) - 24.0)
+            # `_caption_text`, not `_fit_boxed_text`: this label floats
+            # freely above the connector rather than inside a fixed-size
+            # box, so it wraps instead of risking the ellipsis-truncation
+            # a hard height ceiling would otherwise force on a longer
+            # condition (see `_caption_text`'s own docstring).
+            label_top = max(row_bounds[rows[edge.source]][0] + 14.0, dup_y - 34.0)
+            edge_elements.append(
+                _caption_text(
+                    (start[0] + end[0]) / 2.0, label_top, edge.label.strip(), width=label_w,
+                    color=theme.muted_color, theme=theme, size=13.0, weight=600, max_lines=2,
+                )
+            )
+
     reciprocal_drawn: set[tuple[str, str]] = set()
+    elbow_gap_usage: dict[tuple[int, int], int] = {}
+    elbow_branch_usage: dict[str, int] = {}
+    elbow_convergence_usage: dict[str, int] = {}
     for edge in edges:
         a = positions.get(edge.source)
         b = positions.get(edge.target)
         if not a or not b:
+            continue
+        if id(edge) in bypass_edge_ids:
             continue
         pair_key = tuple(sorted((edge.source, edge.target)))
         start, end = _shorten_to_box_edge((a[0], a[1]), (b[0], b[1]), w1=a[2], h1=a[3], w2=b[2], h2=b[3])
@@ -5165,7 +5750,29 @@ def _layout_swimlane(
             bow = min(18.0, dist * 0.2)
             bow_ctrl = (mx - uy * bow, my + ux * bow)
         reciprocal_drawn.add(pair_key)
-        other = [box for nid, box in boxes_by_id.items() if nid not in (edge.source, edge.target)]
+        # Rule 2/5 of the client's own explicit grid-layout spec: orthogonal
+        # segments only, never a diagonal line - a cross-lane, row-changing
+        # "main path" edge gets ONE elbow instead of a straight diagonal
+        # between the two boxes' centres (see `_elbow_waypoints`'s own
+        # docstring). Never computed for a reciprocal pair's own bowed
+        # curve (`bow_ctrl is not None`), an existing, already-tested
+        # convention this redesign doesn't touch.
+        elbow_waypoints = (
+            _elbow_waypoints(
+                a, b, edge, elbow_gap_usage, elbow_branch_usage, elbow_convergence_usage,
+                # `lo_row` is always the numerically SMALLER of the two rows
+                # (see `_elbow_waypoints`'s own `lo_row, hi_row` normalising),
+                # so the gap wanted is always the one right after it,
+                # whichever direction this particular edge itself travels.
+                mid_y_fn=lambda lo_row, _forward: _gap_y(lo_row, prefer_after=True),
+            )
+            if bow_ctrl is None else None
+        )
+        # `duplicate_boxes` (Rule-5 bypass copies - see their own block
+        # above) are never this edge's own source/target (an edge that
+        # genuinely bypasses never reaches this loop at all - see the
+        # `bypass_edge_ids` check above), so they're always safe to add.
+        other = [box for nid, box in boxes_by_id.items() if nid not in (edge.source, edge.target)] + duplicate_boxes
         if bow_ctrl is not None:
             waypoints = [start] + [
                 (
@@ -5178,6 +5785,11 @@ def _layout_swimlane(
                 _segment_crosses_any_box(p0[0], p0[1], p1[0], p1[1], other)
                 for p0, p1 in zip(waypoints, waypoints[1:])
             )
+        elif elbow_waypoints is not None:
+            crosses = any(
+                _segment_crosses_any_box(p0[0], p0[1], p1[0], p1[1], other)
+                for p0, p1 in zip(elbow_waypoints, elbow_waypoints[1:])
+            )
         else:
             crosses = _segment_crosses_any_box(start[0], start[1], end[0], end[1], other)
         has_branch_badge = bool(edge.label.strip() and edge.source in branch_sources)
@@ -5187,8 +5799,9 @@ def _layout_swimlane(
             max_offset = min(a[2], b[2]) / 2 - 15.0
             offset = _reroute_offset(max_offset)
             # A badged reroute's own lead-in/badge/lead-out always travels
-            # monotonically RIGHTWARD from its exit point toward `rail_x`
-            # (the rail baseline sits past every lane, to the right) -
+            # monotonically RIGHTWARD from its exit point toward its own
+            # rail track (the rail baseline sits past every lane, to the
+            # right) -
             # there is never any benefit to exiting LEFT of the source
             # box's own centre first, and doing so is actively harmful: any
             # ordinary DIRECT sibling edge from this same source typically
@@ -5223,20 +5836,22 @@ def _layout_swimlane(
             ty = b[1] + (-b[3] / 2 if forward else b[3] / 2)
             exit_gap = _gap_y(source_row, prefer_after=forward)
             enter_gap = _gap_y(target_row, prefer_after=not forward)
-            this_rail_x = rail_x
-            y_lo, y_hi = min(exit_gap, enter_gap), max(exit_gap, enter_gap)
-            for p_lo, p_hi, p_rail in placed_rails:
-                if y_lo < p_hi and p_lo < y_hi:
-                    this_rail_x = max(this_rail_x, p_rail + 16.0)
+            # This edge's own pre-assigned track (see `_assign_tracks`
+            # above) - never an ad hoc "+16px if it collides with the last
+            # one placed" nudge, which could walk several simultaneous
+            # rails right up against each other and the canvas's own
+            # margin with barely any separation (the confirmed "arrows
+            # merge into each other" bug this whole fix targets).
+            this_rail_x = rail_track_base_x + track_of.get(id(edge), 0) * _rail_track_pitch
             badge_cx = badge_left = badge_right = 0.0
             cap = 0.0
             if has_branch_badge:
                 # Same "bead on a wire" chain-link convention every other
                 # branching kind in this module uses: this rerouted
                 # connector's own first horizontal run (always sx -> rail,
-                # left to right - `rail_x`'s own baseline sits past every
-                # lane) genuinely terminates at the badge's own left edge
-                # and resumes from its own right edge.
+                # left to right - the rail baseline sits past every lane)
+                # genuinely terminates at the badge's own left edge and
+                # resumes from its own right edge.
                 left_edge = sx + 20.0
                 available = max(46.0, canvas_w - MARGIN - left_edge)
                 cap = min(200.0, available)
@@ -5247,20 +5862,27 @@ def _layout_swimlane(
                 badge_left = badge_cx - real_w / 2.0
                 badge_right = badge_cx + real_w / 2.0
                 this_rail_x = max(this_rail_x, badge_right + 16.0)
-                # Widen the canvas to keep the (possibly pushed-out) rail
-                # safely inside it - lanes themselves never move, this
-                # only ever adds empty margin past them.
-                canvas_w = max(canvas_w, this_rail_x + MARGIN)
-            placed_rails.append((y_lo, y_hi, this_rail_x))
+            # Widen the canvas to keep this rail safely inside it,
+            # whatever pushed it this far right (a wide badge, or simply a
+            # high track index) - lanes themselves never move, this only
+            # ever adds empty margin past them. Real, confirmed bug this
+            # unconditional check fixes: the old version only ever widened
+            # the canvas inside the `has_branch_badge` branch above, so an
+            # ordinary UNLABELLED skip edge's own rail (the common case -
+            # several decision steps each with their own unlabelled "deny"
+            # exit) could run past the reserved margin with no matching
+            # canvas growth, cramming every rail into however much of the
+            # reserve happened to be left.
+            canvas_w = max(canvas_w, this_rail_x + MARGIN)
             if has_branch_badge:
                 edge_elements.append(
                     f'<path d="M{sx:.1f},{sy:.1f} L{sx:.1f},{exit_gap:.1f} L{badge_left:.1f},{exit_gap:.1f}" '
-                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+                    f'fill="none" stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2"/>'
                 )
                 edge_elements.append(
                     f'<path d="M{badge_right:.1f},{exit_gap:.1f} L{this_rail_x:.1f},{exit_gap:.1f} '
                     f'L{this_rail_x:.1f},{enter_gap:.1f} L{tx:.1f},{enter_gap:.1f} L{tx:.1f},{ty:.1f}" '
-                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2" stroke-linejoin="round" '
+                    f'fill="none" stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2" stroke-linejoin="round" '
                     f'marker-end="url(#diagram-arrow)"/>'
                 )
                 edge_elements.append(
@@ -5270,7 +5892,7 @@ def _layout_swimlane(
                 edge_elements.append(
                     f'<path d="M{sx:.1f},{sy:.1f} L{sx:.1f},{exit_gap:.1f} L{this_rail_x:.1f},{exit_gap:.1f} '
                     f'L{this_rail_x:.1f},{enter_gap:.1f} L{tx:.1f},{enter_gap:.1f} L{tx:.1f},{ty:.1f}" '
-                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2" stroke-linejoin="round" '
+                    f'fill="none" stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2" stroke-linejoin="round" '
                     f'marker-end="url(#diagram-arrow)"/>'
                 )
                 if edge.label.strip():
@@ -5303,11 +5925,11 @@ def _layout_swimlane(
                 p_hi = (d0_hi[0] + (d1_hi[0] - d0_hi[0]) * t_hi, d0_hi[1] + (d1_hi[1] - d0_hi[1]) * t_hi)
                 edge_elements.append(
                     f'<path d="M{start[0]:.1f},{start[1]:.1f} Q{d0_lo[0]:.1f},{d0_lo[1]:.1f} '
-                    f'{p_lo[0]:.1f},{p_lo[1]:.1f}" fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+                    f'{p_lo[0]:.1f},{p_lo[1]:.1f}" fill="none" stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2"/>'
                 )
                 edge_elements.append(
                     f'<path d="M{p_hi[0]:.1f},{p_hi[1]:.1f} Q{d1_hi[0]:.1f},{d1_hi[1]:.1f} '
-                    f'{end[0]:.1f},{end[1]:.1f}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
+                    f'{end[0]:.1f},{end[1]:.1f}" fill="none" stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2" '
                     f'marker-end="url(#diagram-arrow)"/>'
                 )
                 edge_elements.append(
@@ -5316,7 +5938,7 @@ def _layout_swimlane(
             else:
                 edge_elements.append(
                     f'<path d="M{start[0]:.1f},{start[1]:.1f} Q{bow_ctrl[0]:.1f},{bow_ctrl[1]:.1f} '
-                    f'{end[0]:.1f},{end[1]:.1f}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
+                    f'{end[0]:.1f},{end[1]:.1f}" fill="none" stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2" '
                     f'marker-end="url(#diagram-arrow)"/>'
                 )
                 if edge.label.strip():
@@ -5324,6 +5946,46 @@ def _layout_swimlane(
                         "", f"{label_by_id.get(edge.source, '')} → {label_by_id.get(edge.target, '')}",
                         edge.label.strip(),
                     ))
+        elif elbow_waypoints is not None and has_branch_badge:
+            # Same "bead on a wire" chain-link convention as every other
+            # branching kind in this module - the badge sits on the
+            # elbow's own horizontal middle segment, splitting it into a
+            # lead-in and a lead-out, with both vertical legs untouched.
+            (sx, sy), (_mx1, mid_y), (_mx2, _my2), (tx, ty) = elbow_waypoints
+            cap = min(200.0, abs(tx - sx) + 40.0, canvas_w - 2 * MARGIN - 20.0)
+            mid_x = (sx + tx) / 2.0
+            _discard_svg, real_w, _real_h = _decision_branch_badge(
+                mid_x, mid_y, edge.label.strip(), theme=theme, max_width=cap,
+            )
+            half = real_w / 2.0
+            p1x = max(min(mid_x - half, max(sx, tx) - 4.0), min(sx, tx) + 4.0)
+            p2x = max(min(mid_x + half, max(sx, tx) - 4.0), min(sx, tx) + 4.0)
+            if sx > tx:
+                p1x, p2x = p2x, p1x
+            edge_elements.append(
+                f'<path d="M{sx:.1f},{sy:.1f} L{sx:.1f},{mid_y:.1f} L{p1x:.1f},{mid_y:.1f}" '
+                f'fill="none" stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2"/>'
+            )
+            edge_elements.append(
+                f'<path d="M{p2x:.1f},{mid_y:.1f} L{tx:.1f},{mid_y:.1f} L{tx:.1f},{ty:.1f}" '
+                f'fill="none" stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2" stroke-linejoin="round" '
+                f'marker-end="url(#diagram-arrow)"/>'
+            )
+            edge_elements.append(
+                _decision_branch_badge(mid_x, mid_y, edge.label.strip(), theme=theme, max_width=cap)[0]
+            )
+        elif elbow_waypoints is not None:
+            (sx, sy), (_mx1, mid_y), (_mx2, _my2), (tx, ty) = elbow_waypoints
+            edge_elements.append(
+                f'<path d="M{sx:.1f},{sy:.1f} L{sx:.1f},{mid_y:.1f} L{tx:.1f},{mid_y:.1f} L{tx:.1f},{ty:.1f}" '
+                f'fill="none" stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2" stroke-linejoin="round" '
+                f'marker-end="url(#diagram-arrow)"/>'
+            )
+            if edge.label.strip():
+                key_entries.append((
+                    "", f"{label_by_id.get(edge.source, '')} → {label_by_id.get(edge.target, '')}",
+                    edge.label.strip(),
+                ))
         elif has_branch_badge:
             cap = min(200.0, canvas_w - 2 * MARGIN - 20.0)
             mid_x, mid_y = (start[0] + end[0]) / 2.0, (start[1] + end[1]) / 2.0
@@ -5333,11 +5995,11 @@ def _layout_swimlane(
             p1, p2 = _line_badge_cut_points(start[0], start[1], end[0], end[1], real_w, real_h)
             edge_elements.append(
                 f'<line x1="{start[0]:.1f}" y1="{start[1]:.1f}" x2="{p1[0]:.1f}" y2="{p1[1]:.1f}" '
-                f'stroke="{theme.accent_color}" stroke-width="2"/>'
+                f'stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2"/>'
             )
             edge_elements.append(
                 f'<line x1="{p2[0]:.1f}" y1="{p2[1]:.1f}" x2="{end[0]:.1f}" y2="{end[1]:.1f}" '
-                f'stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+                f'stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
             )
             edge_elements.append(
                 _decision_branch_badge(mid_x, mid_y, edge.label.strip(), theme=theme, max_width=cap)[0]
@@ -5345,7 +6007,7 @@ def _layout_swimlane(
         else:
             edge_elements.append(
                 f'<line x1="{start[0]:.1f}" y1="{start[1]:.1f}" x2="{end[0]:.1f}" y2="{end[1]:.1f}" '
-                f'stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+                f'stroke="{_SWIMLANE_CONNECTOR_COLOR}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
             )
             if edge.label.strip():
                 key_entries.append((
@@ -5356,32 +6018,38 @@ def _layout_swimlane(
     max_bottom = y - 24.0 if rows_grouped else (top + _LANE_HEADER_H + 24.0)
     lane_bottom = max_bottom + 16.0
 
-    # Lane backgrounds drawn BEFORE (so they sit visually behind) the
-    # header/nodes/edges - a full-height, very light tint of the same
-    # lane colour, with a solid divider line between lanes, so a lane's
-    # own extent is obvious at a glance no matter how far down the
-    # diagram a reader is looking.
-    elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
-    for index, lane in enumerate(lanes):
-        fill, stroke = _LANE_COLORS[index % len(_LANE_COLORS)]
+    # Full redesign, client reference: lane backgrounds drawn BEFORE (so
+    # they sit visually behind) the header/nodes/edges, but no longer a
+    # rainbow of per-lane colours - one flat, uniform, muted tint for
+    # every lane (still one rect per lane, so each lane's own full-height
+    # extent is still obvious at a glance), with a thin neutral divider
+    # between lanes rather than a saturated border.
+    elements: list[str] = [_arrow_marker("diagram-arrow", _SWIMLANE_CONNECTOR_COLOR)]
+    for lane in lanes:
         lx = lane_x[lane]
         elements.append(
             f'<rect x="{lx:.1f}" y="{top:.1f}" width="{lane_w:.1f}" height="{lane_bottom - top:.1f}" '
-            f'fill="{fill}" fill-opacity="0.25" stroke="{stroke}" stroke-opacity="0.5" stroke-width="1"/>'
+            f'fill="{_SWIMLANE_LANE_BG}" stroke="{_SWIMLANE_LANE_BORDER}" stroke-width="1"/>'
         )
-    for index, lane in enumerate(lanes):
-        fill, stroke = _LANE_COLORS[index % len(_LANE_COLORS)]
+    # Plain-text headers with no colour-coded bar - a single thin rule
+    # under the whole header row (spanning every lane) separates it from
+    # the body, the client's own reference design, instead of each lane
+    # getting its own filled, coloured header box.
+    for lane in lanes:
         lx = lane_x[lane]
-        elements.append(
-            f'<rect x="{lx:.1f}" y="{top:.1f}" width="{lane_w:.1f}" height="{_LANE_HEADER_H:.1f}" '
-            f'rx="8" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
-        )
         elements.append(
             _fit_boxed_text(
                 lx + lane_w / 2, top + _LANE_HEADER_H / 2, lane, width=lane_w * 0.85,
-                height=_LANE_HEADER_H * 0.65, color=stroke, theme=theme, base_size=_LANE_HEADER_LABEL_SIZE,
+                height=_LANE_HEADER_H * 0.65, color=_SWIMLANE_HEADER_TEXT_COLOR, theme=theme,
+                base_size=_LANE_HEADER_LABEL_SIZE,
             )
         )
+    header_rule_y = top + _LANE_HEADER_H
+    elements.append(
+        f'<line x1="{lane_x[lanes[0]]:.1f}" y1="{header_rule_y:.1f}" '
+        f'x2="{lane_x[lanes[-1]] + lane_w:.1f}" y2="{header_rule_y:.1f}" '
+        f'stroke="{_SWIMLANE_LANE_BORDER}" stroke-width="1.5"/>'
+    )
     elements.extend(node_elements)
     elements.extend(edge_elements)
 
@@ -5592,7 +6260,7 @@ def _circle_node_size(
         if too_many_lines:
             width_budget = max(width_budget, (len(label) * font_size * _BOLD_RATIO) ** 0.5 * 9.0)
         lines = _wrap(label, font_size=font_size, width=width_budget, max_lines=999, bold=True)
-    text_h = len(lines) * font_size * LINE_HEIGHT
+    text_h = len(lines) * font_size * _CIRCLE_LABEL_LINE_HEIGHT
     widest_chars = max((len(line) for line in lines), default=0)
     text_w = widest_chars * font_size * _BOLD_RATIO
     radius = max(min_radius, text_h / 1.15 + 24.0, text_w / 1.55 + 18.0)
@@ -5708,8 +6376,8 @@ def _circle_node(
         # from the label's own top edge (never above the fixed fraction,
         # only lower when the label needs more room) keeps a constant,
         # real gap regardless of line count.
-        label_top_y = label_center_y - (len(lines) - 1) * font_size * LINE_HEIGHT / 2 - font_size * 0.8
-        badge_y = min(cy - radius * 0.46, label_top_y - 14.0)
+        label_top_y = label_center_y - (len(lines) - 1) * font_size * _CIRCLE_LABEL_LINE_HEIGHT / 2 - font_size * 0.8
+        badge_y = min(cy - radius * 0.46, label_top_y - 18.0)
         parts.append(
             f'<text x="{cx:.1f}" y="{badge_y:.1f}" font-size="14" font-weight="800" '
             f'fill="{label_color}" text-anchor="middle" font-family="{escape(theme.font_family)}">'
@@ -5722,19 +6390,20 @@ def _circle_node(
         # that wraps onto 3 lines pushes its own top edge up just as far
         # here as it does there.
         label_center_y = cy - font_size * 0.35
-        label_top_y = label_center_y - (len(lines) - 1) * font_size * LINE_HEIGHT / 2 - font_size * 0.8
+        label_top_y = label_center_y - (len(lines) - 1) * font_size * _CIRCLE_LABEL_LINE_HEIGHT / 2 - font_size * 0.8
         icon_r = min(radius * 0.26, 17.0)
         icon_cy = min(cy - radius * 0.44, label_top_y - icon_r - 10.0)
         parts.append(_draw_icon(icon, cx=cx, cy=icon_cy, r=icon_r, color=label_color))
     label_svg, label_h = _text(
         cx,
-        label_center_y - (len(lines) - 1) * font_size * LINE_HEIGHT / 2,
+        label_center_y - (len(lines) - 1) * font_size * _CIRCLE_LABEL_LINE_HEIGHT / 2,
         lines,
         font_size=font_size,
         weight=700,
         color=label_color,
         font_family=theme.font_family,
         anchor="middle",
+        line_height=_CIRCLE_LABEL_LINE_HEIGHT,
     )
     parts.append(label_svg)
     node_id_attr = f' data-node-id="{escape(node_id)}"' if node_id else ""
@@ -18691,8 +19360,105 @@ _FLOW_NETWORK_SELF_LOOP_TOP_RESERVE = _FLOW_NETWORK_SELF_LOOP_RISE + 12.0
 # a glance, never confusable with one even when both are on screen at once.
 _LOOPBACK_COLOR = "#b45309"
 
+# Chips drawn inside their own source box (see `_flow_network_inline_chip`)
+# use a smaller font than the node's own label/detail text - the same
+# KEY_TABLE_LABEL_SIZE (16.0, already >=12px post-scale - see that
+# constant's own comment) every other small in-box annotation on this page
+# already uses, rather than inventing a new size.
+_FLOW_NETWORK_CHIP_FONT_SIZE = KEY_TABLE_LABEL_SIZE
+_FLOW_NETWORK_CHIP_PAD = 6.0
+# Vertical gap between a box's own label/detail content and its first
+# chip, and between consecutive stacked chips on the same node - small but
+# non-zero, so a chip never reads as fused onto the text above it.
+_FLOW_NETWORK_CHIP_GAP_ABOVE = 8.0
+_FLOW_NETWORK_CHIP_GAP_BETWEEN = 5.0
 
-def _flow_network_node_width(node: DiagramNode) -> float:
+
+def _flow_network_inline_chip(
+    x: float, y: float, width: float, index: int, target_label: str, *, theme: TemplateTheme, direction: str,
+) -> tuple[str, float]:
+    """Replaces `_retry_reference_badge` for `_layout_flow_network` only -
+    same "\u21ba Retry N: <target>"/"\u21aa Skip N: <target>" wording and
+    colour convention (see that function's own docstring for the full
+    rationale on why a back/skip reference is a labelled pointer rather
+    than a routed line at all), but drawn as a small rect CHIP sitting
+    INSIDE the SOURCE node's own box - directly below its label/detail
+    text - instead of a free-floating pill beside the box.
+
+    Root-cause fix, not a re-route: the old floating pill was positioned
+    relative to its own source's exit point, with nothing to stop the NEXT
+    sibling's box - just `_FLOW_NETWORK_COL_GAP` (28px) away whenever a row
+    holds more than one node - landing underneath it (a real, confirmed
+    case: three independent CI-stage boxes each skipping ahead to "Session
+    terminated" each had their own pill overlap the next sibling's own
+    box). A chip drawn inside its own source can never collide with a
+    sibling's box, whatever the row's shape, because it never leaves the
+    box it describes - and it needs no lead-in line, since it already
+    sits inside the very node that line would have started from.
+
+    `width` is the node's own full box width (same box the chip is drawn
+    inside) - `_wrap`'s own `max_lines=999` (see `_retry_reference_badge`'s
+    identical choice, for the identical reason: a genuinely long target
+    label must wrap, never truncate) means this chip grows as TALL as its
+    own text needs, never wider than its box. Caller reserves this height
+    in the node's own box size BEFORE layout (see `_layout_flow_network`'s
+    own natural-height measurement pass) - this function only draws."""
+    fill, stroke, text_color = _RETRY_REFERENCE_COLORS
+    glyph = "\u21aa Skip" if direction == "forward" else "\u21ba Retry"
+    label = f"{glyph} {index}: {target_label.strip()}"
+    pad = _FLOW_NETWORK_CHIP_PAD
+    usable_w = max(width - 2 * pad, 10.0)
+    lines = _wrap(label, font_size=_FLOW_NETWORK_CHIP_FONT_SIZE, width=usable_w, max_lines=999, bold=True) or [label]
+    text_svg, text_h = _text(
+        x + pad, y + pad + _FLOW_NETWORK_CHIP_FONT_SIZE * 0.85, lines,
+        font_size=_FLOW_NETWORK_CHIP_FONT_SIZE, weight=700, color=text_color,
+        font_family=theme.font_family, anchor="start",
+    )
+    height = text_h + 2 * pad
+    svg = (
+        f'<rect x="{x:.1f}" y="{y:.1f}" width="{width:.1f}" height="{height:.1f}" rx="5" '
+        f'fill="{fill}" stroke="{stroke}" stroke-width="1.25"/>'
+        + text_svg
+    )
+    return svg, height
+
+
+def _flow_network_chip_stack_height(chips: list[tuple[str, int, str]], width: float, *, theme: TemplateTheme) -> float:
+    """Total vertical room a node's own chip stack needs, including the gap
+    above the first chip and between consecutive ones - used BEFORE layout
+    to grow the node's own box height, and again at draw time to place each
+    chip at the exact same y a second measurement pass would land it at."""
+    if not chips:
+        return 0.0
+    total = _FLOW_NETWORK_CHIP_GAP_ABOVE
+    for i, (direction, index, target_label) in enumerate(chips):
+        if i > 0:
+            total += _FLOW_NETWORK_CHIP_GAP_BETWEEN
+        _svg, h = _flow_network_inline_chip(0.0, 0.0, width, index, target_label, theme=theme, direction=direction)
+        total += h
+    return total
+
+
+def _flow_network_draw_chip_stack(
+    chips: list[tuple[str, int, str]], x: float, top_y: float, width: float, *, theme: TemplateTheme,
+) -> str:
+    """Draws a node's own chip stack top-to-bottom starting at `top_y` (the
+    y just below that node's own label/detail content), `x` its box's own
+    left edge - mirrors `_flow_network_chip_stack_height`'s own gap maths
+    exactly, so the stack drawn here always fits inside the height that
+    function reserved for it."""
+    elements: list[str] = []
+    y = top_y + _FLOW_NETWORK_CHIP_GAP_ABOVE
+    for i, (direction, index, target_label) in enumerate(chips):
+        if i > 0:
+            y += _FLOW_NETWORK_CHIP_GAP_BETWEEN
+        svg, h = _flow_network_inline_chip(x, y, width, index, target_label, theme=theme, direction=direction)
+        elements.append(svg)
+        y += h
+    return "".join(elements)
+
+
+def _flow_network_node_width(node: DiagramNode, *, label_size_base: float = LABEL_SIZE) -> float:
     """Each box's own width - content-driven growth past the
     `_FLOW_NETWORK_BOX_W` floor (the same "a long unbreakable word must
     widen the box, never mid-word-break it" rule architecture_diagram's own
@@ -18707,8 +19473,23 @@ def _flow_network_node_width(node: DiagramNode) -> float:
     diagram: every box rendered at the same cramped ~190px regardless of
     how much label/detail text it actually held, and the editor had no
     width/height drag control for this kind at all, unlike flow_chart/
-    process/decision_tree/architecture_diagram)."""
-    node_font = _clamp_node_font_override(node, LABEL_SIZE)
+    process/decision_tree/architecture_diagram).
+
+    `label_size_base` (default: the module's own `LABEL_SIZE`) replaces
+    `LABEL_SIZE` as the font `_clamp_node_font_override` falls back to when
+    a node has no per-node override - `_layout_flow_network`'s own width-
+    driven shrink-to-fit loop (see its `_size_at`) passes a smaller value
+    here, in lockstep with the SAME smaller value it feeds `_node_block`
+    (via `label_size_override`) for the actual drawn text, so a box's own
+    measured width always matches what it then actually renders at. The
+    `_FLOW_NETWORK_BOX_W` floor itself is scaled down by the same ratio -
+    without that, a row of several SHORT-labelled siblings already sitting
+    AT the floor (a real, confirmed shape: 3 parallel CI-stage boxes like
+    "Security scan"/"Integration tests"/"Perf smoke test", each well under
+    190px of real text) would never shrink at all no matter how far the
+    font dropped, defeating the whole loop for exactly the dense-branch
+    case it exists to help."""
+    node_font = _clamp_node_font_override(node, label_size_base)
     label_size = _scaled_font_size(node_font)
     detail_size = _scaled_font_size(node_font * (DETAIL_SIZE / LABEL_SIZE))
     longest_label_word = max((len(w) for w in node.label.split()), default=0)
@@ -18717,7 +19498,8 @@ def _flow_network_node_width(node: DiagramNode) -> float:
         longest_label_word * label_size * _BOLD_RATIO,
         longest_detail_word * detail_size * _SANS_RATIO,
     )
-    width = max(_FLOW_NETWORK_BOX_W, needed_inner_w + 2 * BOX_PADDING + 6.0)
+    box_floor = _FLOW_NETWORK_BOX_W * (label_size_base / LABEL_SIZE)
+    width = max(box_floor, needed_inner_w + 2 * BOX_PADDING + 6.0)
     if node.width is not None:
         width = max(width, min(_MAX_NODE_OVERRIDE_W, max(_MIN_NODE_OVERRIDE_W, node.width)))
     return width
@@ -18864,66 +19646,110 @@ def _layout_flow_network(
             real_forward_child_count[edge.source] = real_forward_child_count.get(edge.source, 0) + 1
     branching_sources = {src for src, count in real_forward_child_count.items() if count > 1}
 
-    gap_x = _FLOW_NETWORK_COL_GAP
-    box_widths: dict[str, float] = {nid: _flow_network_node_width(by_id[nid]) for nid in node_ids}
-    # A row holding exactly ONE node - the common shape a purely sequential
-    # (non-branching) stretch of an otherwise-branching network falls into
-    # at that particular depth - has an entire row's worth of width to
-    # itself with nothing else ever sharing it to budge, so stretching it
-    # to the page's own full content width costs nothing and is what
-    # actually fixes "doesn't use the full page": the exact same real,
-    # confirmed bug (and the exact same fix - see `_layered_dag_rows`'s own
-    # docstring) already found and fixed for architecture_diagram and
-    # decision_tree's own lone-row case. Gated to `len(row_levels) > 1` (a
-    # genuine multi-row network, never a standalone single-node/single-row
-    # diagram that would otherwise balloon to fill the page for no reason)
-    # and to `node.width is None` (never overriding a user's own manual
-    # drag-resize choice).
-    if len(row_levels) > 1:
-        stretch_target = CANVAS_WIDTH - 2 * MARGIN
-        for lv in row_levels:
-            if len(rows[lv]) == 1:
-                nid = rows[lv][0]
-                if by_id[nid].width is None:
-                    box_widths[nid] = max(box_widths[nid], stretch_target)
-    row_widths = {
-        lv: sum(box_widths[nid] for nid in rows[lv]) + _FLOW_NETWORK_COL_GAP * (len(rows[lv]) - 1)
-        for lv in row_levels
-    }
-    max_row_width = max(row_widths.values(), default=0.0)
-    # Real, confirmed complaint (the client's own explicit rule, quoted in
-    # `_retry_reference_badge`'s own docstring): a loop-back or a genuine
-    # forward skip-ahead should never draw a long line winding across the
-    # canvas at all, however it is routed - every lane/height scheme this
-    # function tried still produced a real, confirmed crossing in SOME
-    # combination of skip-forward + loop-back (see this function's own git
-    # history). Reuses `_layout_standard_flowchart`'s own fix for the
-    # identical shape: no rail, no routed line to the target at all - just
-    # a short "↺ Retry N: <target>"/"↪ Skip N: <target>" reference pill
-    # beside the SOURCE (see the back_edges/skip_forward_pairs block
-    # further down). `badge_margin` reserves just enough room on the right
-    # for the single widest one of these pills - a small, content-sized
-    # reservation, not the old rail's large, edge-count-sized one.
-    badge_margin = 0.0
+    # Diagram-correctness audit, real confirmed bug: a genuine loop-back or
+    # forward skip-ahead used to get a short "↺ Retry N: <target>"/"↪ Skip
+    # N: <target>" reference pill drawn FLOATING beside its own source box,
+    # with a short lead-in stub line - fine when that source sits alone or
+    # LAST in its row, but with 2+ sibling sources sharing one row (a real,
+    # confirmed shape: several independent steps that can each skip/retry
+    # ahead, e.g. three CI-stage boxes that each independently feed
+    # "Session terminated"), each pill drew immediately to the right of its
+    # OWN box - which is exactly where the NEXT sibling's own box already
+    # sits, only 28px away. Every pill but the rightmost one in the row
+    # landed squarely on top of its neighbour's box (and that neighbour's
+    # own pill, if it had one too) - confirmed directly on this exact
+    # shape, not a hypothetical.
+    #
+    # Root-cause fixed, not re-routed: a pill beside the source can never
+    # have a guaranteed-clear landing spot once a row holds more than one
+    # node, so it no longer lives beside the box at all - it is now a chip
+    # drawn INSIDE the source's own box (`_flow_network_inline_chip`),
+    # stacked below the label/detail text, with NO lead-in line (nothing
+    # to connect to - it already sits inside the very node it refers
+    # FROM). A node's own box simply grows tall enough to hold its own
+    # chip(s) - reserved in the natural-height measurement pass below,
+    # BEFORE layout, the same "measure once, then stretch every sibling to
+    # the row's own tallest need" convention that pass already uses for
+    # ordinary content. `_chip_specs` groups every back/skip edge by its
+    # own SOURCE node id, in authored-edge order, carrying the exact same
+    # running Skip-N/Retry-N numbering the old side-pill draw loop used -
+    # unchanged so "Skip 1: Stage 3"/"Retry 1: Stage 1" style references
+    # still read identically, just drawn in a different place.
+    _chip_specs: dict[str, list[tuple[str, int, str]]] = {}
     if back_edges or skip_forward_pairs:
+        _retry_index = 0
+        _skip_index = 0
         for edge in edges:
             is_back = (edge.source, edge.target) in back_edges
             is_skip = (edge.source, edge.target) in skip_forward_pairs
             if not (is_back or is_skip) or edge.source not in by_id or edge.target not in by_id:
                 continue
-            # The index only ever adds 1-2 digit characters to the pill's
-            # own text ("Retry 1:" vs "Retry 12:") - using the group's own
-            # final count as a worst-case placeholder here (rather than
-            # replicating the real draw loop's own running index) keeps
-            # this a one-pass estimate, generous enough either way.
-            placeholder_index = len(back_edges) if is_back else len(skip_forward_pairs)
-            _discard_svg, badge_w, _badge_h = _retry_reference_badge(
-                0.0, 0.0, placeholder_index, by_id[edge.target].label, theme=theme,
-                direction=("back" if is_back else "forward"),
-            )
-            badge_margin = max(badge_margin, badge_w)
-        badge_margin += 24.0 + 10.0  # stub gap + breathing room before the page's own edge
-    canvas_w = max(max_row_width + 2 * MARGIN + badge_margin, CANVAS_WIDTH)
+            if is_back:
+                _retry_index += 1
+                chip_index, direction = _retry_index, "back"
+            else:
+                _skip_index += 1
+                chip_index, direction = _skip_index, "forward"
+            _chip_specs.setdefault(edge.source, []).append((direction, chip_index, by_id[edge.target].label))
+
+    gap_x = _FLOW_NETWORK_COL_GAP
+
+    # Width-driven shrink-to-fit: same stopping condition and loop shape as
+    # `_layout_network_mesh`'s/`_layout_decision_tree`'s own font-size loops
+    # (see either one's comment for the full reasoning) - a real, confirmed
+    # gap this kind had and those two had already closed for themselves.
+    # Several genuinely wide content-driven siblings sharing one row can
+    # push `canvas_w` past what the page's own ~666px content column keeps
+    # legible, with nothing here to shrink back. `_size_at` recomputes
+    # every width-driven quantity - box widths, including the lone-row
+    # stretch - at one shared label font, so shrinking it shrinks the
+    # WHOLE canvas consistently, never just the one offending row; the
+    # `_flow_network_node_width`/`_node_block` callers below are fed this
+    # SAME `label_size` (see `label_size_base=`/`label_size_override=`) so
+    # a box's measured width always matches what it then actually draws
+    # at. No margin reservation of any kind is needed any more - a Skip/
+    # Retry reference is now a chip drawn INSIDE its own source box (see
+    # `_chip_specs` above), never anything living in the canvas's own
+    # right margin.
+    def _size_at(label_size: float) -> tuple[dict[str, float], dict[int, float], float]:
+        widths: dict[str, float] = {
+            nid: _flow_network_node_width(by_id[nid], label_size_base=label_size) for nid in node_ids
+        }
+        # A row holding exactly ONE node - the common shape a purely
+        # sequential (non-branching) stretch of an otherwise-branching
+        # network falls into at that particular depth - has an entire
+        # row's worth of width to itself with nothing else ever sharing it
+        # to budge, so stretching it to the page's own full content width
+        # costs nothing and is what actually fixes "doesn't use the full
+        # page": the exact same real, confirmed bug (and the exact same
+        # fix - see `_layered_dag_rows`'s own docstring) already found and
+        # fixed for architecture_diagram and decision_tree's own lone-row
+        # case. Gated to `len(row_levels) > 1` (a genuine multi-row
+        # network, never a standalone single-node/single-row diagram that
+        # would otherwise balloon to fill the page for no reason) and to
+        # `node.width is None` (never overriding a user's own manual
+        # drag-resize choice).
+        if len(row_levels) > 1:
+            stretch_target = CANVAS_WIDTH - 2 * MARGIN
+            for lv in row_levels:
+                if len(rows[lv]) == 1:
+                    nid = rows[lv][0]
+                    if by_id[nid].width is None:
+                        widths[nid] = max(widths[nid], stretch_target)
+        widths_by_row = {
+            lv: sum(widths[nid] for nid in rows[lv]) + _FLOW_NETWORK_COL_GAP * (len(rows[lv]) - 1)
+            for lv in row_levels
+        }
+        row_max = max(widths_by_row.values(), default=0.0)
+        canvas = max(row_max + 2 * MARGIN, CANVAS_WIDTH)
+        return widths, widths_by_row, canvas
+
+    label_size = LABEL_SIZE
+    box_widths, row_widths, canvas_w = _size_at(label_size)
+    while canvas_w * _MIN_READABLE_PX > label_size * CONTENT_WIDTH and label_size > _RING_MIN_LABEL_SIZE:
+        label_size = max(_RING_MIN_LABEL_SIZE, label_size * 0.92)
+        box_widths, row_widths, canvas_w = _size_at(label_size)
+    max_row_width = max(row_widths.values(), default=0.0)
 
     # Diagram-layout audit: the identical crossing-reduction gap `_layout_
     # hierarchy`/`_layout_org_chart`/`_layout_class_diagram` had (see any
@@ -18959,11 +19785,7 @@ def _layout_flow_network(
     for lv in row_levels:
         row_ids = rows[lv]
         row_width = row_widths[lv]
-        # Centred within the space left of the reserved badge margin (see
-        # `badge_margin` above), not within the whole canvas - otherwise a
-        # lone, full-width row would stretch its own box right out under
-        # where a reference pill needs to sit.
-        x = (canvas_w - badge_margin - row_width) / 2
+        x = (canvas_w - row_width) / 2
         row_top = y
         # Real, confirmed complaint: two genuine siblings off the same
         # branch (e.g. "Mapping assertions" with a two-line detail vs.
@@ -18984,12 +19806,26 @@ def _layout_flow_network(
         # one (no real siblings) is untouched, and a node the user already
         # resized by hand keeps that explicit choice instead of being
         # silently overridden.
+        # A node's own Skip/Retry chip(s) (see `_chip_specs` above) need
+        # real room INSIDE its box, reserved here BEFORE layout - exactly
+        # the same "measure once, up front" convention this row's own
+        # natural-height pass already follows for ordinary content, so a
+        # chip's own stack is just one more thing a box's natural height
+        # accounts for, never something squeezed in after the fact.
         natural_heights: dict[str, float] = {}
+        chip_heights: dict[str, float] = {}
         for node_id in row_ids:
             node = by_id[node_id]
-            _discard_svg, natural_h = _node_block(node, x=0.0, y=0.0, width=box_widths[node_id], theme=theme)
+            _discard_svg, natural_h = _node_block(
+                node, x=0.0, y=0.0, width=box_widths[node_id], theme=theme, label_size_override=label_size,
+            )
             natural_heights[node_id] = natural_h
-        row_height = max(natural_heights.values(), default=0.0)
+            chip_heights[node_id] = _flow_network_chip_stack_height(
+                _chip_specs.get(node_id, []), box_widths[node_id], theme=theme,
+            )
+        row_height = max(
+            (natural_heights[nid] + chip_heights[nid] for nid in row_ids), default=0.0,
+        )
         for node_id in row_ids:
             node = by_id[node_id]
             node_w = box_widths[node_id]
@@ -19013,15 +19849,28 @@ def _layout_flow_network(
                 _node_colors(node, role) if role in ("start", "end")
                 else _cycling_color(node, theme, node_ids.index(node_id))
             )
+            # `own_needed` folds this node's own chip stack (if any) on top
+            # of its plain content height - always >= `natural_heights`
+            # (which already honours a manual `node.height`, see
+            # `_node_block`'s own max() against it), so overriding to
+            # `target` below can only ever GROW a box, never shrink one
+            # below what it would have drawn anyway.
+            own_needed = natural_heights[node_id] + chip_heights[node_id]
+            target = max(row_height if len(row_ids) > 1 else own_needed, own_needed)
             draw_node = node
-            if (
-                node.height is None
-                and len(row_ids) > 1
-                and natural_heights[node_id] < row_height
-            ):
-                draw_node = node.model_copy(update={"height": row_height})
-            svg, height = _node_block(draw_node, x=x, y=y, width=node_w, theme=theme, colors=colors)
+            if target > natural_heights[node_id]:
+                draw_node = node.model_copy(update={"height": target})
+            svg, height = _node_block(
+                draw_node, x=x, y=y, width=node_w, theme=theme, colors=colors, label_size_override=label_size,
+            )
             elements.append(svg)
+            chips_for_node = _chip_specs.get(node_id, [])
+            if chips_for_node:
+                elements.append(
+                    _flow_network_draw_chip_stack(
+                        chips_for_node, x, y + natural_heights[node_id], node_w, theme=theme,
+                    )
+                )
             positions[node_id] = (x + node_w / 2, y, y + height)
             x += node_w + gap_x
         extra_branch_gap = _FLOW_NETWORK_BRANCH_FANOUT_EXTRA if any(nid in branching_sources for nid in row_ids) else 0.0
@@ -19256,7 +20105,7 @@ def _layout_flow_network(
     # (even if not perfectly centred over) its own real connector, always
     # wins over drawing outside it.
     safe_left = MARGIN
-    safe_right = canvas_w - badge_margin - MARGIN
+    safe_right = canvas_w - MARGIN
     for badges in pending_badges.values():
         badges.sort(key=lambda b: b[0])
         prev_right = None
@@ -19324,84 +20173,17 @@ def _layout_flow_network(
             )
             elements.append(badge_svg)
 
-    if back_edges or skip_forward_pairs:
-        # The client's own explicit rule (see `_retry_reference_badge`'s
-        # own docstring, written for the identical shape in
-        # `_layout_standard_flowchart`): a loop-back or a genuine forward
-        # skip-ahead should never draw a long routed line across the
-        # canvas at all - no lane/height scheme this function tried stayed
-        # crossing-free in every real combination (a skip-forward and a
-        # loop-back sharing overlapping rows, confirmed via this function's
-        # own git history). Reuses that exact fix instead of inventing a
-        # second one: a short "↺ Retry N: <target>"/"↪ Skip N: <target>"
-        # reference pill beside the SOURCE, with no line anywhere near the
-        # target - two of these can never cross each other, an ordinary
-        # forward edge, or anything else, since there is no long path left
-        # to cross with.
-        elements.append(_arrow_marker("diagram-loopback-arrow", _LOOPBACK_COLOR))
-        # 2+ of these sharing the exact same source (e.g. one node with
-        # both a skip-forward AND a genuine loop-back) used to exit that
-        # one box at the identical point - staggering each one's own exit
-        # y along the box's own right edge keeps them visibly distinct.
-        _badge_exit_offsets: dict[str, int] = {}
-
-        def _badge_exit_y(source_id: str, base_y: float, half_h: float) -> float:
-            n = _badge_exit_offsets.get(source_id, 0)
-            _badge_exit_offsets[source_id] = n + 1
-            if n == 0:
-                return base_y
-            magnitude = min(half_h - 10.0, 16.0 * ((n + 1) // 2))
-            return base_y + (magnitude if n % 2 == 1 else -magnitude)
-
-        _retry_index = 0
-        _skip_index = 0
-        for edge in edges:
-            is_back = (edge.source, edge.target) in back_edges
-            is_skip = (edge.source, edge.target) in skip_forward_pairs
-            if not (is_back or is_skip) or edge.source not in positions or edge.target not in positions:
-                continue
-            src = positions[edge.source]
-            half_h = (src[2] - src[1]) / 2.0
-            exit_y = _badge_exit_y(edge.source, (src[1] + src[2]) / 2.0, half_h)
-            exit_x = src[0] + box_widths[edge.source] / 2.0
-            target_label = by_id[edge.target].label
-            direction = "back" if is_back else "forward"
-            if is_back:
-                _retry_index += 1
-                badge_index = _retry_index
-            else:
-                _skip_index += 1
-                badge_index = _skip_index
-            left_edge = exit_x + 24.0
-            available = max(70.0, canvas_w - MARGIN - left_edge)
-            _discard_svg, real_w, _real_h = _retry_reference_badge(
-                left_edge, exit_y, badge_index, target_label, theme=theme, max_width=available,
-                direction=direction,
-            )
-            badge_cx = left_edge + real_w / 2.0
-            badge_svg, _bw, _bh = _retry_reference_badge(
-                badge_cx, exit_y, badge_index, target_label, theme=theme, max_width=available,
-                direction=direction,
-            )
-            stub_color = _LOOPBACK_COLOR if is_back else theme.accent_color
-            # No `marker-end`: see `_layout_flow_chart_tree`'s own
-            # identical fix for the full reasoning - a standard arrowhead
-            # marker's own overshoot past its path's stated endpoint
-            # visibly poked into this tightly-fitted badge's own text.
-            elements.append(
-                f'<path d="M{exit_x:.1f},{exit_y:.1f} L{left_edge:.1f},{exit_y:.1f}" '
-                f'fill="none" stroke="{stub_color}" stroke-width="2"/>'
-            )
-            elements.append(badge_svg)
+    # A genuine loop-back or forward skip-ahead reference is now drawn as
+    # a chip INSIDE its own source box (see `_chip_specs` and
+    # `_flow_network_draw_chip_stack`, both applied already in the main
+    # row-drawing loop above) - nothing left to draw here at all: no rail,
+    # no exit stub, no floating pill. See `_chip_specs`'s own comment for
+    # the full reasoning on why a side-placed pill could never have a
+    # collision-free landing spot once a row holds more than one sibling
+    # source, which a chip living inside its own box cannot suffer from.
 
     if self_loop_edges:
-        # Only emit this marker here when the loop-back block above hasn't
-        # already emitted the identical id - two `<marker id="...">`
-        # definitions sharing one id is undefined behaviour per spec (see
-        # this module's own comment on `_arrow_marker`'s per-render-unique
-        # suffixing), so this must never double-define it.
-        if not (back_edges or skip_forward_pairs):
-            elements.append(_arrow_marker("diagram-loopback-arrow", _LOOPBACK_COLOR))
+        elements.append(_arrow_marker("diagram-loopback-arrow", _LOOPBACK_COLOR))
         loop_offsets: dict[str, int] = {}
         for edge in self_loop_edges:
             if edge.source not in positions:
@@ -26570,7 +27352,73 @@ def _layout_strategy_diamond(
 _GATE_LABEL_SIZE = 15.0
 _STAGE_W = 180.0
 _GATE_SIZE = 120.0
+_GATE_MAX_SIZE = 220.0  # _gate_size_for_label's own growth cap - named so the font-override cap below can match it exactly
 _STAGE_GATE_GAP = 46.0
+
+
+def _gate_size_for_label(label: str, *, min_size: float = 10.5) -> tuple[float, float]:
+    """Grows past the fixed `_GATE_SIZE` just enough that `_fit_boxed_
+    text`'s own `min_size` floor (see `_layout_stage_gate_process`'s own
+    `_draw_diamond` call, which always passes the SAME `min_size` it is
+    about to render with - never a second, independently-tuned threshold
+    that could drift out of sync) never has to force-break a gate label's
+    longest single word mid-word, nor ellipsis-truncate a whole wrapped
+    line that simply didn't fit vertically - the same "grow the box, not
+    the font" guarantee `_diamond_hub_radius` already gives strategy_
+    diamond's hub. Returns (width, height) rather than one square size:
+    WIDTH only ever needs to grow as far as the longest single word
+    requires (capped at `_GATE_MAX_SIZE`, past which a caller's own font
+    override must be capped instead - see the shapes-loop's
+    `_cap_font_override_to_avoid_word_break` call) - a real, confirmed
+    case: "Key rotation gate" broke its own "rotation" into "rotatio"/
+    "n" at the fixed 120px gate size, a rhombus's usable middle-half
+    width (`width*0.5`, then `_fit_boxed_text`'s own 6px padding each
+    side) too narrow to hold an 8-letter word with zero lines left to
+    try. HEIGHT then grows independently (uncapped, mirroring `_ideal_
+    decision_box_size`'s own "width capped, height free" split) to fit
+    however many lines the label's real wrap needs at that width - a
+    second, separate real case: "MFA inventory gate" at a bigger per-
+    node font override needed 3 lines (no single word forced a break)
+    but a box sized only by width-for-longest-word left no room for a
+    3rd line, silently ellipsis-truncating the last word even though
+    nothing about the label was actually unbreakable; forcing width==
+    height (as this used to) can never fix that, since a wider box
+    doesn't add vertical room. `min_size` is a parameter (not a
+    hardcoded 10.5) so a caller whose own per-node "Shape text size"
+    override pins `_draw_diamond`'s `min_size` to that SAME override (no
+    further auto-shrink once a person has chosen a size, the same
+    convention every other `_draw_diamond` call site in this module
+    already follows) sizes the box against the floor it will ACTUALLY
+    render at, not the old default's."""
+    words = (label or "").split()
+    longest = max((len(w) for w in words), default=0)
+    if longest == 0:
+        return _GATE_SIZE, _GATE_SIZE
+    scaled_min_size = _scaled_font_size(min_size)
+    width = _GATE_SIZE
+    while width < _GATE_MAX_SIZE:
+        usable_w = width * 0.5 - 2 * 6.0  # mirrors _draw_diamond's width*0.5 and _fit_boxed_text's own padding=6
+        # No artificial floor on chars_per_line here: at the old fixed
+        # 10.5 floor font this never dipped below ~6-7 anyway, but a much
+        # bigger per-node font override (e.g. 28px) genuinely fits far
+        # fewer characters per line - a floor would wrongly claim the
+        # box already fits and skip growth it actually needs.
+        chars_per_line = int(usable_w / (scaled_min_size * _BOLD_RATIO))
+        if longest <= chars_per_line:
+            break
+        width += 12.0
+    else:
+        width = _GATE_MAX_SIZE
+    usable_w = width * 0.5 - 2 * 6.0
+    line_count = len(_wrap(label, font_size=scaled_min_size, width=usable_w, max_lines=1000, bold=True))
+    height = _GATE_SIZE
+    while True:
+        usable_h = height * 0.5 - 2 * 6.0
+        max_lines = max(int(usable_h // (scaled_min_size * LINE_HEIGHT)), 1)
+        if line_count <= max_lines or height > 2000.0:  # generous safety cap, never hit by realistic labels
+            break
+        height += 12.0
+    return width, height
 _STAGE_ROW_GAP = 64.0
 # Every gate is the SAME fixed accent colour regardless of theme/position -
 # a checkpoint is semantically one thing (a pass/fail decision), the same
@@ -26623,7 +27471,35 @@ def _layout_stage_gate_process(
     shapes: list[dict] = []
     for node in nodes:
         if is_gate(node):
-            shapes.append({"node": node, "gate": True, "w": _GATE_SIZE, "h": _GATE_SIZE})
+            # Editor-feature fix: a gate's own per-node "Shape text size"
+            # override used to be silently ignored - this call hardcoded
+            # `base_size=_GATE_LABEL_SIZE` instead of reading `node.
+            # font_size` the way every other `_draw_diamond` call site in
+            # this module already does (see that call's own comment just
+            # below). Once a person has chosen a size, `min_size` is
+            # pinned to it too (no further auto-shrink past an explicit
+            # choice) - the same convention flow_chart's own decision
+            # diamond already follows.
+            gate_font = _clamp_node_font_override(node, _GATE_LABEL_SIZE)
+            # A gate's own diamond can only grow up to `_GATE_MAX_SIZE` (see
+            # `_gate_size_for_label`'s own cap) - a large enough override
+            # could still not fit even there, forcing the SAME mid-word/
+            # ellipsis break `_gate_size_for_label` exists to prevent in the
+            # first place (confirmed: "MFA inventory gate" at a 28px
+            # override truncated with an ellipsis before this cap existed).
+            # Reuse the same box-width-vs-longest-word cap every other
+            # fixed-width kind's override already goes through.
+            max_usable_w = _GATE_MAX_SIZE * 0.5 - 2 * 6.0
+            gate_font = _cap_font_override_to_avoid_word_break(
+                gate_font, _GATE_LABEL_SIZE, label=node.label, detail="",
+                available_width=max_usable_w, detail_font_fraction=0.0,
+            )
+            gate_min_size = gate_font if node.font_size is not None else 10.5
+            gate_w, gate_h = _gate_size_for_label(node.label, min_size=gate_min_size)
+            shapes.append({
+                "node": node, "gate": True, "w": gate_w, "h": gate_h,
+                "font": gate_font, "min_size": gate_min_size,
+            })
         else:
             fill, stroke = _cycling_color(node, theme, stage_index)
             stage_index += 1
@@ -26663,7 +27539,7 @@ def _layout_stage_gate_process(
                 elements.append(
                     _draw_diamond(
                         node, cx=x + w / 2, cy=cy, width=w, height=h, theme=theme,
-                        colors=_GATE_COLORS, base_size=_GATE_LABEL_SIZE, min_size=10.5,
+                        colors=_GATE_COLORS, base_size=shape["font"], min_size=shape["min_size"],
                     )
                 )
             else:

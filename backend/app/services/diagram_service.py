@@ -560,28 +560,23 @@ First decide what the brief actually needs, then pick exactly one `kind`:
   line, with no box around it to wrap long text inside. At least one edge
   is mandatory (see radial_mindmap's own RESTRICTED bullet above for when
   to reach for this kind over hierarchy/smart_art instead).
-- `swimlane` is RESTRICTED - do NOT choose it for a fresh diagram, regardless
-  of how well the brief fits the "crosses roles/actors/systems" description
-  it used to cover. Real, confirmed production cases (several, across
-  different courses) showed its many-lane rendering squeezing lane text
-  unreadably even after repeated layout fixes - this kind has a structural
-  ceiling (how wide a page can realistically go) that keeps reappearing with
-  more lanes or longer lane text, unlike every other kind's own ceiling,
-  which a layout fix can actually close for good. A process that crosses
-  roles/actors/systems where WHO does which step actually matters is NOT
-  lost - it maps cleanly onto an already-working kind instead:
+- The brief genuinely crosses roles, actors or systems and WHO does each
+  step is itself part of the content (an approval handed between
+  departments, a request moving through several systems, an incident
+  escalating across teams) -> `swimlane`. Give each role/actor/system its
+  own lane, keep lane labels short (1-2 words, since lane width is shared
+  across the whole canvas), and route every step into the lane of whoever
+  actually performs it. Two narrower cases fit a different kind better
+  instead:
   * A request/response exchange between a FEW named actors (a user calling a
     system, a client/server handshake, an agent calling a tool) -> use
     sequence_diagram instead (see its own bullet below - lifelines in
-    columns, one edge per message in order, exactly swimlane's "who does
-    which step" information without swimlane's lane-width problem).
+    columns, one edge per message in order).
   * A longer multi-step procedure where the acting role matters less than
     the sequence itself -> use flow_chart/process/data_flow_diagram instead,
     naming the responsible role/actor directly inside each step's own
     `label` or `detail` (e.g. "Billing system charges the card", not just
     "Charge the card") rather than as a separate lane column.
-  Never reach for swimlane as a third option for either case above - one of
-  the two replacements above always applies.
 - Anything else - a short list of steps, pillars, principles or ideas with
   no real relationships between them -> smart_art. Leave `edges` empty.
 - The brief describes LEVELS of importance, priority or foundation (a
@@ -1166,31 +1161,25 @@ _ARROW_CONNECTORS = frozenset({"or", "and"})
 # _request_spec/DIAGRAM_SYSTEM at all. `conceptual` has no bullet of its own
 # by design - it's rendered identically to concept_map (see
 # _RING_OR_WHEEL_KINDS grouping them together), so it reuses concept_map's
-# bullet rather than needing a duplicate. `swimlane` IS still reachable (an
-# existing swimlane diagram's own correction/regeneration still pins
-# kind_hint to it - see DIAGRAM_SYSTEM's own restriction bullet, which
-# intentionally does NOT use the "-> swimlane" dispatch-arrow shape
-# `_kind_bullets` parses for, since it is a restriction notice, not a
-# selection rule) - _build_trimmed_diagram_system's own caller already
-# tolerates a lookup failure here as a cost-optimisation-only fallback to
-# the full prompt (see its own try/except), so this never breaks swimlane's
-# rare remaining use, only skips trimming it. `radial_flow` is restricted
-# the identical way (see DIAGRAM_SYSTEM's own restriction bullet) and for
-# the identical reason excluded here - its bullet points callers AWAY from
-# radial_flow ("-> flow_network" / "-> smart_art"), never pointing a bare
-# "-> radial_flow" arrow at itself.
-_NO_OWN_BULLET_EXPECTED = frozenset({"schematic", "concept_experience", "swimlane", "radial_flow"})
+# bullet rather than needing a duplicate. `radial_flow` is restricted (see
+# DIAGRAM_SYSTEM's own restriction bullet) and excluded here because its
+# bullet points callers AWAY from radial_flow ("-> flow_network" /
+# "-> smart_art"), never pointing a bare "-> radial_flow" arrow at itself.
+_NO_OWN_BULLET_EXPECTED = frozenset({"schematic", "concept_experience", "radial_flow"})
 _KIND_ALIASES = {"conceptual": "concept_map"}
 
 # Latency fix (see `generate_for_block`'s own `can_pin_first_call` comment):
 # never pin/trim the FIRST call's prompt to one of these kinds, even when
 # `existing_outline` already carries this exact value - "schematic" is
-# permanently retired (never a real choice) and the other three are
+# permanently retired (never a real choice) and the other two are
 # RESTRICTED (see DIAGRAM_SYSTEM's own restriction bullets on each) - a
 # trimmed prompt built from one of their own dispatch bullets would both
 # describe AND pin the model to the exact kind every fresh choice is
 # steered away from, undermining the restriction instead of respecting it.
-_RESTRICTED_DIAGRAM_KINDS = {"schematic", "swimlane", "radial_flow", "radial_mindmap"}
+# `swimlane` is no longer restricted (lifted once its layout - grid-based
+# lanes/rows, crossing-free elbow routing, never-overlapping captions - was
+# fixed) so it is deliberately absent here; it now pins/trims normally.
+_RESTRICTED_DIAGRAM_KINDS = {"schematic", "radial_flow", "radial_mindmap"}
 
 
 def _find_universal_span(system_text: str) -> str:
@@ -1780,6 +1769,48 @@ def _flow_chart_connectivity_issues(spec: DiagramSpec) -> list[str]:
     return issues
 
 
+def _concept_map_connectivity_issues(spec: DiagramSpec) -> list[str]:
+    """A concept_map's whole point is showing how things relate - a node
+    with zero edges (most often the declared `level: 0` central subject
+    itself, see DIAGRAM_SYSTEM's own "Put the central subject as the node
+    with level: 0" instruction, which never explicitly requires that node
+    to actually carry an edge) contributes nothing but a disconnected
+    circle floating apart from the rest of the diagram. A real, confirmed
+    case: an "IAM users, groups and policies" concept_map whose level-0
+    overview node ("IAM (users - groups - policies)") had no edge to any
+    of its own four satellites at all - the renderer (quite correctly,
+    given the spec it was handed) drew it exactly as a separate, unlinked
+    circle, isolated above the real hub-and-spoke graph the other four
+    nodes formed on their own. Checked on the spec itself, same "before
+    rendering ever gets a chance to paper over it" discipline as
+    `_flow_chart_connectivity_issues` - the renderer has no edge to invent
+    here, there's nothing for it to repair. Returns human-readable issues
+    for the retry-feedback channel; empty means every node connects to at
+    least one other."""
+    if spec.normalised_kind() != "concept_map":
+        return []
+    node_ids = {n.id for n in spec.nodes if n.id}
+    if len(node_ids) < 2:
+        return []
+    degree = {nid: 0 for nid in node_ids}
+    for edge in spec.edges:
+        if edge.source in node_ids:
+            degree[edge.source] += 1
+        if edge.target in node_ids:
+            degree[edge.target] += 1
+    by_id = {n.id: n for n in spec.nodes if n.id}
+    orphans = [nid for nid in node_ids if degree[nid] == 0]
+    if not orphans:
+        return []
+    labels = ", ".join(by_id[nid].label or nid for nid in orphans)
+    return [
+        f"{len(orphans)} node(s) have no relationship edge at all ({labels}) - every node in a "
+        "concept_map must connect to at least one other node via a real, labelled edge; a central/"
+        "level-0 subject with no spoke to any component is pointless. Add at least one edge for "
+        "each, or remove the node if it genuinely adds nothing connected to the rest."
+    ]
+
+
 def _dfd_branching_issue(spec: DiagramSpec) -> str | None:
     """`app.render.diagram_renderer._layout_dfd` draws a `data_flow_diagram`
     as a PURE position-based chain by design (see that function's own
@@ -1810,13 +1841,14 @@ def _dfd_branching_issue(spec: DiagramSpec) -> str | None:
     every other structural check and, unlike every other check here, re-
     points `kind_hint` at `flow_network` rather than asking for a smaller/
     cleaner `data_flow_diagram`: a genuinely branching/lane-based flow has
-    no "simpler" DFD form that's also still correct. This used to re-point at
-    `swimlane` (the one sequential-family kind built to show branching call
-    paths without `_layout_dfd`'s own hard linear-only limitation) before
-    swimlane became restricted (see DIAGRAM_SYSTEM's own bullet on why) -
-    `flow_network` is its unconstrained-by-lane-count, already-working
-    replacement for exactly this shape (see DIAGRAM_KINDS' own comment on
-    why it was added). This is the one real, structured chance to AVOID the
+    no "simpler" DFD form that's also still correct. `flow_network` is
+    picked over `swimlane` here on structural fit, not restriction (swimlane
+    is a normal choice again, see DIAGRAM_SYSTEM's own bullet) - a DFD's
+    nodes are systems/processes/stores with no inherent role/actor grouping
+    to hang lanes off of, so flow_network's unconstrained, lane-free layout
+    (see DIAGRAM_KINDS' own comment on why it was added) is the better
+    default redirect for this specific case. This is the one real, structured
+    chance to AVOID the
     blank gap `is_usable()` would otherwise force - if the retry still can't
     produce either a real flow_network or a genuine pure chain, `is_usable()`
     correctly withholds rather than ship the silently-wrong picture."""
@@ -1835,8 +1867,7 @@ def _dfd_branching_issue(spec: DiagramSpec) -> str | None:
         f"This data_flow_diagram's real connections branch, merge, or loop back ({dropped} of its edges "
         "don't simply go from one node straight to the next) - this kind can only ever draw a single "
         "straight chain and would silently drop every connection that isn't that. This content needs "
-        "'flow_network' instead, which can actually show branching, merging call paths - never "
-        "'swimlane', which is restricted."
+        "'flow_network' instead, which can actually show branching, merging call paths."
     )
 
 
@@ -2724,15 +2755,11 @@ class DiagramService:
         # The writer asked for a specific shape (e.g. a relationship diagram)
         # but the model reached for a sequential one anyway.
         needs_kind_correction = _kind_conflicts(kind_hint, spec.normalised_kind())
-        # `swimlane` is restricted (see DIAGRAM_SYSTEM's own bullet) - a model
-        # that reaches for it anyway (against that explicit instruction) gets
-        # one retry steered to sequence_diagram/flow_chart instead, same
+        # `radial_flow` is restricted (see DIAGRAM_SYSTEM's own restriction
+        # bullet) - a model that reaches for it anyway (against that
+        # explicit instruction) gets one retry steered to flow_network
+        # (real directed edges matter) or smart_art (they don't), same
         # combined-retry mechanism as every other structural correction here.
-        needs_swimlane_restriction = spec.normalised_kind() == "swimlane"
-        # `radial_flow` is restricted the identical way, for the identical
-        # reason (see DIAGRAM_SYSTEM's own restriction bullet) - steered to
-        # flow_network (real directed edges matter) or smart_art (they
-        # don't), same combined-retry mechanism.
         needs_radial_flow_restriction = spec.normalised_kind() == "radial_flow"
         # `radial_mindmap` is restricted the identical way, for the
         # identical reason (see DIAGRAM_SYSTEM's own restriction bullet) -
@@ -2744,6 +2771,11 @@ class DiagramService:
         # (Close, Escalate, Keep Task) none of which pointed at a single
         # shared End left one path with nothing to connect to.
         connectivity_issues = _flow_chart_connectivity_issues(spec)
+        # A concept_map node with zero edges (most often the declared
+        # level-0 central subject itself) - see
+        # `_concept_map_connectivity_issues`'s own docstring for the real,
+        # confirmed case this closes.
+        concept_map_connectivity_issues = _concept_map_connectivity_issues(spec)
         # A data_flow_diagram whose real edges branch/merge/loop back -
         # _layout_dfd can only ever draw a straight chain, so this would
         # silently drop every connection that isn't - see
@@ -2769,6 +2801,9 @@ class DiagramService:
         # svg's own connectivity repairs still guarantee no REAL edge is
         # ever silently dropped even if a persistent issue ships anyway.
         unresolved_connectivity_issues = connectivity_issues
+        # Same contract as unresolved_connectivity_issues just above, for
+        # the concept_map orphan-node check.
+        unresolved_concept_map_connectivity_issues = concept_map_connectivity_issues
         # Same "persist only if still unresolved after the retry" contract
         # as connectivity above - label verbosity/edge count are "cosmetic"
         # (never withheld, see _CRITICAL_RENDER_ISSUE_KINDS below), so a
@@ -2784,8 +2819,8 @@ class DiagramService:
             needs_consolidation or needs_edge_consolidation or needs_label_rewrite
             or needs_kind_correction or connectivity_issues or needs_density_retry
             or complexity_mismatch or usability_gap_feedback or dfd_branching_issue
-            or needs_swimlane_restriction or needs_radial_flow_restriction
-            or needs_radial_mindmap_restriction
+            or needs_radial_flow_restriction
+            or needs_radial_mindmap_restriction or concept_map_connectivity_issues
         ):
             feedback_parts: list[str] = []
             retry_kind_hint = spec.normalised_kind()
@@ -2852,17 +2887,6 @@ class DiagramService:
                     f"a '{kind_hint}' one - use that shape instead."
                 )
                 retry_kind_hint = kind_hint
-            if needs_swimlane_restriction:
-                feedback_parts.append(
-                    "You produced a 'swimlane' diagram, but swimlane is restricted - it is not "
-                    "an available choice (see the system prompt's own reasoning). Use "
-                    "sequence_diagram instead if this is a request/response exchange between a "
-                    "few named actors, or flow_chart/process/data_flow_diagram instead for a "
-                    "longer procedure, naming the responsible role/actor inside each step's own "
-                    "label or detail rather than as a lane."
-                )
-                if not needs_kind_correction:
-                    retry_kind_hint = "sequence_diagram"
             if needs_radial_flow_restriction:
                 feedback_parts.append(
                     "You produced a 'radial_flow' diagram, but radial_flow is restricted - it is "
@@ -2898,15 +2922,18 @@ class DiagramService:
                 )
                 if not needs_kind_correction:
                     retry_kind_hint = "flow_chart"
+            if concept_map_connectivity_issues:
+                feedback_parts.append(
+                    "The concept map had structural problems: " + "; ".join(concept_map_connectivity_issues)
+                )
             if dfd_branching_issue:
                 feedback_parts.append(dfd_branching_issue)
                 if not needs_kind_correction:
                     # flow_network (see DIAGRAM_KINDS' own comment on why it
                     # was added) is the real, unconstrained-by-lane-count fix
-                    # for this - swimlane used to be the only escape hatch
-                    # here, then radial_flow, but both are now restricted
-                    # (see needs_swimlane_restriction/needs_radial_flow_
-                    # restriction above), so this never retries into either,
+                    # for this - radial_flow used to be another escape hatch
+                    # here but is restricted (see needs_radial_flow_
+                    # restriction above), so this never retries into it,
                     # even for this case.
                     retry_kind_hint = "flow_network"
             if needs_density_retry:
@@ -2942,7 +2969,6 @@ class DiagramService:
                 corrected_kind = corrected.normalised_kind()
                 kind_ok = (
                     (not needs_kind_correction or not _kind_conflicts(kind_hint, corrected_kind))
-                    and (not needs_swimlane_restriction or corrected_kind != "swimlane")
                     and (not needs_radial_flow_restriction or corrected_kind != "radial_flow")
                     and (not needs_radial_mindmap_restriction or corrected_kind != "radial_mindmap")
                 )
@@ -2964,6 +2990,9 @@ class DiagramService:
                     spec = corrected
                     unresolved_connectivity_issues = (
                         _flow_chart_connectivity_issues(corrected) if connectivity_issues else []
+                    )
+                    unresolved_concept_map_connectivity_issues = (
+                        _concept_map_connectivity_issues(corrected) if concept_map_connectivity_issues else []
                     )
                     # Label/edge-count issues are never part of the
                     # accept/reject gate above (kind_ok/count_ok) - they're
@@ -3461,6 +3490,11 @@ class DiagramService:
         drift_issue = _correction_drift_issue(existing_outline, spec)
         under_correction_issue = _under_correction_issue(raw_existing_spec, prompt, spec)
         findings = [("flow_chart_connectivity", detail, True) for detail in unresolved_connectivity_issues]
+        # Same deterministic-finding contract as flow_chart_connectivity
+        # just above - a pure degree-count check, never an LLM judgment call.
+        findings.extend(
+            ("concept_map_connectivity", detail, True) for detail in unresolved_concept_map_connectivity_issues
+        )
         # Same deterministic-finding contract as flow_chart_connectivity
         # above - edge_label_verbosity_issues/max_edges_for are pure string/
         # count checks, never an LLM judgment call.
