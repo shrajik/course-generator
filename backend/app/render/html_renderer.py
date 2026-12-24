@@ -555,6 +555,34 @@ def render_document_html(
                 "number": page.page_number,
                 "width": page.size.width,
                 "height": page.size.height,
+                # A real, confirmed bug this closes: the exported PDF's
+                # physical page size came from ONE global `@page` rule
+                # (`page_width`/`page_height` below, the template's fixed
+                # geometry), while a page's own `.page` div can legitimately
+                # be taller - `flow_blocks`'s "fresh page, unsplittable and
+                # taller than a page" fallback, or the editor's own
+                # `growBlock`, can grow a CONTENT page (reflowed back to
+                # size by `paginate_for_print` before this ever runs), but
+                # a cover/TOC page is deliberately exempt from that reflow
+                # (`_needs_repagination` - "cover and contents pages are
+                # generated at sheet size") since it's generated fresh at
+                # the template's fixed height every time and was never
+                # expected to grow - until a user edits its content in the
+                # editor. A page taller than the one global `@page` size
+                # forces Chromium to spill the excess onto a genuinely
+                # blank EXTRA physical page (confirmed on a real exported
+                # course: a cover page stored at 1158px against a fixed
+                # 1123px sheet produced 25 physical PDF pages for a 24-page
+                # document, with page 2 entirely blank and every later page
+                # shifted by one). A named `@page` rule per page (below,
+                # `page_name`), with the CSS `page` property pointing a
+                # `.page` div at its own rule, makes EVERY page's physical
+                # PDF size match its own real height - confirmed Chromium
+                # honours this (it already renders with
+                # `prefer_css_page_size=True`) - so no page, of any kind,
+                # can ever force this spillover again, regardless of how it
+                # came to be taller than the template's usual page.
+                "page_name": f"pg{page.page_number}",
                 "background": page.background or theme.get("page_background", "#ffffff"),
                 "blocks": blocks,
                 "show_footer": page.kind == "content",

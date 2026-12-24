@@ -31,6 +31,9 @@ from app.render.diagram_renderer import (
     _EDGE_TABLE_HEADER_SIZE,
     _HEX_RE,
     _ICON_BADGE_RADIUS,
+    _ITREE_INDENT_STEP,
+    _ITREE_LABEL_FONT,
+    _ITREE_NODE_FONT,
     _SHADOW_FILTER_ID,
     _cycling_color,
     _cycling_color_bold,
@@ -61,7 +64,7 @@ from app.schemas.diagram import (
 )
 from app.schemas.document import CONTENT_WIDTH, Block
 from app.schemas.template import TemplateTheme
-from app.services.diagram_render_qa import validate_rendered_svg
+from app.services.diagram_render_qa import every_text_effective_font_issues, validate_rendered_svg
 from app.services.diagram_qa import (
     CANVAS_CLIPPING,
     DANGLING_RELATIONSHIP,
@@ -2849,101 +2852,7 @@ def test_flow_chart_tree_styles_decision_trunk_alignment_generalizes_to_an_even_
     assert decision_cx == pytest.approx((mid_lo + mid_hi) / 2, abs=0.1)
 
 
-def test_decision_tree_styles_decision_trunk_lands_exactly_on_its_middle_outcomes_center():
-    """Same duplicated bug and fix as `test_flow_chart_tree_styles_
-    decision_trunk_lands_exactly_on_its_middle_branchs_center` above -
-    confirmed via grep that `_layout_decision_tree` independently
-    duplicates the exact same `x = (canvas_w - row_w) / 2` row-centering
-    pattern as `_layout_flow_chart_tree` (not shared code, a duplicated
-    pattern with a duplicated defect), so it needed the identical median-
-    based override, applied separately here."""
-    nodes = [
-        DiagramNode(id="tier", label="Customer tier?"),
-        DiagramNode(id="basic", label="Standard support queue"),
-        DiagramNode(id="plus", label="Priority support queue"),
-        DiagramNode(id="vip", label="Dedicated account manager"),
-    ]
-    edges = [
-        DiagramEdge(source="tier", target="basic", label="Basic"),
-        DiagramEdge(source="tier", target="plus", label="Plus"),
-        DiagramEdge(source="tier", target="vip", label="VIP"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="Customer tier routing", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-    text = svg_bytes.decode("utf-8")
-    assert _node_center_x(text, "tier") == pytest.approx(_node_center_x(text, "plus"), abs=0.1)
 
-
-def test_decision_tree_styles_merge_target_lands_exactly_on_its_middle_sources_center():
-    """Same duplicated bug/fix as `test_flow_chart_tree_styles_merge_
-    target_lands_exactly_on_its_middle_sources_center` above, but this one
-    was a genuine, previously-UNFIXED gap, not just a duplicated pattern:
-    `_layout_decision_tree` never got the fan-in median-override mirror
-    `_layout_flow_chart_tree` received earlier this session (confirmed via
-    grep: no `parent_xs` loop existed in this function at all) - decision_
-    tree's own cascading shape reconverges just as often, so a lone
-    convergent outcome fed by 2+ decisions had the same un-recentred,
-    generic row-midpoint cx bug as flow_chart's "Continue" node did."""
-    nodes = [
-        DiagramNode(id="risk", label="Risk level?"),
-        DiagramNode(id="low", label="Auto-approve"),
-        DiagramNode(id="med", label="Manager review"),
-        DiagramNode(id="high", label="Escalate to compliance"),
-        DiagramNode(id="done", label="Record decision"),
-    ]
-    edges = [
-        DiagramEdge(source="risk", target="low", label="Low"),
-        DiagramEdge(source="risk", target="med", label="Medium"),
-        DiagramEdge(source="risk", target="high", label="High"),
-        DiagramEdge(source="low", target="done"),
-        DiagramEdge(source="med", target="done"),
-        DiagramEdge(source="high", target="done"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="Risk-based approval routing", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-    text = svg_bytes.decode("utf-8")
-    assert _node_center_x(text, "done") == pytest.approx(_node_center_x(text, "med"), abs=0.1)
-    assert _node_center_x(text, "done") == pytest.approx(_node_center_x(text, "risk"), abs=0.1)
-
-
-def test_decision_tree_styles_a_lone_decision_aligns_straight_onto_its_single_child_below():
-    """Same duplicated bug/fix as `test_flow_chart_tree_styles_a_lone_
-    start_pill_aligns_straight_onto_its_single_decision_below` above: a
-    plain one-to-one link between two lone, non-branching nodes never goes
-    through either median-override, so each still centres on its own
-    row's independently-computed canvas midpoint - which only coincides
-    when both boxes share the same width. A root diagnostic gate feeding a
-    single real decision below it is exactly this shape - deliberately
-    reusing the SAME asymmetric-width 3-way branch as the fan-in test just
-    above (not a symmetric one): a first draft of this test used uniform-
-    width outcomes, under which the branch decision's own median-override
-    happens to land exactly on the shared canvas midpoint too, by sheer
-    symmetry - passing even with this fix's own code removed entirely, a
-    false-confidence trap this file has hit before. Asymmetric widths make
-    the branch decision's own corrected cx genuinely differ from the
-    natural canvas-midpoint position the lone gate above it would
-    otherwise default to, so the test only passes once this fix actually
-    telescopes that correction upward."""
-    nodes = [
-        DiagramNode(id="intake", label="Application received"),
-        DiagramNode(id="risk", label="Risk level?"),
-        DiagramNode(id="low", label="Auto-approve"),
-        DiagramNode(id="med", label="Manager review"),
-        DiagramNode(id="high", label="Escalate to compliance"),
-    ]
-    edges = [
-        DiagramEdge(source="intake", target="risk"),
-        DiagramEdge(source="risk", target="low", label="Low"),
-        DiagramEdge(source="risk", target="med", label="Medium"),
-        DiagramEdge(source="risk", target="high", label="High"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="Risk-based approval routing", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-    text = svg_bytes.decode("utf-8")
-    assert _node_center_x(text, "intake") == pytest.approx(_node_center_x(text, "risk"), abs=0.1)
 
 
 def test_flow_chart_standard_style_retry_loops_land_as_short_reference_badges_not_crossing_rails():
@@ -3212,47 +3121,6 @@ def test_flow_chart_tree_style_places_a_retry_loops_decision_after_its_real_pred
     assert y_of["Run background verification"] > y_of["Check eligibility criteria"]
     assert y_of["Check eligibility criteria"] > y_of["Validate required fields"]
 
-
-def test_decision_tree_style_routes_a_retry_loop_around_its_own_siblings():
-    """Diagram-correctness audit, the same bug class as flow_chart's "tree"
-    style (see test_flow_chart_tree_style_places_a_retry_loops_decision_
-    after_its_real_predecessor just above) found separately in
-    _layout_decision_tree: a genuine cycle (a "reassess"/retry loop back to
-    an earlier decision) used to be drawn by the same trunk/bus/drop elbow
-    routing as every forward edge, which draws one straight vertical line
-    from the row right below its source down to the target's own row with
-    zero awareness of anything else that row passes through - harmless for
-    a forward edge (by construction, a direct child's own row is always
-    the very next one), but a back edge's target sits EQUAL OR ABOVE its
-    own source's row, so that same straight line ran through every node
-    sharing its own x for however many rows lay between them. Confirmed via
-    this exact 7-node support-ticket-triage tree (one real retry loop,
-    "Attempt standard fix" -> "Fix verified?" -> "No" -> "Gather more
-    diagnostics" -> back to "Attempt standard fix"): the old routing
-    produced 70+ edge_crosses_node issues, all removed once the back edge
-    was routed via the same side-rail-with-sibling-jog technique
-    `_layout_flow_chart_tree`'s own `_side_connector_for` already proved."""
-    nodes = [
-        DiagramNode(id="d0", label="Receive support ticket"),
-        DiagramNode(id="d1", label="Severity high?"),
-        DiagramNode(id="d2", label="Escalate to on-call engineer"),
-        DiagramNode(id="d3", label="Attempt standard fix"),
-        DiagramNode(id="d4", label="Fix verified?"),
-        DiagramNode(id="d5", label="Close ticket"),
-        DiagramNode(id="d6", label="Gather more diagnostics"),
-    ]
-    edges = [
-        DiagramEdge(source="d0", target="d1"),
-        DiagramEdge(source="d1", target="d2", label="Yes"),
-        DiagramEdge(source="d1", target="d3", label="No"),
-        DiagramEdge(source="d3", target="d4"),
-        DiagramEdge(source="d4", target="d5", label="Yes"),
-        DiagramEdge(source="d4", target="d6", label="No"),
-        DiagramEdge(source="d6", target="d3", label="Retry"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="Support ticket triage", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
 
 
 def test_swimlane_rerouted_edge_never_lands_within_tolerance_of_a_direct_edge():
@@ -7060,23 +6928,6 @@ def test_flow_chart_edge_labels_are_completely_unaffected_by_the_concept_map_red
     assert validate_rendered_svg(svg_bytes, kind="flow_chart") == []
 
 
-def test_decision_tree_rendering_is_completely_unaffected_by_the_concept_map_redesign():
-    """Same explicit regression guard as flow_chart, for decision_tree -
-    neither this diagram kind's layout code nor its own edge-label call
-    sites were touched by this redesign at all."""
-    nodes = [
-        DiagramNode(id="root", label="Is the value positive?", level=0),
-        DiagramNode(id="yes", label="Proceed", level=1),
-        DiagramNode(id="no", label="Reject", level=1),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="yes", label="Yes"),
-        DiagramEdge(source="root", target="no", label="No"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
-    svg_bytes, _, _ = render_diagram_svg(spec, TemplateTheme())
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-
 
 def _process_box_rect(text: str, node_id: str) -> tuple[float, float]:
     """Finds the one `<g class="diagram-node" data-node-id="{node_id}">`
@@ -8104,55 +7955,6 @@ def test_flow_chart_tree_style_node_without_an_override_is_pixel_identical_to_be
     assert _node_font_size(text, "step") == pytest.approx(STANDARD_FLOWCHART_LABEL_SIZE, abs=0.1)
 
 
-def test_decision_tree_respects_a_manual_size_and_font_override():
-    """Same override mechanism extended to the separate `decision_tree`
-    kind (a cascading tree of decisions - distinct from flow_chart's own
-    single inline decision, see `_layout_decision_tree`'s own docstring).
-    This kind has its OWN whole-diagram proactive shrink-to-fit loop (a
-    canvas-too-wide safety net, unrelated to this feature) - a per-node
-    override must win over that shared loop for the one node that set it,
-    while every other node keeps using the loop's own uniform font."""
-    nodes = [
-        DiagramNode(id="root", label="Needs manager approval?", role="decision", width=420.0, height=220.0, font_size=24.0),
-        DiagramNode(id="yes", label="Escalate to manager", role="outcome"),
-        DiagramNode(id="no", label="Auto-approve", role="outcome"),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="yes", label="Yes"),
-        DiagramEdge(source="root", target="no", label="No"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    text = svg_bytes.decode("utf-8")
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-
-    width, height = _decision_diamond_extent(text, "root")
-    assert width == pytest.approx(420.0, abs=0.5)
-    assert height == pytest.approx(220.0, abs=0.5)
-    assert _node_font_size(text, "root") == pytest.approx(24.0, abs=0.1)
-
-
-def test_decision_tree_node_without_an_override_is_pixel_identical_to_before():
-    """Explicit regression guard: a decision_tree with no overrides set
-    anywhere must keep using its own existing shrink-to-fit loop's single
-    uniform font for every node, completely unaffected by this feature."""
-    nodes = [
-        DiagramNode(id="root", label="Needs manager approval?", role="decision"),
-        DiagramNode(id="yes", label="Escalate to manager", role="outcome"),
-        DiagramNode(id="no", label="Auto-approve", role="outcome"),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="yes", label="Yes"),
-        DiagramEdge(source="root", target="no", label="No"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    text = svg_bytes.decode("utf-8")
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-
-    root_font = _node_font_size(text, "root")
-    yes_font = _node_font_size(text, "yes")
-    assert root_font == pytest.approx(yes_font, abs=0.1), "no override anywhere - every node shares the one loop-wide font"
 
 
 def test_flow_chart_ribbon_style_respects_a_manual_size_and_font_override():
@@ -14682,6 +14484,67 @@ class TestFlowNetworkStyle:
         saml_pill = re.search(r'<rect x="[-\d.]+" y="[-\d.]+" width="[\d.]+" height="22\.0"', text)
         assert saml_pill
 
+    def test_parallel_segments_from_different_sources_stay_at_least_16px_apart(self):
+        """Real, confirmed bug this closes: a single source with 4
+        children split 2-left/2-right, each side genuinely nested (so
+        each side needs its own 2nd-tier turn height), drew two
+        DIFFERENT edges' vertical exit stubs sharing the same x at two
+        different depths (32px and 48px) - since both stubs start at the
+        same shared exit point, the shorter one's full 32px run sat
+        entirely inside the longer one's, past `diagram_render_qa`'s own
+        28px shared-vertical tolerance. This test checks the general
+        property directly from the rendered SVG's own path geometry
+        (not just that `validate_rendered_svg` stays quiet): no two
+        same-orientation segments from DIFFERENT edges, whose spans
+        genuinely overlap, may sit closer than 16px apart unless they
+        are the exact same line (distance 0 - a deliberate shared
+        trunk, never flagged here)."""
+        from app.services.diagram_render_qa import _edge_segments
+
+        nodes = [DiagramNode(id="start", label="Start")] + [
+            DiagramNode(id=nid, label=nid) for nid in ("a", "b", "c", "d")
+        ]
+        edges = [DiagramEdge(source="start", target=nid) for nid in ("a", "b", "c", "d")]
+        svg_bytes, _w, _h = self._render(nodes, edges)
+        assert validate_rendered_svg(svg_bytes, kind="flow_network") == []
+
+        root = ET.fromstring(svg_bytes)
+        all_segments = _edge_segments(root)
+
+        def _orientation(p0: tuple[float, float], p1: tuple[float, float]) -> str | None:
+            if abs(p0[0] - p1[0]) < 0.5:
+                return "vertical"
+            if abs(p0[1] - p1[1]) < 0.5:
+                return "horizontal"
+            return None
+
+        flat: list[tuple[int, str, float, float, float]] = []
+        for edge_idx, points in enumerate(all_segments):
+            for p0, p1 in zip(points, points[1:]):
+                orientation = _orientation(p0, p1)
+                if orientation is None:
+                    continue
+                if orientation == "vertical":
+                    const, lo, hi = p0[0], min(p0[1], p1[1]), max(p0[1], p1[1])
+                else:
+                    const, lo, hi = p0[1], min(p0[0], p1[0]), max(p0[0], p1[0])
+                flat.append((edge_idx, orientation, const, lo, hi))
+
+        violations = []
+        for i in range(len(flat)):
+            edge_i, orient_i, const_i, lo_i, hi_i = flat[i]
+            for j in range(i + 1, len(flat)):
+                edge_j, orient_j, const_j, lo_j, hi_j = flat[j]
+                if edge_i == edge_j or orient_i != orient_j:
+                    continue
+                span_overlap = min(hi_i, hi_j) - max(lo_i, lo_j)
+                if span_overlap <= 0:
+                    continue
+                gap = abs(const_i - const_j)
+                if 0.5 < gap < 16.0:
+                    violations.append((edge_i, edge_j, orient_i, gap, span_overlap))
+        assert violations == []
+
 
 class TestRadialFlowStyle:
     """`radial_flow`: a numbered circle per node (grow-to-fit, same
@@ -15947,522 +15810,21 @@ def test_network_mesh_never_truncates_a_long_node_label_with_an_ellipsis():
     assert "…" not in svg_bytes.decode("utf-8")
 
 
-def test_decision_tree_draws_a_diamond_for_a_decision_and_a_box_for_an_outcome():
-    nodes = [
-        DiagramNode(id="root", label="Is it causing bugs?", level=0),
-        DiagramNode(id="refactor", label="Refactor now", level=1),
-        DiagramNode(id="wait", label="Wait and monitor", level=1),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="refactor", label="Yes"),
-        DiagramEdge(source="root", target="wait", label="No"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    root = ET.fromstring(svg_bytes)
-    diamonds = [el for el in root.iter() if el.tag.endswith("polygon") and "diagram-box" in (el.get("class") or "")]
-    boxes = [el for el in root.iter() if el.tag.endswith("rect") and "diagram-box" in (el.get("class") or "")]
-    assert len(diamonds) == 1  # the root decision
-    assert len(boxes) == 2  # the two outcomes
-    text = svg_bytes.decode("utf-8")
-    for node in nodes:
-        assert node.label in text
-    # A genuine 2-way branch's own condition is now its own small badge
-    # shape beside the branch (see _decision_branch_badge), not bare text
-    # "If Yes"/"If No" in the Key table below.
-    assert "If Yes" not in text and "If No" not in text
-    assert ">Yes<" in text and ">No<" in text
-    assert "…" not in text
 
 
-def test_decision_tree_branch_badge_is_a_real_shape_not_text_on_the_arrow():
-    """The new per-branch condition badge (see _decision_branch_badge) is
-    a real pill SHAPE - its own <rect> with a fill/stroke - positioned
-    clear of the connector line, not bare text drawn on top of it. A
-    recognised yes/no word gets the same semantic green/red colours
-    _status_badge_pill already uses in the Key table; an unrecognised
-    condition (a numeric threshold, a named gate) gets a neutral slate
-    chip, never a guessed colour. Zero QA issues confirms the badge never
-    collides with the diamond, the outcome boxes or the connector
-    arrowheads it sits beside."""
-    nodes = [
-        DiagramNode(id="root", label="Monthly spend threshold?", role="decision"),
-        DiagramNode(id="over", label="Flag for review", role="outcome"),
-        DiagramNode(id="under", label="Auto-approve", role="outcome"),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="over", label="Over $500"),
-        DiagramEdge(source="root", target="under", label="Yes"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-    text = svg_bytes.decode("utf-8")
-    assert ">Over $500<" in text  # the neutral condition, drawn as its own badge
-    assert ">Yes<" in text
-    assert "#64748B" in text  # neutral slate stroke, for the non-yes/no condition
-    assert "#16a34a" in text  # the recognised "Yes" badge's own green stroke
-    assert "If Over $500" not in text and "If Yes" not in text  # never duplicated into the Key table too
 
 
-def test_decision_tree_single_outgoing_edge_still_uses_the_key_table():
-    """A decision with only ONE outgoing edge isn't really a "branch" -
-    _decision_branch_badge is deliberately never used for it (see
-    _layout_decision_tree's own docstring); its label keeps the existing,
-    unaffected plain Key table row."""
-    nodes = [
-        DiagramNode(id="root", label="Ready to ship?", role="decision"),
-        DiagramNode(id="next", label="Deploy", role="outcome"),
-    ]
-    edges = [DiagramEdge(source="root", target="next", label="Yes")]
-    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-    text = svg_bytes.decode("utf-8")
-    assert "If Yes" in text  # unchanged single-edge behaviour: still a Key table row
 
 
-def test_decision_tree_rows_are_centred_on_the_canvas():
-    """A lone-row node (root, or any other row with exactly one node) must
-    sit centred on its own real children's x, not just on the generic
-    canvas midpoint - the two only coincide when every row happens to be
-    symmetric about that midpoint. Root-cause fix for a real, confirmed
-    complaint (the trunk visibly missing a child's drop point): this
-    fixture is deliberately ASYMMETRIC (child "a" has its own grandchild
-    "c" below it, child "b" has none) specifically so the two can't be
-    confused - once this kind's own Graphviz pilot aligns "a" with its
-    real child "c" below it (a straight, un-jogged vertical edge, exactly
-    the alignment this coordinate-assignment algorithm optimizes for),
-    "a" and "b" are no longer symmetric about the canvas's own geometric
-    centre, so root's own correct position (the median of ITS real
-    children, "a" and "b") legitimately lands off that generic midpoint -
-    confirmed by direct trace: aligning with canvas centre instead would
-    have meant NOT aligning with the real children, the opposite of what
-    this fix exists to guarantee."""
-    nodes = [
-        DiagramNode(id="root", label="Root question?", level=0),
-        DiagramNode(id="a", label="A", level=1),
-        DiagramNode(id="b", label="B", level=1),
-        DiagramNode(id="c", label="Grandchild outcome", level=2),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="a", label="Yes"),
-        DiagramEdge(source="root", target="b", label="No"),
-        DiagramEdge(source="a", target="c", label="Yes"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
-    svg_bytes, _width, _h = render_diagram_svg(spec, TemplateTheme())
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-    root = ET.fromstring(svg_bytes)
-    shapes = [
-        el for el in root.iter()
-        if "diagram-box" in (el.get("class") or "") and el.tag.endswith(("rect", "polygon"))
-    ]
-    xs = []
-    for el in shapes:
-        if el.tag.endswith("rect"):
-            xs.append((float(el.get("x")), float(el.get("x")) + float(el.get("width"))))
-        else:
-            pts = [tuple(map(float, p.split(","))) for p in el.get("points").split()]
-            pxs = [p[0] for p in pts]
-            xs.append((min(pxs), max(pxs)))
-    # shapes are drawn in row order: root, then its two children (a, b)
-    root_left, root_right = xs[0]
-    a_left, a_right = xs[1]
-    b_left, b_right = xs[2]
-    children_median_cx = ((a_left + a_right) / 2 + (b_left + b_right) / 2) / 2
-    assert abs((root_left + root_right) / 2 - children_median_cx) < 1.0
 
 
-def test_decision_tree_never_truncates_a_long_label_with_an_ellipsis():
-    long_label = "A genuinely long decision question that keeps going well past a short label"
-    spec = DiagramSpec(
-        kind="decision_tree", title="t",
-        nodes=[DiagramNode(id="root", label=long_label, level=0), DiagramNode(id="a", label="Outcome", level=1)],
-        edges=[DiagramEdge(source="root", target="a", label="Yes")],
-    )
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    assert "…" not in svg_bytes.decode("utf-8")
 
 
-def test_decision_tree_root_needing_many_wrapped_lines_is_not_truncated():
-    """Real, confirmed bug (PDF/visual-pipeline audit, doc_81d0b1d44cae): a
-    65-character root-decision label that wraps to exactly 5 lines was
-    truncated with an ellipsis on its last line, at EVERY font size,
-    because `_ideal_decision_box_size` measured how many lines the label
-    needs using `width*0.5` as the diamond's usable text width, while
-    `_draw_diamond` -> `_fit_boxed_text` actually wraps at `width*0.5` MINUS
-    its own 2*padding (12px) - a narrower budget that needs one more line
-    than the sizing function predicted, so the box was sized exactly one
-    line too short. Reproduces even with no sibling row wide enough to
-    trigger the proactive shrink-to-fit loop at all."""
-    long_label = "Is the perturbation strong or weak relative to level spacing?"
-    spec = DiagramSpec(
-        kind="decision_tree", title="t",
-        nodes=[
-            DiagramNode(id="root", label=long_label, level=0),
-            DiagramNode(id="a", label="Outcome", level=1),
-        ],
-        edges=[DiagramEdge(source="root", target="a", label="Yes")],
-    )
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    text = svg_bytes.decode("utf-8")
-    assert "…" not in text
-    for word in long_label.split():
-        assert word in text
 
 
-def test_decision_tree_lone_outcome_row_stretches_to_fill_the_row():
-    """Real, confirmed bug (the exact same "diagram doesn't use the full
-    page" complaint just fixed for architecture_diagram - see
-    `_layout_architecture_diagram`'s own `_layered_dag_rows` docstring):
-    a lone OUTCOME occupying a whole row by itself - a common shape once a
-    branch narrows back down to a single surviving path, e.g. a payment
-    fallback that only ever reaches one final outcome - rendered at its
-    own bare content-driven width even though the row's full budget sat
-    empty around it."""
-    nodes = [
-        DiagramNode(id="q1", label="Is the primary payment method valid?", role="decision"),
-        DiagramNode(id="q2", label="Is a backup payment method on file?", role="decision"),
-        DiagramNode(id="charge", label="Charge the primary method", role="outcome"),
-        DiagramNode(
-            id="retry",
-            label="Attempt the backup method, then notify the customer if that also fails",
-            role="outcome",
-        ),
-    ]
-    edges = [
-        DiagramEdge(source="q1", target="charge", label="Yes"),
-        DiagramEdge(source="q1", target="q2", label="No"),
-        DiagramEdge(source="q2", target="retry", label="-"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="Payment fallback", nodes=nodes, edges=edges)
-    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
-    text = svg.decode("utf-8")
-    m = re.search(r'data-node-id="retry"[^>]*>.*?<rect class="diagram-box"[^>]*? width="([\d.]+)"', text)
-    assert m is not None
-    assert float(m.group(1)) > 600.0, "a lone surviving outcome should stretch to fill its own row"
-    assert validate_rendered_svg(svg, kind="decision_tree") == []
 
 
-def test_decision_tree_lone_decision_row_is_never_stretched():
-    """The same lone-row stretch above must NEVER apply to a DECISION
-    (diamond) node - confirmed by actually rendering one: a rhombus's own
-    usable text area is only (width*0.5, height*0.5) at its midline, so a
-    long question already needs a tall, roomy diamond on its own; widening
-    that further to the row's full ~800px budget produced a visually
-    grotesque, page-dominating diamond in manual testing, the opposite of
-    what this fix is meant to achieve. Only an OUTCOME (plain rounded box,
-    no such geometry penalty) is ever stretched."""
-    long_label = "Does the incoming request carry a valid, non-expired bearer token issued by a trusted identity provider"
-    nodes = [
-        DiagramNode(id="q1", label=long_label, role="decision"),
-        DiagramNode(id="a", label="Reject with 401 Unauthorized", role="outcome"),
-        DiagramNode(id="b", label="Allow the request through", role="outcome"),
-    ]
-    edges = [
-        DiagramEdge(source="q1", target="a", label="No"),
-        DiagramEdge(source="q1", target="b", label="Yes"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="Auth gate", nodes=nodes, edges=edges)
-    svg, w, h = render_diagram_svg(spec, load_template("technical").theme)
-    text = svg.decode("utf-8")
-    m = re.search(r'<polygon class="diagram-box" points="([^"]+)"', text)
-    assert m is not None
-    xs = [float(p.split(",")[0]) for p in m.group(1).split()]
-    diamond_width = max(xs) - min(xs)
-    assert diamond_width < 500.0, "a lone decision diamond must size from its own content, never stretch to fill the row"
-    assert validate_rendered_svg(svg, kind="decision_tree") == []
 
-
-def test_decision_tree_with_several_wide_siblings_shrinks_to_stay_readable():
-    """Real, confirmed bug (same audit): a row of 3 sibling outcomes, each
-    independently capped at _MAX_PROCESS_BOX_W, still summed to a canvas
-    wide enough (~1000-1040px) that the page's own down-scale to
-    CONTENT_WIDTH shrank the fixed 15px label font under the 11px
-    readability floor - `text_too_small_after_scaling` on real courses,
-    every time, because decision_tree (unlike network_mesh/hierarchy/
-    concept_map) had no proactive shrink-to-fit at all. Every row's font
-    must now shrink together until the whole canvas is safely readable."""
-    nodes = [
-        DiagramNode(id="root", label="Is the perturbation strong or weak relative to level spacing?", level=0),
-        DiagramNode(id="a", label="Use nondegenerate perturbation theory", level=1),
-        DiagramNode(id="b", label="Use degenerate perturbation theory with diagonalization", level=1),
-        DiagramNode(id="c", label="Switch to a fully numerical diagonalization approach instead", level=1),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="a", label="weak, non-degenerate"),
-        DiagramEdge(source="root", target="b", label="weak, degenerate"),
-        DiagramEdge(source="root", target="c", label="strong coupling"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
-    svg_bytes, width, _h = render_diagram_svg(spec, TemplateTheme())
-    issues = validate_rendered_svg(svg_bytes, kind="decision_tree")
-    assert not any(i.kind == "text_too_small_after_scaling" for i in issues)
-    assert "…" not in svg_bytes.decode("utf-8")
-
-
-def test_decision_tree_with_interleaved_sibling_children_has_no_overlapping_buses():
-    """Real, confirmed bug (B follow-up, PDF/visual-pipeline audit,
-    doc_81d0b1d44cae): `node.level` is author-supplied and this layout used
-    to position a row purely in `spec.nodes`' own list order, with no regard
-    for which parent a node actually belongs to. Two sibling decisions, each
-    with 2 children, whose children are listed INTERLEAVED (hub A's first
-    child, hub B's first child, hub A's second child, hub B's second child -
-    a realistic AI-authored narrative order, not per-subtree order) used to
-    draw each hub's shared horizontal "bus" spanning across the OTHER hub's
-    own child sitting between them, so the two buses ran collinear and
-    overlapped for a real stretch - `shared_edge_segment`."""
-    nodes = [
-        DiagramNode(id="root", label="Isolated?", level=0),
-        DiagramNode(id="momentum", label="Check p", level=1),
-        DiagramNode(id="angmom", label="Check L", level=1),
-        DiagramNode(id="mom_yes", label="p conserved", level=2),
-        DiagramNode(id="ang_yes", label="L conserved", level=2),
-        DiagramNode(id="mom_no", label="p not conserved", level=2),
-        DiagramNode(id="ang_no", label="L not conserved", level=2),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="momentum", label="Yes"),
-        DiagramEdge(source="root", target="angmom", label="No"),
-        DiagramEdge(source="momentum", target="mom_yes", label="No net force"),
-        DiagramEdge(source="momentum", target="mom_no", label="Net force acts"),
-        DiagramEdge(source="angmom", target="ang_yes", label="No net torque"),
-        DiagramEdge(source="angmom", target="ang_no", label="Net torque acts"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    issues = validate_rendered_svg(svg_bytes, kind="decision_tree")
-    assert not any(i.kind == "shared_edge_segment" for i in issues)
-    assert not any(i.kind == "edge_crosses_node" for i in issues)
-
-
-def test_decision_tree_hub_children_are_not_split_by_a_foreign_sibling():
-    """A different shape of the same interleaving bug: a wide hub (3
-    children) and a narrow sibling hub (1 child) whose single child is
-    listed BETWEEN two of the wide hub's own children - the wide hub's bus
-    used to span across the foreign child's own column. The current
-    geometry QA doesn't happen to flag this particular shape as an overlap
-    (the crossing is perpendicular, not collinear), so this asserts the
-    actual column order directly rather than relying on `validate_rendered_
-    svg` alone: hub A's own 3 children must land in 3 CONSECUTIVE columns,
-    with B1 pushed to one side, never sitting between them."""
-    nodes = [
-        DiagramNode(id="root", label="Root", level=0),
-        DiagramNode(id="hubA", label="Hub A", level=1),
-        DiagramNode(id="hubB", label="Hub B", level=1),
-        DiagramNode(id="a1", label="A1", level=2),
-        DiagramNode(id="b1", label="B1", level=2),
-        DiagramNode(id="a2", label="A2", level=2),
-        DiagramNode(id="a3", label="A3", level=2),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="hubA", label="X"),
-        DiagramEdge(source="root", target="hubB", label="Y"),
-        DiagramEdge(source="hubA", target="a1", label="1"),
-        DiagramEdge(source="hubB", target="b1", label="1"),
-        DiagramEdge(source="hubA", target="a2", label="2"),
-        DiagramEdge(source="hubA", target="a3", label="3"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    root = ET.fromstring(svg_bytes)
-    # Every node's own box is immediately followed in document order by its
-    # own label text (the node-drawing loop emits one right after the
-    # other), and every label here ("Root", "Hub A", "Hub B", "A1", "B1",
-    # "A2", "A3") is unique - so boxes and their own labels line up 1:1 in
-    # document order.
-    all_labels = ["Root", "Hub A", "Hub B", "A1", "B1", "A2", "A3"]
-    boxes = [
-        el for el in root.iter()
-        if "diagram-box" in (el.get("class") or "").split() and el.tag.endswith(("rect", "polygon"))
-    ]
-    texts = [
-        el for el in root.iter()
-        if el.tag.endswith("text") and "".join(el.itertext()).strip() in all_labels
-    ]
-    assert len(boxes) == len(texts) == len(all_labels)
-    centers: dict[str, float] = {}
-    for box, text_el in zip(boxes, texts):
-        label = "".join(text_el.itertext()).strip()
-        if box.tag.endswith("rect"):
-            centers[label] = float(box.get("x")) + float(box.get("width")) / 2
-        else:
-            pts = [tuple(map(float, p.split(","))) for p in box.get("points").split()]
-            centers[label] = sum(p[0] for p in pts) / len(pts)
-    level2_labels = ("A1", "B1", "A2", "A3")
-    ordered = sorted(level2_labels, key=lambda lbl: centers[lbl])
-    a_positions = sorted(ordered.index(lbl) for lbl in ("A1", "A2", "A3"))
-    assert a_positions == [a_positions[0], a_positions[0] + 1, a_positions[0] + 2], (
-        f"hub A's children are not in 3 consecutive columns: {ordered}"
-    )
-
-
-def test_decision_tree_convergent_outcome_from_two_hubs_gets_distinct_arrowheads():
-    """Real, confirmed bug (B follow-up): two different decisions converging
-    on the same shared outcome node (a legitimate, common pattern -
-    "otherwise, see the fallback") is grouped by SOURCE, so each converging
-    edge was drawn independently with no awareness another source ALSO lands
-    on the exact same target - both ended up with an identical landing
-    point, drawing the same final drop segment (`shared_edge_segment`) at
-    the exact same spot (`duplicate_arrowhead_side`, confirmed 0px apart)."""
-    nodes = [
-        DiagramNode(id="root", label="Root", level=0),
-        DiagramNode(id="hubA", label="Hub A", level=1),
-        DiagramNode(id="hubB", label="Hub B", level=1),
-        DiagramNode(id="a1", label="A1", level=2),
-        DiagramNode(id="shared", label="Fallback", level=2),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="hubA", label="X"),
-        DiagramEdge(source="root", target="hubB", label="Y"),
-        DiagramEdge(source="hubA", target="a1", label="1"),
-        DiagramEdge(source="hubA", target="shared", label="2"),
-        DiagramEdge(source="hubB", target="shared", label="1"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    issues = validate_rendered_svg(svg_bytes, kind="decision_tree")
-    assert not any(i.kind == "duplicate_arrowhead_side" for i in issues)
-    assert not any(i.kind == "shared_edge_segment" for i in issues)
-
-
-def test_decision_tree_triple_convergence_on_one_outcome_still_clears_qa():
-    """Same convergence bug, pushed to 3 different hubs all converging on one
-    shared outcome - the real production shape (3+ solution branches that
-    all route to one "verify against residual controls" step) - still needs
-    every landing point visually distinct."""
-    nodes = [
-        DiagramNode(id="root", label="Root", level=0),
-        DiagramNode(id="h1", label="H1", level=1),
-        DiagramNode(id="h2", label="H2", level=1),
-        DiagramNode(id="h3", label="H3", level=1),
-        DiagramNode(id="shared", label="Shared outcome", level=2),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="h1", label="a"),
-        DiagramEdge(source="root", target="h2", label="b"),
-        DiagramEdge(source="root", target="h3", label="c"),
-        DiagramEdge(source="h1", target="shared", label="1"),
-        DiagramEdge(source="h2", target="shared", label="1"),
-        DiagramEdge(source="h3", target="shared", label="1"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-
-
-def test_decision_tree_interleaved_children_plus_convergence_combined():
-    """Both B-follow-up bugs at once, in one tree - the realistic worst
-    case: sibling hubs with interleaved children THAT ALSO converge on a
-    shared outcome."""
-    nodes = [
-        DiagramNode(id="root", label="Root", level=0),
-        DiagramNode(id="hubA", label="Hub A", level=1),
-        DiagramNode(id="hubB", label="Hub B", level=1),
-        DiagramNode(id="a1", label="A1", level=2),
-        DiagramNode(id="shared", label="Shared", level=2),
-        DiagramNode(id="b1", label="B1", level=2),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="hubA", label="x"),
-        DiagramEdge(source="root", target="hubB", label="y"),
-        DiagramEdge(source="hubA", target="a1", label="1"),
-        DiagramEdge(source="hubA", target="shared", label="2"),
-        DiagramEdge(source="hubB", target="shared", label="1"),
-        DiagramEdge(source="hubB", target="b1", label="2"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-
-
-def test_decision_tree_deeply_nested_asymmetric_branch_stays_clean():
-    """Wide-vs-deep asymmetry: one branch goes 3 levels deep with its own
-    sub-decision, the sibling branch is a single outcome - exercises the
-    per-level parent-grouping fix against a non-uniform tree shape."""
-    nodes = [
-        DiagramNode(id="root", label="Root decision", level=0),
-        DiagramNode(id="left", label="Left branch", level=1),
-        DiagramNode(id="right", label="Right outcome", level=1),
-        DiagramNode(id="left_a", label="Left-A sub-decision", level=2),
-        DiagramNode(id="left_b", label="Left-B outcome", level=2),
-        DiagramNode(id="left_a1", label="Left-A-1 outcome", level=3),
-        DiagramNode(id="left_a2", label="Left-A-2 outcome", level=3),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="left", label="Yes"),
-        DiagramEdge(source="root", target="right", label="No"),
-        DiagramEdge(source="left", target="left_a", label="Yes"),
-        DiagramEdge(source="left", target="left_b", label="No"),
-        DiagramEdge(source="left_a", target="left_a1", label="Yes"),
-        DiagramEdge(source="left_a", target="left_a2", label="No"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-
-
-def test_decision_tree_single_child_sharing_a_row_with_a_sibling_stays_connected():
-    """Real, confirmed bug: the bus segment joining a parent's own trunk to
-    its child's drop used to be skipped entirely whenever a parent had only
-    ONE child - correct only by coincidence when that child's own x already
-    equals the parent's, but a parent sharing its OWN row with a sibling
-    (any genuine branch) can easily have its single child centred on a
-    DIFFERENT row-wide x, leaving the trunk and the drop with no segment
-    ever joining them - a visibly broken, disconnected connector. Checked
-    directly on geometry: every segment of "Branch A" -> "A1 outcome"'s
-    own connector path must form one continuous polyline, never a gap."""
-    nodes = [
-        DiagramNode(id="root", label="Root"),
-        DiagramNode(id="a", label="Branch A"),
-        DiagramNode(id="b", label="Branch B"),
-        DiagramNode(id="a1", label="A1 outcome"),
-    ]
-    edges = [
-        DiagramEdge(source="root", target="a", label="Yes"),
-        DiagramEdge(source="root", target="b", label="No"),
-        DiagramEdge(source="a", target="a1"),
-    ]
-    spec = DiagramSpec(kind="decision_tree", title="t", nodes=nodes, edges=edges)
-    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
-    root = ET.fromstring(svg_bytes)
-    assert validate_rendered_svg(svg_bytes, kind="decision_tree") == []
-
-    # Same "box immediately followed by its own unique label text in
-    # document order" technique this file's other decision_tree geometry
-    # tests already use (see test_decision_tree_hub_children_are_not_split_
-    # by_a_foreign_sibling) - every label here is unique, so boxes/texts
-    # line up 1:1 in document order.
-    all_labels = ["Root", "Branch A", "Branch B", "A1 outcome"]
-    boxes = [
-        el for el in root.iter()
-        if "diagram-box" in (el.get("class") or "").split() and el.tag.endswith(("rect", "polygon"))
-    ]
-    texts = [el for el in root.iter() if el.tag.endswith("text") and "".join(el.itertext()).strip() in all_labels]
-    cx_of: dict[str, float] = {}
-    for box, text_el in zip(boxes, texts):
-        label = "".join(text_el.itertext()).strip()
-        if box.tag.endswith("rect"):
-            cx_of[label] = float(box.get("x")) + float(box.get("width")) / 2
-        else:
-            pts = [tuple(map(float, p.split(","))) for p in box.get("points").split()]
-            cx_of[label] = sum(p[0] for p in pts) / len(pts)
-
-    # A bus `<line>` (y1 == y2) spanning both "Branch A"'s own trunk-end x
-    # AND "A1 outcome"'s own drop-start x must exist - otherwise the two
-    # segments never actually join, the exact disconnected-connector bug
-    # this test guards against.
-    lines = [
-        (float(el.get("x1")), float(el.get("y1")), float(el.get("x2")), float(el.get("y2")))
-        for el in root.iter() if el.tag.endswith("line")
-    ]
-    a_x, a1_x = cx_of["Branch A"], cx_of["A1 outcome"]
-    spanning_bus = [
-        (x1, y1, x2, y2) for x1, y1, x2, y2 in lines
-        if abs(y1 - y2) < 0.5 and min(x1, x2) - 1.0 <= min(a_x, a1_x) and max(x1, x2) + 1.0 >= max(a_x, a1_x)
-    ]
-    assert spanning_bus, "no bus segment spans both Branch A's and A1 outcome's own x - disconnected connector"
 
 
 def test_fishbone_draws_spine_and_one_bone_per_cause_category():
@@ -21185,3 +20547,324 @@ def test_organic_mindmap_node_font_override_is_honoured_for_drag_resize():
     assert float(center_box.get("width")) >= 490.0
     assert float(center_box.get("height")) >= 150.0
     assert 'font-size="22.0"' in text
+
+
+# --- decision_tree: indented vertical tree redesign (client spec) --------
+#
+# The previous side-by-side-rows + diamond + bus/rail model was replaced
+# entirely by `_layout_decision_tree` with a strict one-node-per-row
+# indented tree - see that function's own docstring. Every test below
+# targets the NEW model; the 23 tests that exercised the old row/column/
+# bus/diamond/Graphviz-sibling-ordering mechanics were removed (not
+# rewritten) since that whole mechanism no longer exists.
+
+
+def _itree_node_boxes(svg_bytes: bytes) -> list[ET.Element]:
+    root = ET.fromstring(svg_bytes)
+    return [
+        el for el in root.iter()
+        if _local_name(el.tag) == "rect" and "diagram-box" in (el.get("class") or "").split()
+    ]
+
+
+def test_decision_tree_every_node_is_a_rounded_box_never_a_diamond():
+    """Client spec: "Questions are rounded boxes (no diamonds)." A decision
+    node used to draw via `_draw_diamond` (a rhombus `<path>`); every node,
+    decision or outcome, now goes through `_draw_process_box` instead, so
+    every single node in the diagram has its own `diagram-box` rect."""
+    nodes = [
+        DiagramNode(id="root", label="Is the request from a trusted network?", role="decision"),
+        DiagramNode(id="yes", label="Grant access immediately", role="outcome"),
+        DiagramNode(id="no", label="Require multi-factor authentication", role="outcome"),
+    ]
+    edges = [
+        DiagramEdge(source="root", target="yes", label="Yes, trusted network"),
+        DiagramEdge(source="root", target="no", label="No, untrusted network"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert "diagram-box" in text
+    boxes = _itree_node_boxes(svg_bytes)
+    assert len(boxes) == len(nodes), "every node (decision and outcome alike) must be a rounded diagram-box"
+    for node in nodes:
+        assert f'data-node-id="{node.id}"' in text
+
+
+def test_decision_tree_canvas_is_pinned_to_content_width_scale_one():
+    """Client spec: "SVG width fixed to the PDF content width (scale 1)."""
+    nodes = [
+        DiagramNode(id="root", label="Ship it?", role="decision"),
+        DiagramNode(id="yes", label="Deploy", role="outcome"),
+        DiagramNode(id="no", label="Hold", role="outcome"),
+    ]
+    edges = [
+        DiagramEdge(source="root", target="yes", label="Yes"),
+        DiagramEdge(source="root", target="no", label="No"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
+    _svg, w, _h = render_diagram_svg(spec, TemplateTheme())
+    assert w == pytest.approx(CONTENT_WIDTH, abs=0.5)
+
+
+def test_decision_tree_indents_each_child_level_by_the_fixed_step():
+    """Client spec: "children indented 32px per level." Three levels deep,
+    each a single lone child so there is exactly one box per row - the
+    row's own box_left must step over by exactly `_ITREE_INDENT_STEP` per
+    level, in order."""
+    nodes = [
+        DiagramNode(id="a", label="Level zero question", role="decision"),
+        DiagramNode(id="b", label="Level one question", role="decision"),
+        DiagramNode(id="c", label="Level two outcome", role="outcome"),
+    ]
+    edges = [
+        DiagramEdge(source="a", target="b", label="Always"),
+        DiagramEdge(source="b", target="c", label="Always"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    root = ET.fromstring(svg_bytes)
+    lefts: dict[str, float] = {}
+    for g in root.iter():
+        if _local_name(g.tag) != "g" or "diagram-node" not in (g.get("class") or "").split():
+            continue
+        node_id = g.get("data-node-id")
+        if not node_id:
+            continue
+        for rect in g.iter():
+            if _local_name(rect.tag) == "rect" and "diagram-box" in (rect.get("class") or "").split():
+                lefts[node_id] = float(rect.get("x"))
+    assert lefts["b"] == pytest.approx(lefts["a"] + _ITREE_INDENT_STEP, abs=0.5)
+    assert lefts["c"] == pytest.approx(lefts["b"] + _ITREE_INDENT_STEP, abs=0.5)
+
+
+def test_decision_tree_font_never_shrinks_regardless_of_depth_or_branch_count():
+    """Client spec: "Never shrink fonts." Unlike the old row-based layout's
+    proactive shrink-to-fit loop (gone entirely - see this function's own
+    docstring), every node's own label renders at the fixed
+    `_ITREE_NODE_FONT`, whether it's the lone root or ten levels deep."""
+    nodes = [DiagramNode(id="n0", label="Root question that starts the whole chain", role="decision")]
+    edges = []
+    for i in range(1, 8):
+        nodes.append(DiagramNode(id=f"n{i}", label=f"Step {i} in a long single chain of questions", role="decision"))
+        edges.append(DiagramEdge(source=f"n{i - 1}", target=f"n{i}", label="Always continue"))
+    nodes.append(DiagramNode(id="leaf", label="Final outcome at the end of the long chain", role="outcome"))
+    edges.append(DiagramEdge(source="n7", target="leaf", label="Done"))
+    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    for node in nodes:
+        if node.font_size is None:
+            assert f'font-size="{_ITREE_NODE_FONT:.1f}"' in text, node.id
+
+
+def test_decision_tree_long_branch_label_wraps_instead_of_truncating():
+    """Client spec: '... No "...".' A genuinely long branch condition must
+    grow to as many lines as it needs, never truncate with an ellipsis."""
+    nodes = [
+        DiagramNode(id="root", label="Does the workload need to attach an IAM role directly to itself?", role="decision"),
+        DiagramNode(id="yes", label="Attach the role directly to the workload's own compute resource", role="outcome"),
+        DiagramNode(id="no", label="Use a federated identity broker with short-lived credentials instead", role="outcome"),
+    ]
+    long_label = (
+        "Yes, the workload can attach an IAM role directly because it runs on "
+        "compute infrastructure that supports instance-level role attachment"
+    )
+    edges = [
+        DiagramEdge(source="root", target="yes", label=long_label),
+        DiagramEdge(source="root", target="no", label="No, it cannot attach a role directly"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    assert "…" not in text
+    assert "attachment" in text  # the label's own last word must survive, uncut
+
+
+def test_decision_tree_convergent_target_is_drawn_once_and_referenced_elsewhere():
+    """Client spec: "repeat the shared node under each parent. If the
+    shared node has its own children, repeat it once fully; later
+    occurrences show see: X." Two different decisions both leading to the
+    same shared outcome: it must appear as a full `diagram-box` exactly
+    ONCE, and every other edge into it draws a "see:" reference pill."""
+    nodes = [
+        DiagramNode(id="root", label="Is the caller human or automated?", role="decision"),
+        DiagramNode(id="human", label="Verify human caller identity", role="decision"),
+        DiagramNode(id="auto", label="Verify automated service identity", role="decision"),
+        DiagramNode(id="shared", label="Grant the standard read-only access role", role="outcome"),
+        DiagramNode(id="deny", label="Deny and escalate to security", role="outcome"),
+    ]
+    edges = [
+        DiagramEdge(source="root", target="human", label="Human caller"),
+        DiagramEdge(source="root", target="auto", label="Automated caller"),
+        DiagramEdge(source="human", target="shared", label="Identity verified"),
+        DiagramEdge(source="human", target="deny", label="Identity not verified"),
+        DiagramEdge(source="auto", target="shared", label="Identity verified"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    root = ET.fromstring(svg_bytes)
+    shared_full_renders = sum(
+        1 for g in root.iter()
+        if _local_name(g.tag) == "g" and g.get("data-node-id") == "shared"
+    )
+    assert shared_full_renders == 1, "the shared outcome must be drawn in full exactly once"
+    assert "see:" in text
+    assert "Grant the standard read-only access role" in text
+
+
+def test_decision_tree_back_edge_to_an_open_ancestor_becomes_a_reference_pill():
+    """Client spec: "Back-edge: show as back to: X pill." A genuine cycle
+    (a node whose edge points back to one of its own open ancestors) must
+    never be recursed into again - it becomes a lightweight pill, and the
+    ancestor itself is never duplicated."""
+    nodes = [
+        DiagramNode(id="root", label="Initial eligibility check", role="decision"),
+        DiagramNode(id="review", label="Manual review required", role="decision"),
+        DiagramNode(id="approved", label="Access approved and granted", role="outcome"),
+    ]
+    edges = [
+        DiagramEdge(source="root", target="review", label="Needs review"),
+        DiagramEdge(source="review", target="approved", label="Reviewer approves"),
+        DiagramEdge(source="review", target="root", label="Reviewer sends back for re-check"),
+    ]
+    spec = DiagramSpec(kind="decision_tree", nodes=nodes, edges=edges)
+    svg_bytes, _w, _h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    root = ET.fromstring(svg_bytes)
+    root_full_renders = sum(
+        1 for g in root.iter() if _local_name(g.tag) == "g" and g.get("data-node-id") == "root"
+    )
+    assert root_full_renders == 1, "the open ancestor must never be duplicated for a back edge"
+    assert "back to" in text
+
+
+def _build_branching_tree(n_branches: int, depth: int) -> DiagramSpec:
+    """A pure tree (every node has exactly one parent - no convergence, no
+    cycles), `depth` levels deep, every label deliberately long - the
+    exact fixture shape the client's own TESTS section asks for ("n=2, 5,
+    12, depth 4, very long labels"). `n_branches` only fans out the
+    ROOT's own direct children - the realistic shape a decision tree
+    actually has (one question with up to a dozen possible answers, each
+    answer then drilling down through a FEW more yes/no-style levels, not
+    every single level re-fanning by the same large factor) - every level
+    AFTER the root uses a small fixed branch factor instead, so n=12 at
+    depth=4 stays a realistic few hundred nodes, not 12**4 (~20,000)."""
+    nodes: list[DiagramNode] = [
+        DiagramNode(id="root", label="root0 Which authentication method should this workload use for its credentials?", role="decision")
+    ]
+    edges: list[DiagramEdge] = []
+    frontier = ["root"]
+    for level in range(1, depth + 1):
+        next_frontier = []
+        is_leaf_level = level == depth
+        level_branches = n_branches if level == 1 else 2
+        for parent_id in frontier:
+            for b in range(level_branches):
+                node_id = f"{parent_id}_{b}"
+                label = (
+                    f"{node_id} this is a deliberately long node label describing option "
+                    f"number {b} at depth {level}, written out in full so it must wrap"
+                )
+                role = "outcome" if is_leaf_level else "decision"
+                nodes.append(DiagramNode(id=node_id, label=label, role=role))
+                edge_label = (
+                    f"Condition {b} at depth {level}: a long branch answer explaining exactly "
+                    f"why this particular path should be taken over every sibling option"
+                )
+                edges.append(DiagramEdge(source=parent_id, target=node_id, label=edge_label))
+                next_frontier.append(node_id)
+        frontier = next_frontier
+    return DiagramSpec(kind="decision_tree", title="Branching stress test", nodes=nodes, edges=edges)
+
+
+@pytest.mark.parametrize("n_branches", [2, 5, 12])
+def test_decision_tree_branching_stress_meets_every_client_requirement(n_branches: int):
+    """Client's own explicit TESTS requirement: "n=2, 5, 12, depth 4, very
+    long labels. Assert: PDF font >= 11px, no box or label overlap, no
+    line through text, every edge and label matches the spec."""
+    spec = _build_branching_tree(n_branches, depth=4)
+    svg_bytes, canvas_w, canvas_h = render_diagram_svg(spec, TemplateTheme())
+    text = svg_bytes.decode("utf-8")
+    root = ET.fromstring(svg_bytes)
+
+    # Canvas pinned to the real PDF content width -> effective_font ==
+    # font_size exactly, so both the 13px node font and 12px label font
+    # already clear the client's own 11px floor; verified directly too.
+    assert canvas_w == pytest.approx(CONTENT_WIDTH, abs=0.5)
+    font_issues = every_text_effective_font_issues(root, canvas_w, display_width=CONTENT_WIDTH)
+    assert font_issues == [], font_issues
+
+    # Never truncates, whatever the branch count.
+    assert "…" not in text
+
+    # Every node is its own full box (pure tree - no convergence/back
+    # edges in this fixture), so boxes occupy strictly disjoint vertical
+    # bands by construction (one node per row, rows laid out sequentially
+    # top to bottom) - verified directly rather than assumed: no two
+    # diagram-box rects may overlap in y.
+    boxes = _itree_node_boxes(svg_bytes)
+    assert len(boxes) == len(spec.nodes)
+    bands = sorted((float(b.get("y")), float(b.get("y")) + float(b.get("height"))) for b in boxes)
+    for (top_a, bottom_a), (top_b, _bottom_b) in zip(bands, bands[1:]):
+        assert top_b >= bottom_a - 0.5, "two node boxes overlap vertically"
+
+    # No line through text: every connector elbow <path> (one per child,
+    # identified by its own arrowhead marker) is a short horizontal
+    # segment that terminates EXACTLY at its own child's box_left (never
+    # inside the box, where that box's own text is drawn) - verified
+    # directly against every drawn box's own x.
+    box_lefts = {float(b.get("x")) for b in boxes}
+    for el in root.iter():
+        if _local_name(el.tag) != "path" or "diagram-arrow" not in (el.get("marker-end") or ""):
+            continue
+        d = el.get("d", "")
+        points = re.findall(r"[ML]([\-\d\.]+),([\-\d\.]+)", d)
+        assert points, d
+        last_x = float(points[-1][0])
+        assert any(abs(last_x - lx) < 0.5 for lx in box_lefts), (
+            f"connector must terminate exactly at a box's own left edge, got x={last_x}"
+        )
+
+    # Every edge and label from the spec is actually represented: for a
+    # pure tree, every node id gets its own diagram-node group, and every
+    # edge's own branch condition is drawn somewhere on the diagram
+    # (first few words survive even after wrapping, since _wrap only ever
+    # breaks BETWEEN words).
+    rendered_ids = {
+        g.get("data-node-id") for g in root.iter()
+        if _local_name(g.tag) == "g" and g.get("data-node-id")
+    }
+    assert rendered_ids == {n.id for n in spec.nodes}
+    for edge in spec.edges:
+        first_words = " ".join(edge.label.split()[:3])
+        assert first_words in text, f"edge label not found on the diagram: {edge.label!r}"
+
+
+def test_decision_tree_deep_tree_is_never_scaled_down_to_fit_one_page():
+    """Client spec: "Without splitting, a tall diagram must never be
+    scaled down to fit one page." A deep/wide tree naturally renders
+    taller than one printed page; `image_box_height`'s own decision_tree
+    exemption (app.course.document.layout) must report that FULL real
+    height, never `MAX_DIAGRAM_IMAGE_HEIGHT`-capped - a capped height
+    would also shrink the DISPLAYED WIDTH (the `<img>` tag's own
+    `max-height:100%; width:auto`), silently crushing this kind's fixed,
+    never-shrinking font right back below the page's own floor."""
+    from app.course.document.layout import MAX_DIAGRAM_IMAGE_HEIGHT, image_box_height
+    from app.schemas.blocks import BlockType, ImageContent
+    from app.schemas.document import Block, BlockLayout
+
+    spec = _build_branching_tree(12, depth=4)
+    _svg_bytes, canvas_w, canvas_h = render_diagram_svg(spec, TemplateTheme())
+    assert canvas_h > MAX_DIAGRAM_IMAGE_HEIGHT, "fixture must genuinely be taller than one page for this test to mean anything"
+
+    block = Block(
+        type=BlockType.IMAGE,
+        content=ImageContent(kind="diagram", diagram_kind="decision_tree", width=int(canvas_w), height=int(canvas_h)).model_dump(),
+        layout=BlockLayout(width=CONTENT_WIDTH),
+    )
+    reported_height = image_box_height(block)
+    assert reported_height == pytest.approx(canvas_h, abs=1.0), (
+        "a decision_tree diagram must report its real height uncapped, never MAX_DIAGRAM_IMAGE_HEIGHT-shrunk"
+    )

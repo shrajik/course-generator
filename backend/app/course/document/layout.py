@@ -348,7 +348,22 @@ def image_box_height(block: Block, *, width_hint: float | None = None) -> float:
     # illustration's own `raw_prompt_len` comment), still got its DISPLAYED
     # width squeezed back down by the small-photo cap/shrink floor below -
     # defeating the point of the wider canvas. Treated as a diagram here too.
-    if kind == "diagram" or (block.content.get("illustration_style") or "") == "textbook":
+    if kind == "diagram" and block.content.get("diagram_kind") == "decision_tree":
+        # Client spec for the indented-tree redesign (see
+        # _layout_decision_tree's own docstring): this kind's own node/
+        # label font is fixed and never shrinks, which only holds if its
+        # displayed WIDTH is never scaled down either - the `<img>` tag's
+        # own `max-height:100%; width:auto` means capping HEIGHT here
+        # would shrink the DISPLAYED WIDTH too (the same aspect-ratio-
+        # preserving browser behaviour `_UNCAPPED_IMAGE_KINDS` above
+        # already works around), silently crushing this fixed font below
+        # the page's own 11px floor all over again. Never capped, same
+        # treatment as `_UNCAPPED_IMAGE_KINDS` - a sufficiently tall tree
+        # instead overflows/gets clipped onto later content rather than
+        # ever being shrunk (client spec: "a tall diagram must never be
+        # scaled down to fit one page").
+        auto_capped = height
+    elif kind == "diagram" or (block.content.get("illustration_style") or "") == "textbook":
         auto_capped = min(height, MAX_DIAGRAM_IMAGE_HEIGHT)
     else:
         auto_capped = min(height, MAX_IMAGE_HEIGHT)

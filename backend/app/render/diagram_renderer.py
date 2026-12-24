@@ -16,7 +16,7 @@ import math
 import re
 import uuid
 from collections import deque
-from typing import Callable
+from typing import Any, Callable
 from xml.sax.saxutils import escape
 
 from app.render.graph_math import nice_ticks, sample_function
@@ -6798,6 +6798,23 @@ def _key_table_rows(
     # Raised to clear this module's own >=12px detail-line target (raw
     # >=15.9 - see LABEL_SIZE's docstring).
     row_font, detail_font = _scaled_font_size(KEY_TABLE_LABEL_SIZE), _scaled_font_size(16.0)
+    if not any(entry[1].strip() for entry in entries):
+        # Diagram-correctness audit, real confirmed bug: a real course
+        # page/PDF screenshot of a decision_tree diagram showed a visible
+        # blank band between the diagram's own drawn content and the very
+        # next block on the page. This function used to draw its divider
+        # line and reserve `24.0 * row_gap_scale` of trailing space
+        # UNCONDITIONALLY, even when every caller's own `entries` came back
+        # empty - no key-table content to show at all. Every diagram kind
+        # calls this, but a decision_tree with no node needing a key-table
+        # row (see this session's own `if node.detail.strip():` fix,
+        # dropping a node from this list whenever its label is already
+        # shown directly on the diagram) now hits this constantly, so the
+        # reserved divider+gap became pure dead space with nothing after
+        # it. A caller WITH real rows is completely unaffected - the
+        # divider and gap only ever separated the diagram from ITS key
+        # table, never served any purpose on their own.
+        return [], 0.0
     elements: list[str] = [
         f'<line x1="{MARGIN:.1f}" y1="{top:.1f}" x2="{MARGIN + width:.1f}" y2="{top:.1f}" '
         f'stroke="{theme.border_color}" stroke-width="1"/>'
@@ -19334,6 +19351,17 @@ def _dag_levels_and_back_edges(
     return level, back_edges
 
 
+# Clearly more than diagram_render_qa's own _DUPLICATE_LANDING_TOLERANCE
+# (20px) - two convergent landings spaced this far apart read as visually
+# distinct, never as one ambiguous overlapping arrowhead. Shared across
+# several kinds' own convergence maths (decision_tree's old layout, self
+# -loop spreading, org_chart...) - not decision_tree-specific, so it had
+# to be restored here as its own standalone constant after the decision
+# -tree rewrite (see git history) deleted it alongside that layout's own,
+# genuinely decision_tree-only `_DECISION_TREE_ROW_GAP`/`_COL_GAP`: a
+# real, confirmed regression (NameError) this closes - every OTHER caller
+# of this constant never stopped needing it.
+_DUPLICATE_LANDING_SPACING = 24.0
 _FLOW_NETWORK_BOX_W = 190.0
 _FLOW_NETWORK_ROW_GAP = 70.0
 _FLOW_NETWORK_COL_GAP = 28.0
@@ -19503,6 +19531,254 @@ def _flow_network_node_width(node: DiagramNode, *, label_size_base: float = LABE
     if node.width is not None:
         width = max(width, min(_MAX_NODE_OVERRIDE_W, max(_MIN_NODE_OVERRIDE_W, node.width)))
     return width
+
+
+def _flow_network_inside(x: float, lo: float, hi: float) -> bool:
+    return min(lo, hi) < x < max(lo, hi)
+
+
+def _flow_network_track_cost(a: tuple[Any, float, float], b: tuple[Any, float, float]) -> int:
+    """Cost (0, 1 or 2 real line crossings) of drawing `a`'s horizontal run
+    SHALLOWER (closer to the source row) than `b`'s. Each edge, once its
+    own source-to-landing horizontal run is placed at some height, also
+    has two VERTICAL segments either side of it: one from the row top down
+    to its own turn (the "exit" stub, at its source x) and one from its
+    own turn down to the target row (the "landing" stub, at its target x).
+    With `a` shallower than `b`: `b`'s own exit stub still reaches UP past
+    `a`'s shallower height (it starts at the row top, same as every edge),
+    so it crosses `a`'s horizontal run if `b`'s own source x falls
+    strictly inside `a`'s span (`inside(b[0], a)`) - and symmetrically,
+    `a`'s own landing stub reaches DOWN past `b`'s deeper height (it ends
+    at the target row, same as every edge), crossing `b`'s horizontal run
+    if `a`'s own target x falls strictly inside `b`'s span
+    (`inside(a[1], b)`). A pair can incur neither, either, or both at
+    once - this is exactly what a reader sees as "too many crossing
+    lines" once several branches share one row transition, the very
+    defect `CROSSING_MINIMIZED_KINDS` (`diagram_render_qa`) exists to
+    catch for this kind specifically."""
+    _, a_sx, a_tx = a
+    _, b_sx, b_tx = b
+    return int(_flow_network_inside(b_sx, a_sx, a_tx)) + int(_flow_network_inside(a_tx, b_sx, b_tx))
+
+
+def _flow_network_total_crossings(order: tuple[tuple[Any, float, float], ...]) -> int:
+    return sum(
+        _flow_network_track_cost(order[i], order[j])
+        for i in range(len(order))
+        for j in range(i + 1, len(order))
+    )
+
+
+def _flow_network_order_group(
+    spans: list[tuple[Any, float, float]],
+) -> list[tuple[Any, float, float]]:
+    """Top-to-bottom arrangement of one connected group of overlapping
+    spans that minimises real line crossings (`_flow_network_track_cost`
+    summed over every pair, via `_flow_network_total_crossings`) - exact
+    (every permutation checked) for a small group, since permutations are
+    factorial and a single render cannot afford that past a handful of
+    spans; a greedy adjacent-swap local search (repeatedly swap two
+    neighbours whenever swapping them lowers their own pairwise cost,
+    until no swap helps) for a larger one - not guaranteed globally
+    optimal, but a real, confirmed case this still gets right: nesting the
+    widest-reaching sibling shallowest and the narrowest deepest (the
+    classic concentric-arc ordering) falls out of this rule on its own,
+    with zero crossings, for the common "several siblings share one
+    source, reaching progressively less far" shape."""
+    if len(spans) <= 1:
+        return list(spans)
+    if len(spans) <= 8:
+        return list(min(itertools.permutations(spans), key=_flow_network_total_crossings))
+    order = sorted(spans, key=lambda s: s[2])
+    improved = True
+    while improved:
+        improved = False
+        for i in range(len(order) - 1):
+            a, b = order[i], order[i + 1]
+            if _flow_network_track_cost(b, a) < _flow_network_track_cost(a, b):
+                order[i], order[i + 1] = b, a
+                improved = True
+    return order
+
+
+def _flow_network_assign_tracks(
+    spans: list[tuple[tuple[str, str], float, float]], *, min_gap: float = 16.0
+) -> dict[tuple[str, str], float]:
+    """Assigns every edge in one row transition its own turn-height OFFSET
+    in px (how far below the source row its horizontal run sits), in two
+    real, independent steps - not one hand-tuned offset, and not plain
+    interval scheduling alone:
+
+    1. GROUP edges into connected components by genuine, padded overlap
+       (`_conflicts` below) - two edges that can never visually interact
+       (their spans stay >= `min_gap` apart, or they're even further than
+       that) are processed as wholly separate problems, never forced to
+       "agree" on an arrangement neither one needs.
+
+    2. Within each group, `_flow_network_order_group` picks the top-to-
+       bottom ARRANGEMENT that minimises genuine line crossings (not just
+       avoids exact coincidence), then a plain first-fit walk of that
+       arrangement assigns the fewest actual tracks the arrangement allows
+       - two edges that don't conflict (per the SAME `_conflicts` test)
+       can still share one track once ordered this way, keeping the
+       common case (a lone sibling each side of a shared source) on as
+       few distinct heights as the real geometry allows.
+
+    `_conflicts` carries one deliberate exemption on top of the padded-
+    overlap test: two edges off the exact same source, landing on
+    OPPOSITE sides of it, can only ever touch at that one shared exit
+    point - never a genuine overlapping run - so they're never forced
+    apart by this test, however close that shared point makes them look.
+    Real, confirmed bug this exemption closes: without it, 4 siblings off
+    one source (2 left, 2 right) all touch at their one shared exit x, so
+    a padding-only test judged every pair "in conflict" and forced all 4
+    onto 4 separate tracks - stub lengths 16/32/48/64px, several pairs
+    well past `diagram_render_qa`'s own 28px shared-vertical-segment
+    tolerance purely from sharing that one unavoidable point, nothing to
+    do with a genuine overlapping run."""
+    def _same_source_opposite_sides(a: tuple[Any, float, float], b: tuple[Any, float, float]) -> bool:
+        if a[1] != b[1]:
+            return False
+        sx = a[1]
+        a_side = 1 if a[2] > sx else (-1 if a[2] < sx else 0)
+        b_side = 1 if b[2] > sx else (-1 if b[2] < sx else 0)
+        return a_side != 0 and b_side != 0 and a_side != b_side
+
+    def _conflicts(a: tuple[Any, float, float], b: tuple[Any, float, float]) -> bool:
+        if _same_source_opposite_sides(a, b):
+            return False
+        a_lo, a_hi = min(a[1], a[2]), max(a[1], a[2])
+        b_lo, b_hi = min(b[1], b[2]), max(b[1], b[2])
+        return min(a_hi, b_hi) - max(a_lo, b_lo) > -min_gap
+
+    n = len(spans)
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if _conflicts(spans[i], spans[j]):
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[ri] = rj
+
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+
+    # Each group's own crossing-minimised ORDER is found independently
+    # (a group's size is what the permutation-vs-greedy threshold above
+    # actually cares about), but the TRACK FIRST-FIT right below shares
+    # ONE list across every group in this row transition, not a fresh one
+    # per group - a real, confirmed bug a 4-sibling (2 left, 2 right off
+    # one source) case caught: two DIFFERENT groups ({left1, left2} and
+    # {right1, right2} - genuinely disjoint, since any left/right pair off
+    # the one shared source is mutually exempt - `_conflicts` is not
+    # transitive the way union-find's own connectivity is: it unions
+    # {left1,left2} into one component and {right1,right2} into another,
+    # but never claims left1 and right1 themselves conflict) each
+    # independently opened their OWN "track 1", landing both at the exact
+    # same absolute offset for the exact same shared source x - past
+    # `diagram_render_qa`'s own 28px shared-segment tolerance, even though
+    # a GLOBAL first-fit would have let right1 simply share left1's own
+    # track 0 (they don't conflict), using only 2 tracks total instead of
+    # a wasted 4. Processing every group's own ordered sequence through
+    # one shared `track_last` closes this: a later group's own edges are
+    # offered every track already opened by an earlier, unrelated group
+    # first, and only open a new one when genuinely forced to.
+    ordered_groups = sorted(
+        (indices for indices in groups.values()),
+        key=lambda idxs: min(spans[i][1] for i in idxs),
+    )
+    track_last: list[tuple[Any, float, float]] = []
+    assignment: dict[tuple[str, str], float] = {}
+    for indices in ordered_groups:
+        group_spans = [spans[i] for i in indices]
+        for span in _flow_network_order_group(group_spans):
+            placed_track = None
+            for track_idx, last in enumerate(track_last):
+                if _conflicts(last, span):
+                    continue
+                # A shared track is only genuinely free for two edges off
+                # the SAME source (same exit x) when that track's own
+                # resulting depth stays under `diagram_render_qa`'s 28px
+                # shared-segment tolerance - sharing still means drawing
+                # the IDENTICAL vertical exit stub for both, and `_conflicts`
+                # exempting them (they only ever touch at that one real
+                # pivot, never a genuine overlapping run) says nothing
+                # about how LONG that one shared stub is allowed to be. A
+                # real, confirmed case this closes: the 2nd track (32px
+                # deep) is itself already past the 28px ceiling, so two
+                # opposite-side siblings sharing IT - geometrically a
+                # perfectly ordinary, crossing-free pairing - still drew
+                # one 32px segment flagged as shared between two different
+                # edges. A DIFFERENT source's span can still freely use
+                # this same track regardless of depth (different x means
+                # no shared vertical line exists to measure at all).
+                if last[1] == span[1] and (track_idx + 1) * 16.0 > 28.0:
+                    continue
+                placed_track = track_idx
+                track_last[track_idx] = span
+                break
+            if placed_track is None:
+                track_last.append(span)
+                placed_track = len(track_last) - 1
+            assignment[span[0]] = (placed_track + 1) * 16.0
+
+    # One more real, confirmed case the depth-safety guard above still
+    # misses: 4 siblings off one source (2 left, 2 right), each SIDE
+    # genuinely nested (so each side needs its own 2nd-tier track) - the
+    # guard stops the two 2nd-tier members from literally SHARING one
+    # track past 28px deep, but since they're mutually exempt
+    # (`_same_source_opposite_sides`) it then just opens each its OWN
+    # separate deep track (32px, 48px) instead. Different tracks did not
+    # help: both stubs still start at the exact same shared exit x, so
+    # the SHORTER one's full length (32px) is still a real overlap with
+    # the longer one, still past the 28px tolerance.
+    #
+    # Tying both 2nd-tier members to one shared depth (capped at 28px,
+    # `diagram_render_qa`'s own shared-vertical ceiling) fixes that - but
+    # a second, confirmed-by-direct-measurement defect was hiding behind
+    # it: with the usual 16px-per-track step, the 1st tier sits at 16px
+    # and that capped 2nd tier at 28px, only 12px below it - and the 1st-
+    # tier sibling's own HORIZONTAL run and the 2nd tier's genuinely
+    # overlap in x (that is exactly why they needed separate tiers at
+    # all), so two real, DIFFERENT edges' horizontal runs ended up just
+    # 12px apart along a shared 100px+ stretch - under the 16px floor
+    # every parallel overlapping run needs, despite never once being
+    # flagged by `shared_edge_segment` (not collinear) or `edges_cross`
+    # (not perpendicular). Pulling the 1st tier itself down to 12px here
+    # - ONLY for the sibling(s) that actually conflict with a capped 2nd-
+    # tier member, never the general 16px default everywhere else -
+    # restores the exact 16px gap (28 - 12) the capped 2nd tier still
+    # owes its own 1st-tier neighbour.
+    by_exit_x: dict[float, list[int]] = {}
+    for i, span in enumerate(spans):
+        by_exit_x.setdefault(span[1], []).append(i)
+    for indices in by_exit_x.values():
+        deep = [i for i in indices if assignment[spans[i][0]] > 28.0]
+        if len(deep) < 2:
+            continue
+        if not all(
+            not _conflicts(spans[i], spans[j])
+            for a, i in enumerate(deep)
+            for j in deep[a + 1 :]
+        ):
+            continue
+        shared_depth = min(28.0, max(assignment[spans[i][0]] for i in deep))
+        for i in deep:
+            assignment[spans[i][0]] = shared_depth
+        for i in indices:
+            if i in deep:
+                continue
+            if any(_conflicts(spans[i], spans[j]) for j in deep):
+                assignment[spans[i][0]] = min(assignment[spans[i][0]], shared_depth - min_gap)
+    return assignment
 
 
 def _layout_flow_network(
@@ -19779,10 +20055,137 @@ def _layout_flow_network(
         rows[lv] = [n.id for n in ordered]
         prev_order_index = {nid: i for i, nid in enumerate(rows[lv])}
 
+    # Interval-based routing pre-pass (ports + tracks) - computes every
+    # PLAIN edge's exit port, landing point and horizontal-run track BEFORE
+    # any row's final Y is fixed, so each row transition's own gap can be
+    # sized for exactly how many simultaneous horizontal runs it actually
+    # needs (see `_flow_network_assign_tracks`'s own docstring for why a
+    # real track assignment, not a hand-tuned offset, is what a client's
+    # own explicit spec asked this be rewritten to). Only needs every
+    # node's X position, which has no dependency on row Y/gap at all - safe
+    # to compute here, before a single row height or gap is decided.
+    def _flow_network_edge_qualifies(edge: DiagramEdge) -> bool:
+        return (
+            edge.source in by_id
+            and edge.target in by_id
+            and edge.source != edge.target
+            and (edge.source, edge.target) not in back_edges
+            and (edge.source, edge.target) not in skip_forward_pairs
+        )
+
+    provisional_cx: dict[str, float] = {}
+    provisional_left: dict[str, float] = {}
+    for lv in row_levels:
+        row_ids = rows[lv]
+        row_width = row_widths[lv]
+        x = (canvas_w - row_width) / 2
+        for node_id in row_ids:
+            w = box_widths[node_id]
+            provisional_left[node_id] = x
+            provisional_cx[node_id] = x + w / 2
+            x += w + gap_x
+
+    # A genuine branch (2+ real forward children off one source) - see
+    # this function's own docstring. Needed here (not just later, beside
+    # the badge-drawing loop) to classify which edges are PLAIN lines
+    # (this pre-pass's own concern) vs. labelled chain-link pills (their
+    # own, already-tested collision-avoidance sweep further below, left
+    # untouched by this fix).
+    branch_sibling_xs: dict[str, list[float]] = {}
+    for edge in edges:
+        if _flow_network_edge_qualifies(edge):
+            branch_sibling_xs.setdefault(edge.source, []).append(provisional_cx[edge.target])
+
+    def _flow_network_is_plain_edge(edge: DiagramEdge) -> bool:
+        siblings = branch_sibling_xs.get(edge.source, [])
+        return not (edge.label.strip() and len(siblings) > 1)
+
+    # See `_landing_x`'s own comment, below in the real drawing loop, for
+    # why a target with 2+ real incoming edges spreads them apart rather
+    # than letting them all land dead-centre - computed once here, up
+    # front, against provisional (but final-valued, since X never depends
+    # on Y) positions, and reused as-is by the real drawing loop later so
+    # both the track/gap sizing above and the actual drawn path agree on
+    # the exact same landing point per edge.
+    landing_count: dict[str, int] = {}
+    for edge in edges:
+        if _flow_network_edge_qualifies(edge):
+            landing_count[edge.target] = landing_count.get(edge.target, 0) + 1
+    _landing_seen_pre: dict[str, int] = {}
+    edge_landing_x: dict[tuple[str, str], float] = {}
+    for edge in edges:
+        if not _flow_network_edge_qualifies(edge):
+            continue
+        base_cx = provisional_cx[edge.target]
+        total = landing_count.get(edge.target, 1)
+        if total <= 1:
+            edge_landing_x[(edge.source, edge.target)] = base_cx
+        else:
+            n = _landing_seen_pre.get(edge.target, 0)
+            _landing_seen_pre[edge.target] = n + 1
+            edge_landing_x[(edge.source, edge.target)] = (
+                base_cx + (n - (total - 1) / 2.0) * _FLOW_NETWORK_LANDING_SPACING
+            )
+
+    # Exit ports deliberately stay at the box's own centre, not spread
+    # across its width in landing-x order: tried and measured (a 4-source,
+    # 9-edge stress diagram), evenly-spaced ports reopened a WORSE, real,
+    # confirmed defect than the one this whole fix exists to close - a
+    # sibling's own port, moved off-centre toward its landing side, can
+    # sit directly under where a DIFFERENT edge's horizontal run (on a
+    # shallower track, since track depth is assigned by span start, not by
+    # port position) still has to pass, so that edge's OWN vertical stub
+    # cut straight through the other one's horizontal line -
+    # `edges_cross`, which `DiagramService` promotes to a CRITICAL, retry-
+    # triggering issue for this kind specifically (`CROSSING_MINIMIZED_
+    # KINDS`), worse than the merely-cosmetic "lines read as touching" this
+    # whole routing rewrite set out to fix. Every sibling leaving from the
+    # one shared centre point, as already confirmed crossing-free on every
+    # case this function has ever been tested against, remains the correct
+    # choice; `edge_exit_x` is kept as a lookup (defaulting to the box
+    # centre everywhere) purely so the track/span code below has one
+    # uniform place to read an edge's exit x from, not because any edge
+    # currently overrides it.
+    edge_exit_x: dict[tuple[str, str], float] = {}
+
+    # The track assignment itself, one independent run per row TRANSITION
+    # (a back/skip edge never reaches here - it routes on its own separate
+    # rail, never through a row-to-row turn at all). `row_transition_extra_
+    # gap` is this transition's OWN extra room, over and above the flat
+    # `_FLOW_NETWORK_ROW_GAP`/`extra_branch_gap` baseline computed below,
+    # needed so the deepest track still lands >= 16px clear of the next
+    # row's own top edge - `(num_tracks + 1) * 16px`, the client's own
+    # explicit spec.
+    row_transition_track: dict[tuple[str, str], float] = {}
+    row_transition_extra_gap: dict[int, float] = {}
+    for row_pos in range(len(row_levels) - 1):
+        lv, next_lv = row_levels[row_pos], row_levels[row_pos + 1]
+        spans: list[tuple[tuple[str, str], float, float]] = []
+        for edge in edges:
+            if (
+                _flow_network_edge_qualifies(edge)
+                and _flow_network_is_plain_edge(edge)
+                and level[edge.source] == lv
+                and level[edge.target] == next_lv
+            ):
+                key = (edge.source, edge.target)
+                exit_x = edge_exit_x.get(key, provisional_cx[edge.source])
+                land_x = edge_landing_x[key]
+                # Natural (source, target) order, not sorted min/max - the
+                # crossing-cost math needs to know which end is which.
+                spans.append((key, exit_x, land_x))
+        if len(spans) <= 1:
+            continue
+        track_of = _flow_network_assign_tracks(spans, min_gap=16.0)
+        row_transition_track.update(track_of)
+        deepest_offset = max(track_of.values())
+        row_transition_extra_gap[row_pos] = max(0.0, deepest_offset + 16.0 - _FLOW_NETWORK_ROW_GAP)
+
     elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
+    node_stroke: dict[str, str] = {}
     positions: dict[str, tuple[float, float, float]] = {}  # id -> (cx, top_y, bottom_y)
     y = top + (_FLOW_NETWORK_SELF_LOOP_TOP_RESERVE if self_loop_needs_top_reserve else 0.0)
-    for lv in row_levels:
+    for row_pos, lv in enumerate(row_levels):
         row_ids = rows[lv]
         row_width = row_widths[lv]
         x = (canvas_w - row_width) / 2
@@ -19849,6 +20252,7 @@ def _layout_flow_network(
                 _node_colors(node, role) if role in ("start", "end")
                 else _cycling_color(node, theme, node_ids.index(node_id))
             )
+            node_stroke[node_id] = colors[1]
             # `own_needed` folds this node's own chip stack (if any) on top
             # of its plain content height - always >= `natural_heights`
             # (which already honours a manual `node.height`, see
@@ -19874,7 +20278,13 @@ def _layout_flow_network(
             positions[node_id] = (x + node_w / 2, y, y + height)
             x += node_w + gap_x
         extra_branch_gap = _FLOW_NETWORK_BRANCH_FANOUT_EXTRA if any(nid in branching_sources for nid in row_ids) else 0.0
-        y += row_height + _FLOW_NETWORK_ROW_GAP + extra_branch_gap
+        # `row_transition_extra_gap` (see the routing pre-pass above) tops
+        # this up further still when the row below needs more simultaneous
+        # horizontal-run tracks than the existing flat allowance already
+        # covers - the two are additive, not alternatives: `extra_branch_
+        # gap` is about a labelled chain-link pill's own height, a wholly
+        # different concern from a plain edge's own track count.
+        y += row_height + _FLOW_NETWORK_ROW_GAP + extra_branch_gap + row_transition_extra_gap.get(row_pos, 0.0)
 
     bottom = y - _FLOW_NETWORK_ROW_GAP - (
         _FLOW_NETWORK_BRANCH_FANOUT_EXTRA
@@ -19882,100 +20292,27 @@ def _layout_flow_network(
         else 0.0
     )
     key_entries: list[tuple[str, str, str]] = []
-    # Every edge that actually lands on a given target with a drawn line -
-    # the plain curve below ONLY, now that a loop-back or skip-forward
-    # edge never draws anywhere near its own target at all (see
-    # `_retry_reference_badge`'s own use further down) - shares ONE
-    # landing-point budget for that node, so 2+ of them never land within
-    # `duplicate_arrowhead_issues`' own tolerance of each other. A real,
-    # confirmed regression this exclusion fixes: a node fed by one plain
-    # edge AND targeted by a (now badge-only, line-less) loop-back or
-    # skip-forward still counted as having 2 "landings", so the one real
-    # line was needlessly offset off the node's own centre into a visible
-    # dog-leg jog for no reason - a node with only ONE real DRAWN incoming
-    # edge must keep landing at its exact centre.
-    landing_count: dict[str, int] = {}
-    for edge in edges:
-        if (edge.source, edge.target) in back_edges or (edge.source, edge.target) in skip_forward_pairs:
-            continue
-        if edge.source in positions and edge.target in positions and edge.source != edge.target:
-            landing_count[edge.target] = landing_count.get(edge.target, 0) + 1
-    landing_seen: dict[str, int] = {}
 
-    def _landing_x(target_id: str, base_cx: float) -> float:
-        total = landing_count.get(target_id, 1)
-        if total <= 1:
-            return base_cx
-        n = landing_seen.get(target_id, 0)
-        landing_seen[target_id] = n + 1
-        # A real, confirmed complaint: the shared `_DUPLICATE_LANDING_
-        # SPACING` (24px, only just clear of diagram_render_qa's own 20px
-        # `_DUPLICATE_LANDING_TOLERANCE`) left two genuinely distinct
-        # converging arrows reading as one crowded, near-touching
-        # arrowhead once this kind's own arrows went straight (no curve
-        # left to visually separate them on approach). This kind's own
-        # arrowheads converge from directly ABOVE (both travelling
-        # straight down into the same row), the tightest possible case -
-        # unlike decision_tree's outcome boxes, which approach from an
-        # angle - so it needs more real daylight between them than the
-        # shared minimum every other kind already relies on; raised only
-        # HERE, not the shared constant every other kind's own spacing
-        # maths is already tuned against.
-        return base_cx + (n - (total - 1) / 2.0) * _FLOW_NETWORK_LANDING_SPACING
+    # Colour-match every edge to its own SOURCE node's border/stroke colour
+    # (rather than one flat shared `theme.accent_color` for every line in
+    # the diagram) - the client's own explicit spec: with several edges
+    # converging or crossing near each other, matching each one's colour to
+    # the box it actually comes FROM is what lets a reader trace a single
+    # line back to its origin at a glance, independent of this function's
+    # own separate overlap/track-spacing fix above. One marker def per
+    # DISTINCT stroke colour actually used (not per edge/per node) - this
+    # kind's own palette (`_cycling_color`) rarely has more than a handful
+    # of distinct hues in one diagram, so this stays a small, fixed set of
+    # extra `<marker>` defs, never one per edge.
+    _arrow_marker_id: dict[str, str] = {}
+    for stroke in sorted(set(node_stroke.values())):
+        marker_id = f"diagram-arrow-src-{re.sub(r'[^0-9a-fA-F]', '', stroke) or 'x'}"
+        elements.append(_arrow_marker(marker_id, stroke))
+        _arrow_marker_id[stroke] = marker_id
 
-    # A genuine branch - see this function's own docstring - is 2+ of
-    # THESE normal forward edges sharing one source; a loop-back or
-    # skip-forward edge (routed on its own separate rail, never through
-    # this curve at all) never counts toward it. Each sibling's own
-    # natural x (its box centre) is kept too - the badge placement below
-    # needs every sibling's position to know which SIDE to clear toward,
-    # not just the count.
-    branch_sibling_xs: dict[str, list[float]] = {}
-    # This same (source, target) -> "which sibling number am I, among
-    # siblings on the SAME SIDE of the shared source" lookup is what lets
-    # the plain-edge branch below stagger its own short exit stub per
-    # sibling (see that branch's own comment on the real, confirmed
-    # overlap this fixes) - built here, alongside the x list above, since
-    # both come from the exact same "genuine branch" scan. Side-grouped,
-    # not a flat index: a real, confirmed regression an earlier, simpler
-    # flat-index version introduced - an ordinary 2-way LEFT/RIGHT split
-    # (one sibling each side, the single most common branch shape) got
-    # staggered too, even though opposite-side siblings only ever touch
-    # the shared source at one point and can never actually overlap -
-    # the chain-link badge fix just below documents the identical
-    # reasoning in more depth.
-    branch_sibling_rank: dict[tuple[str, str], int] = {}
-    branch_sibling_side_count: dict[tuple[str, str], int] = {}
-    _branch_side_seen: dict[tuple[str, int], int] = {}
-    _branch_side_total: dict[tuple[str, int], int] = {}
-    for edge in edges:
-        if (
-            edge.source in positions
-            and edge.target in positions
-            and edge.source != edge.target
-            and (edge.source, edge.target) not in back_edges
-            and (edge.source, edge.target) not in skip_forward_pairs
-        ):
-            branch_sibling_xs.setdefault(edge.source, []).append(positions[edge.target][0])
-            source_cx = positions[edge.source][0]
-            target_cx = positions[edge.target][0]
-            side = 1 if target_cx > source_cx else (-1 if target_cx < source_cx else 0)
-            _branch_side_total[(edge.source, side)] = _branch_side_total.get((edge.source, side), 0) + 1
-    for edge in edges:
-        if (
-            edge.source in positions
-            and edge.target in positions
-            and edge.source != edge.target
-            and (edge.source, edge.target) not in back_edges
-            and (edge.source, edge.target) not in skip_forward_pairs
-        ):
-            source_cx = positions[edge.source][0]
-            target_cx = positions[edge.target][0]
-            side = 1 if target_cx > source_cx else (-1 if target_cx < source_cx else 0)
-            rank_in_side = _branch_side_seen.get((edge.source, side), 0)
-            _branch_side_seen[(edge.source, side)] = rank_in_side + 1
-            branch_sibling_rank[(edge.source, edge.target)] = rank_in_side
-            branch_sibling_side_count[(edge.source, edge.target)] = _branch_side_total[(edge.source, side)]
+    def _edge_stroke_and_marker(source_id: str) -> tuple[str, str]:
+        stroke = node_stroke.get(source_id, theme.accent_color)
+        return stroke, _arrow_marker_id.get(stroke, "diagram-arrow")
 
     # A branch's own condition is drawn as a genuine CHAIN - source ->
     # [condition] -> target - not a badge merely floating beside an
@@ -20004,7 +20341,7 @@ def _layout_flow_network(
         if (edge.source, edge.target) in back_edges or (edge.source, edge.target) in skip_forward_pairs:
             continue
         parent, child = positions[edge.source], positions[edge.target]
-        landing_x = _landing_x(edge.target, child[0])
+        landing_x = edge_landing_x[(edge.source, edge.target)]
         mid_y = (parent[2] + child[1]) / 2
         siblings = branch_sibling_xs.get(edge.source, [])
         if edge.label.strip() and len(siblings) > 1:
@@ -20051,38 +20388,30 @@ def _layout_flow_network(
             # share (they do leave from the one real shared point) to a
             # short, fixed distance comfortably under that check's own
             # 28px tolerance, regardless of how far apart the two rows
-            # sit; a small per-sibling stagger on top of that (3px per
-            # sibling, the badge chain-link fix below uses the identical
-            # idea for its own "two pills in the same row" case) means
-            # even same-SIDE siblings - whose horizontal runs would
-            # otherwise still line up - never travel at the exact same Y
-            # either. A single, non-branching edge (the overwhelming
-            # majority of this kind's own edges) is entirely unaffected -
-            # it keeps the original, already-confirmed centred turn.
-            side_count = branch_sibling_side_count.get((edge.source, edge.target), 1)
-            if len(siblings) > 1 and side_count > 1:
-                rank = branch_sibling_rank.get((edge.source, edge.target), 0)
-                gap = child[1] - parent[2]
-                near = min(18.0, gap * 0.35)
-                turn_y = parent[2] + near + rank * 3.0
-                turn_y = min(turn_y, child[1] - 18.0)
-            elif len(siblings) > 1:
-                # Exactly one sibling on this side (the common symmetric
-                # left/right split) - no stagger needed, since an opposite
-                # -side sibling can never share this one's own horizontal
-                # run; still use the same short near-source turn (not the
-                # row's full midpoint) so the SHARED vertical exit stub
-                # every sibling leaves the source through together stays
-                # safely under `shared_segment_issues`' own 28px tolerance.
-                gap = child[1] - parent[2]
-                turn_y = parent[2] + min(18.0, gap * 0.35)
+            # sit.
+            #
+            # The turn height itself now comes straight from the routing
+            # pre-pass's own interval/track assignment (`row_transition_
+            # track`, built above against every plain edge's real exit
+            # port and landing point) rather than a hand-tuned offset - see
+            # `_flow_network_assign_tracks`'s own docstring for why that
+            # guarantees >= 16px clearance for every genuinely overlapping
+            # pair, not merely avoids exact coincidence. A row transition
+            # with only ONE plain edge total never enters the track map at
+            # all (nothing it could ever collide with), so it keeps the
+            # plain, centred `mid_y` turn unchanged.
+            exit_x = edge_exit_x.get((edge.source, edge.target), parent[0])
+            turn_offset = row_transition_track.get((edge.source, edge.target))
+            if turn_offset is not None:
+                turn_y = min(parent[2] + turn_offset, child[1] - 16.0)
             else:
                 turn_y = mid_y
+            stroke, marker_id = _edge_stroke_and_marker(edge.source)
             elements.append(
-                f'<path d="M{parent[0]:.1f},{parent[2]:.1f} '
-                f'L{parent[0]:.1f},{turn_y:.1f} '
+                f'<path d="M{exit_x:.1f},{parent[2]:.1f} '
+                f'L{exit_x:.1f},{turn_y:.1f} '
                 f'L{landing_x:.1f},{turn_y:.1f} L{landing_x:.1f},{child[1] - 2:.1f}" '
-                f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+                f'fill="none" stroke="{stroke}" stroke-width="2" marker-end="url(#{marker_id})"/>'
             )
             if edge.label.strip():
                 key_entries.append(
@@ -20157,19 +20486,20 @@ def _layout_flow_network(
             # pill -> target) - still two genuinely separate segments that
             # terminate at the pill's own edges, just orthogonal instead of
             # curved now.
+            stroke, marker_id = _edge_stroke_and_marker(edge.source)
             seg_a_mid_y = (parent[2] + chip_top) / 2 + stagger
             seg_a_mid_y = min(max(seg_a_mid_y, parent[2] + 6.0), chip_top - 6.0)
             elements.append(
                 f'<path d="M{parent[0]:.1f},{parent[2]:.1f} '
                 f'L{parent[0]:.1f},{seg_a_mid_y:.1f} L{bcx:.1f},{seg_a_mid_y:.1f} L{bcx:.1f},{chip_top:.1f}" '
-                f'fill="none" stroke="{theme.accent_color}" stroke-width="2"/>'
+                f'fill="none" stroke="{stroke}" stroke-width="2"/>'
             )
             seg_b_mid_y = (chip_bottom + child[1]) / 2 + stagger
             seg_b_mid_y = min(max(seg_b_mid_y, chip_bottom + 6.0), child[1] - 6.0)
             elements.append(
                 f'<path d="M{bcx:.1f},{chip_bottom:.1f} '
                 f'L{bcx:.1f},{seg_b_mid_y:.1f} L{landing_x:.1f},{seg_b_mid_y:.1f} L{landing_x:.1f},{child[1] - 2:.1f}" '
-                f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
+                f'fill="none" stroke="{stroke}" stroke-width="2" marker-end="url(#{marker_id})"/>'
             )
             elements.append(badge_svg)
 
@@ -20545,47 +20875,132 @@ def _layout_radial_flow(
     return elements, canvas_w, (bottom - top)
 
 
-_DECISION_TREE_ROW_GAP = 70.0
-_DECISION_TREE_COL_GAP = 24.0
-# Clearly more than diagram_render_qa's own _DUPLICATE_LANDING_TOLERANCE
-# (20px) - two convergent landings spaced this far apart read as visually
-# distinct, never as one ambiguous overlapping arrowhead.
-_DUPLICATE_LANDING_SPACING = 24.0
+# A dedicated, light-blue colour for a convergence "-> see: X" reference
+# pill - distinct from the amber back-edge pill (_RETRY_REFERENCE_COLORS):
+# a convergence is not a loop, it is "this shared node's full subtree was
+# already drawn under an earlier parent", a different fact that deserves a
+# visually different, non-alarming marker.
+_ITREE_SEE_COLORS = ("#e0f2fe", "#0369a1", "#0c4a6e")  # fill, stroke, text
+
+_ITREE_INDENT_STEP = 32.0
+# Once the full indent step would leave less than _ITREE_MIN_CONTENT_W of
+# real row width, every deeper level steps over by this much smaller
+# amount instead - depth stays visually distinguishable (client spec)
+# without ever crowding a box's own text past readability. Kept large
+# enough that _ITREE_TRUNK_GAP below (the connector's own horizontal
+# elbow length) never has to go negative.
+_ITREE_INDENT_STEP_CAPPED = 12.0
+_ITREE_MIN_CONTENT_W = 200.0
+_ITREE_NODE_FONT = 13.0
+_ITREE_LABEL_FONT = 12.0
+_ITREE_ROW_GAP = 18.0
+_ITREE_LABEL_GAP = 6.0
+_ITREE_TRUNK_GAP = 8.0
+_ITREE_STUB_PAD_X = 14.0
+_ITREE_STUB_PAD_Y = 10.0
+
+
+def _itree_box_size(node: DiagramNode, *, font_size: float, max_width: float) -> tuple[float, float]:
+    """Box sizing for the indented tree - the same grow-to-fit wrap math
+    `_ideal_process_box_size` already uses (never truncate, max_lines=999 -
+    a narrower cap only ever adds more lines), but bounded by THIS ROW's
+    own real available width (`max_width`, from the indented tree's own
+    `available_w(depth)` - shrinks the deeper a row sits) instead of the
+    shared, fixed `_MAX_PROCESS_BOX_W` every other flow_chart/org_chart/
+    hierarchy box caller still uses unchanged. A box this deep genuinely
+    cannot be as wide as a root-level one without running off the fixed-
+    width page this kind now draws at (client spec: canvas pinned to
+    CONTENT_WIDTH, scale 1 - see _layout_decision_tree's own docstring).
+
+    `font_size` is scaled via `_scaled_font_size()` here, mirroring
+    `_ideal_process_box_size`'s own `font_size = _scaled_font_size(requested)`
+    - the real, confirmed bug this closes: `_draw_process_box`'s own
+    `_fit_boxed_text` already scales `base_size`/`min_size` internally, so
+    a box sized from the RAW, unscaled font (as this function originally
+    did) is too small the moment `DiagramSpec.label_scale` > 1.0, and the
+    actually-drawn (bigger) text truncates with an ellipsis despite
+    `max_lines=999` below never capping anything on its own."""
+    label = node.label.strip() or "—"
+    font_size = _scaled_font_size(font_size)
+    min_w = min(_ITREE_MIN_CONTENT_W, max_width)
+    wrap_w = max(max_width - 32.0, 40.0)
+    lines = _wrap(label, font_size=font_size, width=wrap_w, max_lines=999, bold=True) or [label]
+    longest = max(len(line) for line in lines)
+    line_w = longest * font_size * _BOLD_RATIO
+    width = max(min_w, min(max_width, (line_w + 32.0) / 0.85))
+    # Re-wrap at the REAL usable width `_draw_process_box`'s own
+    # `_fit_boxed_text` will actually use (`width * 0.85`) - the same
+    # fix `_ideal_decision_box_size` already needed (see its own
+    # docstring for the full reasoning): once `max_width` caps `width`
+    # below what the FIRST wrap above assumed, the true usable area can
+    # be narrower than `wrap_w`, needing MORE lines than this function
+    # first estimated - sizing the box to a line count one short of what
+    # `_fit_boxed_text` actually needs at draw time triggers ITS OWN
+    # last-resort ellipsis truncation (confirmed: a real long label at a
+    # deep, narrow row truncated with "…" even though `max_lines=999`
+    # above never caps anything on its own). Re-measuring here costs
+    # nothing - height has no cap, it simply grows to fit.
+    usable_w = max(width * 0.85, 40.0)
+    if usable_w < wrap_w:
+        lines = _wrap(label, font_size=font_size, width=usable_w, max_lines=999, bold=True) or [label]
+    text_h = len(lines) * font_size * LINE_HEIGHT
+    height = max(_MIN_PROCESS_BOX_H, (text_h + 24.0) / 0.7)
+    return width, height
 
 
 def _layout_decision_tree(
     nodes: list[DiagramNode], edges: list[DiagramEdge], *, theme: TemplateTheme, top: float
 ) -> tuple[list[str], float, float]:
-    """A cascading branching tree of decisions - each DECISION node (has
-    outgoing edges) a diamond, each OUTCOME/leaf node (no outgoing edges) a
-    rounded box - distinct from both `hierarchy` (a flat parent/child
-    CATEGORISATION with no decision semantics, every node the same shape)
-    and flow_chart's own single inline decision diamond (one branch point
-    inside an otherwise linear procedure, not a whole cascading TREE of
-    them). Reuses the exact same diamond/box drawing and sizing
-    (_draw_diamond/_draw_process_box/_ideal_decision_box_size/
-    _ideal_process_box_size) flow_chart already relies on - same "grow to
-    fit, never truncate" guarantee, already proven. Rows are grouped by
-    `level` (0 = root decision) and centred with the same two-pass
-    "measure every row's real width first, THEN centre each row" fix
-    _layout_hierarchy needed (a real, confirmed bug there: rows used to
-    start flush-left instead of centred - this kind is built with that fix
-    already in place, not needing it added later). A genuine branch's own
-    condition (edge.label - "Yes"/"No", a threshold) is NEVER drawn as bare
-    text ON the connector line itself (this module's "no text on arrows"
-    rule, kept consistent here - a real, confirmed complaint: short
-    annotation labels crowded right next to the arrows read as clutter,
-    not a clean textbook diagram) - instead it's its own small badge SHAPE
-    (see _decision_branch_badge), offset into the clear gap just above the
-    branch's own drop line, the standard "Yes/No tag beside the branch"
-    textbook convention - a second, later, equally real complaint: moving
-    it ALL the way into the Key table meant a reader had to look away from
-    the diagram entirely to learn which branch was which. A decision with
-    only a single outgoing edge isn't really a "branch" - that one case
-    keeps the plain Key table row instead: "If {label}: leads to
-    {child}"."""
+    """An indented vertical tree, one node per row, rounded boxes only -
+    never a diamond (client's own explicit redesign spec, replacing the
+    previous side-by-side-rows + diamond + bus/rail model, Graphviz
+    sibling-ordering call (`_graphviz_row_cx`) and font shrink-to-fit loop
+    entirely: a strict one-column, one-node-per-row list has no sibling
+    left-to-right ordering problem left for Graphviz to solve, and a
+    fixed canvas width with a fixed font never needs to shrink). Each
+    child is indented `_ITREE_INDENT_STEP` under its parent; a vertical
+    trunk guide drops from the parent's own box bottom down to each
+    child's own row, with a short horizontal elbow into the child's own
+    box - classic file-explorer/outline-tree styling, matching the
+    client's own reference image. A branch's own edge label (its
+    "answer") is plain text directly ABOVE its child box, to the right of
+    the trunk guide - never on the connector line itself, never its own
+    separate node (client spec).
+
+    Node font (`_ITREE_NODE_FONT`) and label font (`_ITREE_LABEL_FONT`)
+    are FIXED and never shrink - a long label wraps and grows its own
+    box/row instead (`_itree_box_size`'s own max_lines=999, the same
+    "grow, never truncate" rule every shape in this module already
+    follows). The SVG's own canvas width is pinned to the real PDF
+    content width (scale 1, client spec) - this kind is also exempted
+    from the page layout's usual "shrink a tall image to fit one page"
+    cap (see `image_box_height`'s own decision_tree exemption in
+    `app.course.document.layout`), so this fixed font size reaches the
+    printed page completely unscaled.
+
+    Convergence (2+ edges reaching the same node) and genuine cycles (a
+    back edge to an open ancestor) are both handled by one DFS walk,
+    never a real merge-line or side-rail: a node is drawn in full, with
+    its own children, on its FIRST encounter anywhere in the tree; every
+    LATER edge that targets it draws a lightweight "-> see: <label>"
+    reference pill instead of repeating its subtree (client spec: "repeat
+    the shared node under each parent... later occurrences show see:
+    X"). An edge whose target is still an open ancestor of the CURRENT
+    branch (a true cycle, e.g. a "reassess" loop) draws a "<- back to:
+    <label>" pill instead and is never recursed into. Both checks run
+    against the same two sets (`current_path`, the open ancestors of this
+    one DFS branch; `fully_rendered`, every node drawn anywhere so far),
+    so this can never both loop forever and never duplicate a subtree -
+    whichever check fires first stops the recursion.
+
+    Indent is capped once it would leave less than `_ITREE_MIN_CONTENT_W`
+    of usable row width - deeper levels still step over by a small
+    residual amount (`_ITREE_INDENT_STEP_CAPPED`) so depth stays visually
+    distinguishable even past that cap, and the connector lines
+    themselves always show the real parent/child hierarchy regardless of
+    how little indent is left to show it (client spec)."""
     if not nodes:
-        return [], CANVAS_WIDTH, 0.0
+        return [], CONTENT_WIDTH, 0.0
     _, out_edges = _flow_degrees(nodes, edges)
     by_id = {n.id: n for n in nodes if n.id}
 
@@ -20595,687 +21010,195 @@ def _layout_decision_tree(
             return override
         return "decision" if out_edges.get(node.id) else "outcome"
 
-    def size_of(node: DiagramNode, font_size: float) -> tuple[float, float]:
-        # Same per-node width/height/font_size override flow_chart's own
-        # standard/tree styles already respect - when a node has NO
-        # override, `_clamp_node_font_override` returns `font_size`
-        # (this row's own, possibly already-shrunk, uniform size)
-        # unchanged, so the existing whole-diagram shrink-to-fit loop
-        # below is completely unaffected for every pre-existing course.
-        # When a node DOES have its own override, it's sized at ITS OWN
-        # font/box regardless of what the shrink loop picks for everyone
-        # else - the same "a manual override is trusted, not silently
-        # re-shrunk" rule `_clamp_node_size_override` already follows.
-        resolved_font = _clamp_node_font_override(node, font_size)
-        ideal = (
-            _ideal_decision_box_size(node, font_size=resolved_font)
-            if role_of(node) == "decision"
-            else _ideal_process_box_size(node, font_size=resolved_font)
-        )
-        return _clamp_node_size_override(node, *ideal)
-
-    # The elbow routing below (trunk down, bus across, drop down per child)
-    # draws each child's drop as ONE STRAIGHT LINE from the row right below
-    # its source down to the child's own row, with zero awareness of
-    # whatever else lives in any row it passes through on the way. That is
-    # harmless when every edge steps exactly one level down, but an authored
-    # `level` that SKIPS a row (a model-drawn tree with uneven branch depth
-    # naturally does this - a shallow branch's outcome and a deep branch's
-    # outcome often land on the same author-chosen row) makes that drop run
-    # straight through an unrelated sibling's box in the skipped row, full
-    # height - a real, confirmed `edge_crosses_node` bug (fuzz-tested: 79% of
-    # randomized uneven-depth trees with a skipped level hit it; zero clean
-    # trees that never skip a level did). Recomputing every node's level as
-    # its longest path from a root - rather than trusting the author-supplied
-    # value - guarantees a direct parent never has more than one empty row
-    # between it and that child, the same "treat `level` as advisory, not
-    # literal" philosophy the sibling-column sort just below already uses.
-    _incoming: dict[str, list[str]] = {}
+    children_of: dict[str, list[DiagramEdge]] = {}
     for edge in edges:
-        if edge.source and edge.target and edge.source != edge.target:
-            _incoming.setdefault(edge.target, []).append(edge.source)
-    # A genuine cycle (a rare but real "reassess" loop back to an earlier
-    # decision) must never corrupt this recomputation: see
-    # `_dag_longest_path_levels`'s own docstring for the bug this avoids (a
-    # node touched inside a cycle's own short-circuited sub-computation
-    # used to keep a wrong, artificially shallow level forever under the
-    # old per-function recursive implementation - the same bug this kind
-    # shared with flow_chart's own "tree" alt style and `_layout_swimlane`
-    # before all three moved onto this one shared implementation).
-    _levels_by_id = _dag_longest_path_levels([nid for nid in by_id], _incoming)
+        if edge.source in by_id and edge.target in by_id:
+            children_of.setdefault(edge.source, []).append(edge)
+    has_incoming = {
+        edge.target for edge in edges
+        if edge.source in by_id and edge.target in by_id and edge.source != edge.target
+    }
 
-    rows: dict[int, list[DiagramNode]] = {}
-    for node in nodes:
-        level = _levels_by_id.get(node.id, 0) if node.id else max(node.level, 0)
-        rows.setdefault(level, []).append(node)
-    levels = sorted(rows)
+    # Flat pre-order DFS walk - row order IS the final top-to-bottom
+    # drawing order, the same outline-view convention this whole layout
+    # follows (see this function's own docstring).
+    rows: list[dict] = []
+    fully_rendered: set[str] = set()
 
-    # Group every row's nodes so each parent's own children sit in
-    # CONTIGUOUS columns, ordered to match that parent's own left-to-right
-    # position in the row above - a real, confirmed bug (PDF/visual-pipeline
-    # audit, doc_81d0b1d44cae): `node.level` is author-supplied and this
-    # function used to position a row purely in `spec.nodes`' own list
-    # order, with no regard for which parent a node actually belongs to. An
-    # authored spec that lists a level's nodes in narrative order rather
-    # than per-subtree order (e.g. two sibling decisions' "first" outcomes
-    # listed together, then both "second" outcomes) interleaves unrelated
-    # hubs' children into the same row. The elbow-routing below draws one
-    # shared horizontal "bus" per hub spanning from its own leftmost to
-    # rightmost CHILD COLUMN - a bus that spans across a different hub's
-    # children (sitting between them purely because of list order) either
-    # overlaps that other hub's own bus (`shared_edge_segment`) or visually
-    # crosses its trunk/drop line - reproduced directly: two sibling hubs
-    # each with 2 children, listed interleaved, draws two buses that run
-    # collinear and overlap for a real stretch. Sorting every level by
-    # (parent's own column index in the level above, original relative
-    # order among true siblings - a stable sort preserves this) before any
-    # sizing/position math runs guarantees every hub's children are
-    # adjacent columns, so its bus only ever spans its own family.
-    # Shared `_barycenter_order` (this module) replaces what used to be
-    # this function's OWN independently-written single-parent sort - the
-    # exact duplicated-logic failure mode `_barycenter_order`'s own
-    # docstring warns about (this was one of the two real, confirmed
-    # copies it names). Using every real predecessor (not just the
-    # first-seen one) is also a genuine improvement here, not just a
-    # dedup: a node with 2+ real parents now orders by their AVERAGE
-    # position, the standard Sugiyama heuristic, instead of silently
-    # ignoring every parent but whichever edge happened to be authored
-    # first.
-    preds: dict[str, list[str]] = {}
-    for edge in edges:
-        if edge.source and edge.target and edge.source != edge.target:
-            preds.setdefault(edge.target, []).append(edge.source)
-    prev_order_index: dict[str, int] = (
-        {n.id: i for i, n in enumerate(rows[levels[0]]) if n.id} if levels else {}
-    )
-    for level in levels[1:]:
-        rows[level] = _barycenter_order(rows[level], preds, prev_order_index)
-        prev_order_index = {n.id: i for i, n in enumerate(rows[level]) if n.id}
-
-    def _size_at(font_size: float) -> tuple[dict[int, list[tuple[float, float]]], dict[int, float], float]:
-        row_sizes = {level: [size_of(n, font_size) for n in rows[level]] for level in levels}
-        # Real, confirmed bug (the exact same "diagram doesn't use the full
-        # page" complaint just fixed for architecture_diagram - see
-        # `_layered_dag_rows`'s own docstring - reproduced here too, and
-        # for the SAME reason: a lone decision/outcome occupying a whole
-        # row by itself - the ordinary shape for any chain of sequential
-        # yes/no gates, or simply a root decision alone above its
-        # outcomes - rendered at its own bare content-driven width even
-        # though the row's full budget sat empty around it, nothing else
-        # ever sharing that row to budge (confirmed on a realistic 2-gate
-        # auth check: width/height 880x1204, as tall/narrow a shape as
-        # architecture_diagram's own pre-fix case). Gated to `len(levels)
-        # > 1` and `node.width is None` for the exact same reasons that
-        # fix's own gates are - a standalone single-row tree has no taller
-        # sibling row to visually match, and a user's own manual width
-        # choice must never be silently overridden. Decision (diamond)
-        # nodes are deliberately EXCLUDED - confirmed by actually
-        # rendering one: a rhombus's usable text area is only
-        # (width*0.5, height*0.5) at its own midline, so a long label
-        # already needs a tall, roomy diamond on its own (a 15-word
-        # question measured (380, 561) BEFORE any stretch); widening that
-        # further to the row's full 800px budget produced a visually
-        # grotesque, page-dominating diamond that made the diagram look
-        # worse, not better - the opposite of this fix's own intent. An
-        # outcome (rounded box) has no such geometry penalty - exactly
-        # what `_layout_architecture_diagram`'s own leaves (also plain
-        # rounded boxes) already stretch safely.
-        if len(levels) > 1:
-            row_target_w = CANVAS_WIDTH - 2 * MARGIN
-            for level, level_nodes in rows.items():
-                only_node = level_nodes[0]
-                if len(level_nodes) == 1 and only_node.width is None and role_of(only_node) != "decision":
-                    only_w, only_h = row_sizes[level][0]
-                    row_sizes[level][0] = (max(only_w, row_target_w), only_h)
-        row_widths = {
-            level: sum(w for w, _h in sizes) + _DECISION_TREE_COL_GAP * (len(sizes) - 1)
-            for level, sizes in row_sizes.items()
-        }
-        max_row_width = max(row_widths.values(), default=0.0)
-        canvas_w = max(max_row_width + 2 * MARGIN, CANVAS_WIDTH)
-        return row_sizes, row_widths, canvas_w
-
-    # Proactive shrink-to-fit, same stopping condition and loop shape as
-    # _layout_network_mesh's own font-size loop (see its comment for the
-    # full reasoning): an unbounded branching row (several sibling
-    # decisions/outcomes at the same level, each already capped at
-    # _MAX_DECISION_BOX_W/_MAX_PROCESS_BOX_W individually) can still sum to
-    # a canvas wider than what stays readable once the page scales it down
-    # to CONTENT_WIDTH - a real, confirmed case: a 3-way physics method
-    # split pushed canvas_w to ~1005-1038px, scaling its 15px label text
-    # down to ~9.6-9.9px, under the 11px floor, and this kind had no
-    # mitigation at all (every OTHER wide-growing kind in this module -
-    # network_mesh, hierarchy's row fan-out, concept_map's spoke placement -
-    # already does this; decision_tree was the one gap). Shrinking every
-    # row's font together (not just the offending row) keeps every level
-    # visually consistent, exactly as network_mesh shrinks every node's
-    # label together rather than just the outlier.
-    font_size = STANDARD_FLOWCHART_LABEL_SIZE
-    row_sizes, row_widths, canvas_w = _size_at(font_size)
-    while canvas_w * _MIN_READABLE_PX > font_size * CONTENT_WIDTH and font_size > _RING_MIN_LABEL_SIZE:
-        font_size = max(_RING_MIN_LABEL_SIZE, font_size * 0.92)
-        row_sizes, row_widths, canvas_w = _size_at(font_size)
-
-    outcome_palette = _cycling_palette(theme)
-    elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
-    # id -> (cx, top_y, bottom_y, own_box_width)
-    positions: dict[str, tuple[float, float, float, float]] = {}
-    key_entries: list[tuple[str, str, str]] = []
-    outcome_index = 0
-    # A row's own right edge and top/bottom - used only by the back-edge
-    # (genuine "reassess"/retry loop) side-rail routing below. See that
-    # routing's own comment for the real, confirmed bug this closes.
-    row_right_edge: dict[int, float] = {}
-    row_top: dict[int, float] = {}
-    row_bottom: dict[int, float] = {}
-    y = top
-    _draw_queue: list[tuple] = []  # (node, node_cx, node_cy, w, h, level, row_y, row_right)
-    cx_by_id: dict[str, float] = {}
-    # Graphviz (`dot`) rollout, extended from the flow_chart_tree pilot
-    # (see `_graphviz_row_cx`'s own docstring): ask the same proven
-    # crossing-minimization + coordinate assignment for this kind's own
-    # row/level structure - decision_tree's own shape (rows by longest-
-    # path level, `_barycenter_order`-sorted siblings, then the two
-    # median-override post-passes below for a lone parent/lone
-    # convergent target) is structurally identical to flow_chart_tree's,
-    # including the SAME two hand-written override passes the pilot's
-    # own docstring already names as exactly the coordinate-assignment
-    # problem Graphviz's Brandes-Koepf algorithm solves correctly and
-    # globally - kept below, unchanged, as the fallback safety net when
-    # Graphviz is unavailable (and otherwise harmless no-ops once
-    # Graphviz has already centred things correctly). `None` means the
-    # `dot` binary isn't installed or the call failed; every other
-    # decision in this function (rows, badges, roles, back-edge rails)
-    # is already final and completely unaffected either way.
-    graphviz_cx = _graphviz_row_cx(rows, levels, row_sizes, edges, col_gap=_DECISION_TREE_COL_GAP)
-    if graphviz_cx is not None:
-        # Graphviz's own crossing-minimization can choose a DIFFERENT
-        # left-to-right sibling order than `_barycenter_order` already
-        # picked - re-sorting both lists by Graphviz's own resulting x
-        # keeps every downstream assumption that `rows[level]`'s own
-        # list order already IS the final left-to-right visual order
-        # true, exactly as the flow_chart_tree pilot's identical wiring
-        # already does.
-        for level in levels:
-            order = sorted(range(len(rows[level])), key=lambda i: graphviz_cx.get(rows[level][i].id, 0.0))
-            rows[level] = [rows[level][i] for i in order]
-            row_sizes[level] = [row_sizes[level][i] for i in order]
-        min_left = min(
-            graphviz_cx[node.id] - w / 2
-            for level in levels for node, (w, _h) in zip(rows[level], row_sizes[level]) if node.id
+    def visit(
+        node_id: str, depth: int, edge_label: str, current_path: frozenset, parent_index: int | None
+    ) -> None:
+        node = by_id[node_id]
+        row_index = len(rows)
+        rows.append(
+            {"kind": "node", "node": node, "depth": depth, "edge_label": edge_label, "parent": parent_index}
         )
-        shift = MARGIN - min_left
-    for level in levels:
-        row_nodes = rows[level]
-        sizes = row_sizes[level]
-        row_w = row_widths[level]
-        x = (canvas_w - row_w) / 2
-        row_height = max((h for _w, h in sizes), default=0.0)
-        row_top[level] = y
-        row_bottom[level] = y + row_height
-        for node, (w, h) in zip(row_nodes, sizes):
-            node_cx = graphviz_cx[node.id] + shift if (graphviz_cx is not None and node.id) else x + w / 2
-            node_cy = y + h / 2
-            _draw_queue.append((node, node_cx, node_cy, w, h, level, y))
-            if node.id:
-                cx_by_id[node.id] = node_cx
-            x += w + _DECISION_TREE_COL_GAP
-            # Derived from the REAL drawn `node_cx` (not the sequential
-            # `x` walk, which no longer matches the actual positions once
-            # Graphviz supplies its own `node_cx` above) - the same fix
-            # flow_chart_tree's own identical `row_right_edge` already
-            # needed for its own Graphviz pilot.
-            row_right_edge[level] = max(row_right_edge.get(level, 0.0), node_cx + w / 2)
-        y += row_height + _DECISION_TREE_ROW_GAP
-    if graphviz_cx is not None:
-        # Graphviz's own crossing-minimized spacing can legitimately need
-        # more (or less) room than this function's own `row_widths`
-        # estimate assumed - widen the canvas to whatever its real
-        # rightmost node actually needs, the same safety adjustment
-        # flow_chart_tree's own identical pilot wiring already makes;
-        # never narrows it, so an already-generous canvas never shrinks.
-        canvas_w = max(canvas_w, max(row_right_edge.values(), default=0.0) + MARGIN)
-
-    # Root-cause fix for a real, confirmed complaint (same bug, same fix,
-    # as `_layout_flow_chart_tree`'s own identical row-centering pattern
-    # just above in this module - duplicated code, duplicated defect):
-    # every row - including a lone decision's own row - is centred
-    # independently on the generic canvas midpoint, which only happens to
-    # line up with that decision's own children when every child box is
-    # exactly the same width. Real content never is (a child's own label
-    # decides its box width), so the trunk this decision feeds visibly
-    # misses the middle child's own drop point whenever widths differ.
-    # Re-centring a lone parent on the actual midpoint of its own same-
-    # row-below children's span costs nothing (it is still the only node
-    # in its own row, so nothing else can collide with the new position).
-    for level in levels:
-        row_nodes = rows[level]
-        if len(row_nodes) != 1:
-            continue
-        parent = row_nodes[0]
-        if not parent.id:
-            continue
-        child_level = level + 1
-        child_xs = [
-            cx_by_id[edge.target] for edge in edges
-            if edge.source == parent.id and edge.target in cx_by_id
-            and _levels_by_id.get(edge.target) == child_level
-        ]
-        if len(child_xs) < 2:
-            continue
-        # The statistical MEDIAN, not the midpoint between the outer two -
-        # for an odd branch count (the common case this was built for:
-        # the 3-way age-bracket example), the median is an EXISTING
-        # child's own cx, landing the trunk exactly on that child's own
-        # drop point rather than a few px off to one side of it (real
-        # boxes have different widths, so the outer-two midpoint and the
-        # true middle child's own x are only coincidentally equal) - the
-        # precise fix for "the trunk and the middle branch don't look
-        # joined", not just a smaller version of the same gap. An even
-        # branch count still gets the natural midpoint between its own
-        # two middle children, same as before.
-        sorted_xs = sorted(child_xs)
-        mid = len(sorted_xs) // 2
-        if len(sorted_xs) % 2 == 1:
-            new_cx = sorted_xs[mid]
-        else:
-            new_cx = (sorted_xs[mid - 1] + sorted_xs[mid]) / 2
-        cx_by_id[parent.id] = new_cx
-        _draw_queue = [
-            (n, new_cx, cy, w, h, lvl, ry) if n is parent else (n, cx, cy, w, h, lvl, ry)
-            for (n, cx, cy, w, h, lvl, ry) in _draw_queue
-        ]
-
-    # Mirror-image of the fix just above - `_layout_flow_chart_tree`'s own
-    # identical fan-out fix got this exact mirror ported to it once the
-    # SAME bug was confirmed facing fan-IN (a lone convergent outcome fed
-    # by 2+ reconverging decisions), but this duplicated implementation
-    # never got the matching port - a real, confirmed gap, not merely a
-    # theoretical one (decision_tree's own cascading shape reconverges
-    # just as often as flow_chart's does). Resolved identically: re-centre
-    # a lone target on the MEDIAN of its own real (same-row-above)
-    # parents' cx, computed from `cx_by_id`/`_levels_by_id`/`edges` before
-    # drawing starts, never from `positions` (only final once drawing has
-    # already begun).
-    for level in levels:
-        row_nodes = rows[level]
-        if len(row_nodes) != 1:
-            continue
-        target = row_nodes[0]
-        if not target.id:
-            continue
-        parent_level = level - 1
-        parent_xs = [
-            cx_by_id[edge.source] for edge in edges
-            if edge.target == target.id and edge.source in cx_by_id
-            and _levels_by_id.get(edge.source) == parent_level
-        ]
-        if len(parent_xs) < 2:
-            continue
-        sorted_xs = sorted(parent_xs)
-        mid = len(sorted_xs) // 2
-        if len(sorted_xs) % 2 == 1:
-            new_cx = sorted_xs[mid]
-        else:
-            new_cx = (sorted_xs[mid - 1] + sorted_xs[mid]) / 2
-        cx_by_id[target.id] = new_cx
-        _draw_queue = [
-            (n, new_cx, cy, w, h, lvl, ry) if n is target else (n, cx, cy, w, h, lvl, ry)
-            for (n, cx, cy, w, h, lvl, ry) in _draw_queue
-        ]
-
-    # Third gap (see `_layout_flow_chart_tree`'s own identical pass for the
-    # full reasoning - duplicated code, duplicated defect, now duplicated
-    # fix): a plain one-to-one link between two lone nodes that neither
-    # branches nor merges never goes through either median-override above,
-    # so each still centres on its own row's independently-computed canvas
-    # midpoint - which only coincides when both boxes share the same
-    # width. Processed deepest level first so any anchor set above (or by
-    # this same pass, one level down) is already final before a shallower
-    # lone node reads it.
-    for level in reversed(levels):
-        row_nodes = rows[level]
-        if len(row_nodes) != 1:
-            continue
-        parent = row_nodes[0]
-        if not parent.id:
-            continue
-        # See `_layout_flow_chart_tree`'s own identical fix for the full
-        # reasoning: a back/skip-row edge into `parent` (badge-only, never
-        # a real second line) used to wrongly count as a genuine second
-        # parent here too.
-        parent_parents = {
-            edge.source for edge in edges
-            if edge.target == parent.id and edge.source in cx_by_id and edge.source != parent.id
-            and _levels_by_id.get(edge.source, -1) == _levels_by_id.get(parent.id, -2) - 1
-        }
-        if len(parent_parents) >= 2:
-            continue  # parent is itself a merge target already anchored by the fan-in fix above
-        forward_children = {
-            edge.target for edge in edges
-            if edge.source == parent.id and edge.target in cx_by_id
-            and _levels_by_id.get(edge.target) == level + 1
-        }
-        if len(forward_children) != 1:
-            continue  # no child, or a real branch - already owned by the fan-out fix above
-        (child_id,) = forward_children
-        if len(rows.get(level + 1, [])) != 1:
-            continue  # child shares its row with a sibling - not a simple chain link
-        # See `_layout_flow_chart_tree`'s own identical fix just above for
-        # the full reasoning: a back/skip-row edge into `child_id` (badge-
-        # only, never a real second line) used to wrongly count as a
-        # genuine second parent here too.
-        child_parents = {
-            edge.source for edge in edges
-            if edge.target == child_id and edge.source in cx_by_id
-            and _levels_by_id.get(edge.source, -1) == _levels_by_id.get(child_id, -2) - 1
-        }
-        if len(child_parents) != 1:
-            continue  # child is a merge target - its anchor belongs to the fan-in fix above
-        new_cx = cx_by_id[child_id]
-        cx_by_id[parent.id] = new_cx
-        _draw_queue = [
-            (n, new_cx, cy, w, h, lvl, ry) if n is parent else (n, cx, cy, w, h, lvl, ry)
-            for (n, cx, cy, w, h, lvl, ry) in _draw_queue
-        ]
-
-    for node, node_cx, node_cy, w, h, level, row_y in _draw_queue:
-        role = role_of(node)
-        node_font = _clamp_node_font_override(node, font_size)
-        if role == "decision":
-            colors = _node_colors(node, "decision")
-            svg = _draw_diamond(
-                node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
-                base_size=node_font, min_size=node_font,
-            )
-        else:
-            if _HEX_RE.match(node.color.strip()):
-                stroke = node.color.strip()
-                colors = (_tint(stroke), stroke)
+        fully_rendered.add(node_id)
+        branch_path = current_path | {node_id}
+        for edge in children_of.get(node_id, []):
+            target = edge.target
+            if target in branch_path:
+                rows.append(
+                    {"kind": "back", "target_id": target, "depth": depth + 1,
+                     "edge_label": edge.label, "parent": row_index}
+                )
+            elif target in fully_rendered:
+                rows.append(
+                    {"kind": "see", "target_id": target, "depth": depth + 1,
+                     "edge_label": edge.label, "parent": row_index}
+                )
             else:
-                colors = outcome_palette[outcome_index % len(outcome_palette)]
-                outcome_index += 1
-            svg = _draw_process_box(
-                node, cx=node_cx, cy=node_cy, width=w, height=h, theme=theme, colors=colors,
-                base_size=node_font, min_size=node_font,
-            )
-        elements.append(svg)
-        if node.id:
-            positions[node.id] = (node_cx, row_y, row_y + h, w)
-        key_entries.append((str(len(key_entries) + 1), node.label, node.detail))
+                visit(target, depth + 1, edge.label, branch_path, row_index)
 
-    # Straight elbow routing (trunk down, bus across, drop down into each
-    # child) - the standard decision-tree/org-chart connector. A curved
-    # Bezier per edge used to bow into a wavy S-curve whenever a child sat
-    # off-centre from its parent. Drawing one trunk+drop PER EDGE (rather
-    # than grouped per parent) also used to draw the exact same vertical
-    # segment twice whenever a decision had more than one child (both
-    # edges share the same parent-bottom-to-mid_y run) - a real, confirmed
-    # shared_edge_segment regression. Grouping by source draws that shared
-    # trunk once, then a single horizontal bus to each child's own column,
-    # then one unique drop per child - nothing ever retraced.
-    # A genuine cycle (a rare but real "reassess"/retry loop back to an
-    # earlier decision) is routed separately below via a side rail, never
-    # through this trunk/bus/drop grouping - a real, confirmed bug: that
-    # routing's straight drop assumes a child always sits BELOW its parent
-    # (one or more rows further down), so a back edge (target at or above
-    # its own source's row - `_dag_longest_path_levels` never assigns a
-    # back edge's target a level past its source's, by construction) drew
-    # as one long straight vertical line running directly through every
-    # node sharing its own x in between (fuzz-confirmed: a 7-node tree
-    # with one retry loop produced 70+ edge_crosses_node issues before
-    # this split). `level(target) <= level(source)` is exactly the back-
-    # edge test, since a genuine forward edge's target always has a
-    # STRICTLY greater level than its source (by `_dag_longest_path_
-    # levels`'s own "1 + deepest real predecessor's level" rule).
-    edges_by_source: dict[str, list[DiagramEdge]] = {}
-    back_edges: list[DiagramEdge] = []
-    for edge in edges:
-        if edge.source not in positions or edge.target not in positions:
-            continue
-        if _levels_by_id.get(edge.target, 0) <= _levels_by_id.get(edge.source, 0):
-            back_edges.append(edge)
+    roots = [n for n in nodes if n.id and n.id not in has_incoming]
+    if not roots and nodes:
+        roots = [nodes[0]]
+    for root in roots:
+        if root.id and root.id not in fully_rendered:
+            visit(root.id, 0, "", frozenset(), None)
+    # Defensive completeness: any node never reached from a root (a
+    # disconnected fragment, or a model-authored edge pointing at a typo'd
+    # id) still gets its own top-level row - never silently dropped, the
+    # same "degrade, don't drop content" rule this module keeps
+    # everywhere else.
+    for node in nodes:
+        if node.id and node.id not in fully_rendered:
+            visit(node.id, 0, "", frozenset(), None)
+
+    if not rows:
+        return [], CONTENT_WIDTH, 0.0
+
+    elements: list[str] = [_arrow_marker("diagram-arrow", theme.accent_color)]
+    canvas_w = CONTENT_WIDTH
+    max_depth_for_cap = max(0, int((canvas_w - 2 * MARGIN - _ITREE_MIN_CONTENT_W) // _ITREE_INDENT_STEP))
+
+    def col_left(depth: int) -> float:
+        capped_depth = min(depth, max_depth_for_cap)
+        overflow_depth = max(0, depth - max_depth_for_cap)
+        return MARGIN + capped_depth * _ITREE_INDENT_STEP + overflow_depth * _ITREE_INDENT_STEP_CAPPED
+
+    def available_w(depth: int) -> float:
+        return max(canvas_w - MARGIN - col_left(depth), 120.0)
+
+    key_entries: list[tuple[str, str, str]] = []
+    geometry: list[dict] = []  # per-row: trunk_x, box_left, box_cy, box_bottom
+    outcome_palette_index = 0
+    y = top
+    for row in rows:
+        depth = row["depth"]
+        box_left = col_left(depth)
+        max_w = available_w(depth)
+        label_lines: list[str] = []
+        if row["edge_label"].strip():
+            label_lines = _wrap(
+                row["edge_label"].strip(), font_size=_ITREE_LABEL_FONT, width=max_w, max_lines=10, bold=True
+            )
+        label_h = len(label_lines) * _ITREE_LABEL_FONT * LINE_HEIGHT
+        label_top = y
+        box_top = label_top + (label_h + _ITREE_LABEL_GAP if label_lines else 0.0)
+
+        if row["kind"] == "node":
+            node = row["node"]
+            role = role_of(node)
+            font_size = _clamp_node_font_override(node, _ITREE_NODE_FONT)
+            box_w, box_h = _itree_box_size(node, font_size=font_size, max_width=max_w)
+            box_w, box_h = _clamp_node_size_override(node, box_w, box_h)
+            box_w = min(box_w, max_w)
+            if role == "decision":
+                colors = _node_colors(node, "decision")
+            else:
+                colors = _cycling_color(node, theme, outcome_palette_index)
+                outcome_palette_index += 1
+            box_cx = box_left + box_w / 2
+            box_cy = box_top + box_h / 2
+            elements.append(
+                _draw_process_box(
+                    node, cx=box_cx, cy=box_cy, width=box_w, height=box_h, theme=theme,
+                    colors=colors, base_size=font_size, min_size=font_size,
+                )
+            )
+            if node.detail.strip():
+                key_entries.append((str(len(key_entries) + 1), node.label, node.detail))
+            row_box_bottom = box_top + box_h
         else:
-            edges_by_source.setdefault(edge.source, []).append(edge)
-
-    # Two DIFFERENT decisions converging on the same shared outcome (a
-    # legitimate, common pattern - "otherwise, see the fallback") is grouped
-    # by SOURCE above, so each converging edge is drawn by a separate loop
-    # iteration that has no idea another source ALSO lands on this exact
-    # target - both ending up with an identical `child[0]` x, they drew the
-    # exact same final drop segment (`shared_edge_segment`) landing at the
-    # exact same point (`duplicate_arrowhead_side`, confirmed 0px apart).
-    # Counting incoming edges per target up front and giving each one past
-    # the first a distinct, symmetric x-offset along the target's own top
-    # border - capped so it can never land outside the box - keeps every
-    # convergent arrow visually distinct while still clearly entering the
-    # same shared node, the standard flowchart convention for a merge.
-    landing_total: dict[str, int] = {}
-    for child_edges in edges_by_source.values():
-        for edge in child_edges:
-            landing_total[edge.target] = landing_total.get(edge.target, 0) + 1
-    landing_seen: dict[str, int] = {}
-
-    # Real, client-reported bug (WhatsApp screenshot): when 2+ DIFFERENT
-    # decisions/outcomes (same row, converging one row down - the common
-    # "every path eventually reaches the same next step" shape) each land on
-    # the SAME shared target, the per-x-offset fix above still drew each
-    # one's OWN separate trunk/bus/drop arrow into that target - a reader
-    # saw two (or more) visibly distinct arrowheads side by side feeding the
-    # same box, not the single merged arrow a real flowchart draws at a
-    # genuine reconvergence point. Fixed by detecting every target fed by
-    # 2+ different same-row-below sources up front, suppressing each such
-    # source's own direct drop into the target below, and instead routing
-    # all of them into one shared horizontal bus with exactly one final
-    # arrow dropping into the target in the post-pass further down - the
-    # same trunk/bus/drop shape already used for fan-OUT, mirrored for
-    # fan-IN. A target fed by edges from different ROW DEPTHS, or by a mix
-    # of a normal edge and a back-edge, isn't touched here - only genuine
-    # same-row-below siblings merge.
-    normal_landing_sources: dict[str, set[str]] = {}
-    for src_id, src_edges in edges_by_source.items():
-        for edge in src_edges:
-            if _levels_by_id.get(edge.target, 0) == _levels_by_id.get(src_id, 0) + 1:
-                normal_landing_sources.setdefault(edge.target, set()).add(src_id)
-    convergent_targets = {t for t, srcs in normal_landing_sources.items() if len(srcs) > 1}
-    merge_y_by_target: dict[str, float] = {}
-    for target_id in convergent_targets:
-        target_pos = positions[target_id]
-        deepest_source_bottom = max(positions[s][2] for s in normal_landing_sources[target_id])
-        merge_y_by_target[target_id] = (deepest_source_bottom + target_pos[1]) / 2
-
-    for source_id, child_edges in edges_by_source.items():
-        parent = positions[source_id]
-        children = [(edge, positions[edge.target]) for edge in child_edges]
-        # A genuine branch (2+ children off this one decision - the "Yes/No"
-        # shape) gets each labelled child's own condition drawn as a REAL
-        # BADGE SHAPE on the diagram itself - see _decision_branch_badge's
-        # own docstring for why (a real, confirmed complaint: the Key table
-        # alone made a reader look away from the diagram to learn which
-        # branch meant what). A decision with only ONE outgoing edge isn't
-        # really a "branch" at all - keeps the existing plain Key-table
-        # row, unchanged.
-        has_branch = len(children) > 1
-        # A child feeding a convergent target never gets its own fan-out
-        # trunk/bus/jog-to-child-x treatment below - see convergent_targets'
-        # own comment above for the bug this closes.
-        plain_children = [(edge, child) for edge, child in children if edge.target not in convergent_targets]
-        converge_children = [(edge, child) for edge, child in children if edge.target in convergent_targets]
-        # A source with BOTH kinds of child shares the exact same trunk
-        # start point (its own bottom-centre) for both - drawing two
-        # separate vertical <line>s from that identical point (one to
-        # mid_y for the plain group, one to merge_y for the converge group)
-        # produced a real, confirmed shared_edge_segment regression: the
-        # shorter segment is always a literal subset of the longer one.
-        # Drawing ONE trunk down to whichever depth is deepest covers every
-        # attachment point along its length - a bus line joining it partway
-        # down is a normal T-junction, not an overlap.
-        trunk_depths = [merge_y_by_target[edge.target] for edge, _child in converge_children]
-        if plain_children:
-            mid_y = (parent[2] + min(child[1] for _, child in plain_children)) / 2
-            trunk_depths.append(mid_y)
-        if trunk_depths:
-            trunk_x = parent[0]
-            _node_rects_for_trunk = [
-                (cx - w / 2.0, top, cx + w / 2.0, bottom)
-                for cx, top, bottom, w in positions.values()
-            ]
+            target_label = by_id[row["target_id"]].label.strip() or row["target_id"]
+            is_back = row["kind"] == "back"
+            fill, stroke, text_color = _RETRY_REFERENCE_COLORS if is_back else _ITREE_SEE_COLORS
+            glyph = "\u21a9 back to" if is_back else "\u2192 see"
+            pill_text = f"{glyph}: {target_label}"
+            pill_w = min(
+                max_w, max(120.0, len(pill_text) * _ITREE_LABEL_FONT * _BOLD_RATIO + 2 * _ITREE_STUB_PAD_X)
+            )
+            pill_lines = _wrap(
+                pill_text, font_size=_ITREE_LABEL_FONT, width=pill_w - 2 * _ITREE_STUB_PAD_X,
+                max_lines=10, bold=True,
+            ) or [pill_text]
+            pill_h = len(pill_lines) * _ITREE_LABEL_FONT * LINE_HEIGHT + 2 * _ITREE_STUB_PAD_Y
+            box_cx = box_left + pill_w / 2
+            box_cy = box_top + pill_h / 2
             elements.append(
-                _orthogonal_trunk_path(
-                    trunk_x, parent[2], max(trunk_depths), _node_rects_for_trunk,
-                    stroke=theme.accent_color, stroke_width=2.0,
-                )
+                f'<rect x="{box_left:.1f}" y="{box_top:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" '
+                f'rx="{pill_h / 2:.1f}" fill="{fill}" stroke="{stroke}" stroke-width="1.5"/>'
             )
-        if plain_children:
-            # Real, confirmed bug: this bus segment used to be skipped
-            # entirely whenever a parent had only ONE child - correct only
-            # by coincidence when that child's own x happens to already
-            # equal the parent's (the common case when every row has just
-            # one item each), but a parent sharing its OWN row with
-            # siblings (any genuine branch) can easily have its single
-            # child centred on a DIFFERENT row-wide x, leaving the trunk
-            # (ending at the parent's x) and the drop (starting at the
-            # child's x) with no segment ever joining them - a visibly
-            # broken, disconnected connector (confirmed: a hub with a
-            # single child whose own row also held an unrelated sibling
-            # box). Always drawing it (a single aligned child simply
-            # produces a zero-length, invisible line) costs nothing and
-            # fixes every case at once.
-            xs = [trunk_x] + [child[0] for _, child in plain_children]
+            line_gap = _ITREE_LABEL_FONT * LINE_HEIGHT
+            first_y = box_cy - line_gap * (len(pill_lines) - 1) / 2 + _ITREE_LABEL_FONT * 0.35
+            pill_svg, _h = _text(
+                box_cx, first_y, pill_lines, font_size=_ITREE_LABEL_FONT, weight=700,
+                color=text_color, font_family=theme.font_family,
+            )
+            elements.append(pill_svg)
+            row_box_bottom = box_top + pill_h
+
+        if label_lines:
+            label_line_gap = _ITREE_LABEL_FONT * LINE_HEIGHT
+            first_label_y = label_top + label_line_gap - _ITREE_LABEL_FONT * 0.25
+            label_svg, _h = _text(
+                box_left, first_label_y, label_lines, font_size=_ITREE_LABEL_FONT, weight=700,
+                color=theme.muted_color, font_family=theme.font_family, anchor="start",
+            )
+            elements.append(label_svg)
+
+        geometry.append(
+            {"trunk_x": box_left + _ITREE_TRUNK_GAP, "box_left": box_left, "box_cy": box_cy,
+             "box_bottom": row_box_bottom}
+        )
+        y = row_box_bottom + _ITREE_ROW_GAP
+
+    # Connectors - a second pass, now that every row's own geometry is
+    # known. One shared vertical trunk `<line>` per parent (from its own
+    # box bottom down to its deepest child's own row), plus one short
+    # horizontal elbow `<path>` per child off that trunk - never a
+    # separate full vertical-then-horizontal path per child (an earlier
+    # version of this drew one, and two siblings' paths then legitimately
+    # OVERLAPPED on the same vertical run - harmless to look at, but a
+    # real, confirmed regression against `validate_rendered_svg`'s own
+    # `shared_edge_segment` check, which fired for literally every
+    # decision with 2+ children, the ordinary case). Grouping by parent
+    # draws that shared run exactly once, the same "trunk once, drop once
+    # each" convention the old row/bus model this replaces already used
+    # for the identical reason.
+    children_by_parent: dict[int, list[int]] = {}
+    for i, row in enumerate(rows):
+        if row["parent"] is not None:
+            children_by_parent.setdefault(row["parent"], []).append(i)
+    for parent_index, child_indices in children_by_parent.items():
+        parent_geo = geometry[parent_index]
+        trunk_x = parent_geo["trunk_x"]
+        trunk_bottom = max(geometry[ci]["box_cy"] for ci in child_indices)
+        elements.append(
+            f'<line x1="{trunk_x:.1f}" y1="{parent_geo["box_bottom"]:.1f}" x2="{trunk_x:.1f}" '
+            f'y2="{trunk_bottom:.1f}" stroke="{theme.accent_color}" stroke-width="2"/>'
+        )
+        for ci in child_indices:
+            child_geo = geometry[ci]
             elements.append(
-                f'<line x1="{min(xs):.1f}" y1="{mid_y:.1f}" x2="{max(xs):.1f}" y2="{mid_y:.1f}" '
-                f'stroke="{theme.accent_color}" stroke-width="2"/>'
+                f'<path d="M{trunk_x:.1f},{child_geo["box_cy"]:.1f} L{child_geo["box_left"]:.1f},'
+                f'{child_geo["box_cy"]:.1f}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
+                f'marker-end="url(#diagram-arrow)"/>'
             )
-            for edge, child in plain_children:
-                total = landing_total.get(edge.target, 1)
-                land_x = child[0]
-                if total > 1:
-                    idx = landing_seen.get(edge.target, 0)
-                    landing_seen[edge.target] = idx + 1
-                    spacing = min(_DUPLICATE_LANDING_SPACING, child[3] / total)
-                    land_x += (idx - (total - 1) / 2) * spacing
-                elements.append(
-                    f'<path d="M{child[0]:.1f},{mid_y:.1f} L{land_x:.1f},{mid_y:.1f} '
-                    f'L{land_x:.1f},{child[1] - 2:.1f}" '
-                    f'fill="none" stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
-                )
-                if edge.label.strip() and has_branch:
-                    # Centred in the open gap directly above this child's
-                    # own drop line (between the parent's bottom and the
-                    # bus at mid_y) - a region no other line ever passes
-                    # through (the shared trunk only occupies the PARENT's
-                    # own x, which only coincides with this child's land_x
-                    # when there's exactly one child, excluded by
-                    # `has_branch` above), so the badge never sits on top
-                    # of a connector.
-                    badge_cy = parent[2] + (mid_y - parent[2]) * 0.5
-                    badge_max_w = max(60.0, min(220.0, child[3] + _DECISION_TREE_COL_GAP * 0.8))
-                    badge_svg, _bw, _bh = _decision_branch_badge(
-                        land_x, badge_cy, edge.label.strip(), theme=theme, max_width=badge_max_w
-                    )
-                    elements.append(badge_svg)
-                elif edge.label.strip() and edge.target in by_id:
-                    child_label = by_id[edge.target].label.strip()
-                    key_entries.append(
-                        ("", f"If {edge.label.strip()}", f'leads to "{child_label}"', edge.label.strip())
-                    )
-        for edge, child in converge_children:
-            merge_y = merge_y_by_target[edge.target]
-            source_x = parent[0]
-            if edge.label.strip() and has_branch:
-                badge_cy = parent[2] + (merge_y - parent[2]) * 0.5
-                badge_max_w = max(60.0, min(220.0, child[3] + _DECISION_TREE_COL_GAP * 0.8))
-                badge_svg, _bw, _bh = _decision_branch_badge(
-                    source_x, badge_cy, edge.label.strip(), theme=theme, max_width=badge_max_w
-                )
-                elements.append(badge_svg)
-            elif edge.label.strip() and edge.target in by_id:
-                child_label = by_id[edge.target].label.strip()
-                key_entries.append(
-                    ("", f"If {edge.label.strip()}", f'leads to "{child_label}"', edge.label.strip())
-                )
 
-    # Fan-IN post-pass: one shared horizontal bus plus exactly one final
-    # arrow per convergent target, mirroring the fan-OUT trunk/bus/drop
-    # shape above - see convergent_targets' own comment for the bug this
-    # closes. Each converging source's own trunk (drawn above, long enough
-    # to already reach this target's own merge_y) supplies the vertical
-    # half of this T-junction - only the shared horizontal bus and the
-    # single final drop are drawn here.
-    for target_id in convergent_targets:
-        target_pos = positions[target_id]
-        merge_y = merge_y_by_target[target_id]
-        xs_in = [positions[s][0] for s in normal_landing_sources[target_id]] + [target_pos[0]]
-        elements.append(
-            f'<line x1="{min(xs_in):.1f}" y1="{merge_y:.1f}" x2="{max(xs_in):.1f}" y2="{merge_y:.1f}" '
-            f'stroke="{theme.accent_color}" stroke-width="2"/>'
-        )
-        elements.append(
-            f'<line x1="{target_pos[0]:.1f}" y1="{merge_y:.1f}" x2="{target_pos[0]:.1f}" y2="{target_pos[1] - 2:.1f}" '
-            f'stroke="{theme.accent_color}" stroke-width="2" marker-end="url(#diagram-arrow)"/>'
-        )
-
-    # Back-edge (genuine retry/reassess loop) side-rail routing - reuses the
-    # exact "out the source's own right edge, down/up a clear rail, back
-    # into the target's own right edge, jogging around a row's OWN sibling
-    # when the source/target isn't that row's rightmost node" technique
-    # `_layout_flow_chart_tree`'s own `_side_connector_for` already proved
-    # for this identical shape (a row here can likewise hold 2+ sibling
-    # nodes, so a plain box-centre-to-rail line can run straight through
-    # whichever one sits between the source/target and the rail).
-    placed_rails: list[tuple[float, float, float]] = []
-
-    def _row_clear_jog(node_id: str, box_mid_y: float, other_level: int) -> float | None:
-        level = _levels_by_id.get(node_id, 0)
-        own_right = positions[node_id][0] + positions[node_id][3] / 2
-        if own_right >= row_right_edge.get(level, own_right) - 0.5:
-            return None
-        if other_level < level:
-            return row_top.get(level, box_mid_y) - 14.0
-        return row_bottom.get(level, box_mid_y) + 14.0
-
-    for edge in back_edges:
-        parent = positions[edge.source]
-        child = positions[edge.target]
-        src_level = _levels_by_id.get(edge.source, 0)
-        tgt_level = _levels_by_id.get(edge.target, 0)
-        lo_level, hi_level = sorted((src_level, tgt_level))
-        rail_x = max(
-            (row_right_edge.get(level, 0.0) for level in range(lo_level, hi_level + 1)), default=0.0
-        ) + 40.0
-        x1, y1_box = parent[0] + parent[3] / 2, (parent[1] + parent[2]) / 2
-        x2, y2_box = child[0] + child[3] / 2, (child[1] + child[2]) / 2
-        jog1 = _row_clear_jog(edge.source, y1_box, tgt_level)
-        jog2 = _row_clear_jog(edge.target, y2_box, src_level)
-        y1 = jog1 if jog1 is not None else y1_box
-        y2 = jog2 if jog2 is not None else y2_box
-        y_lo, y_hi = min(y1, y2), max(y1, y2)
-        for p_lo, p_hi, p_rail in placed_rails:
-            if y_lo < p_hi and p_lo < y_hi:
-                rail_x = max(rail_x, p_rail + 40.0)
-        placed_rails.append((y_lo, y_hi, rail_x))
-        points = [(x1, y1_box)]
-        if jog1 is not None:
-            points.append((x1, jog1))
-        points.append((rail_x, y1))
-        points.append((rail_x, y2))
-        if jog2 is not None:
-            points.append((x2, jog2))
-        points.append((x2, y2_box))
-        path_d = "M" + " L".join(f"{px:.1f},{py:.1f}" for px, py in points)
-        elements.append(
-            f'<path d="{path_d}" fill="none" stroke="{theme.accent_color}" stroke-width="2" '
-            f'stroke-linejoin="round" marker-end="url(#diagram-arrow)"/>'
-        )
-        if edge.label.strip() and edge.target in by_id:
-            child_label = by_id[edge.target].label.strip()
-            key_entries.append(
-                ("", f"If {edge.label.strip()}", f'leads back to "{child_label}"', edge.label.strip())
-            )
-        canvas_w = max(canvas_w, rail_x + MARGIN)
-
-    bottom = y - _DECISION_TREE_ROW_GAP
-    key_gap = 28.0
+    bottom = y - _ITREE_ROW_GAP
+    key_gap = 28.0 if key_entries else 0.0
     key_elements, key_h = _key_table_rows(
         key_entries, top=bottom + key_gap, width=canvas_w - 2 * MARGIN, theme=theme
     )

@@ -743,6 +743,56 @@ def edge_label_font_size_issues(
     return issues
 
 
+# Universal floor (client-specified): effective_font = font * rendered_width
+# / viewBox_width on the real PDF page must clear this for EVERY piece of
+# diagram text, no exceptions. Deliberately lower than `_FONT_FLOOR_*`
+# above - those are this renderer's own, stricter, role-specific targets
+# for kinds whose box/ring structure they were calibrated against; this is
+# the one absolute floor meant to apply kind-agnostically, everywhere.
+UNIVERSAL_MIN_EFFECTIVE_FONT_PX = 11.0
+
+
+def every_text_effective_font_issues(
+    root: ET.Element, canvas_w: float, *, display_width: float = CONTENT_WIDTH
+) -> list[RenderQAIssue]:
+    """Report-only, kind-agnostic companion to `font_size_issues`/
+    `edge_label_font_size_issues` above (diagram-audit follow-up, client
+    spec): those two only ever look at specific structural patterns (a
+    `<text>` inside a `class="diagram-node"` group; a `<rect class=
+    "diagram-edge-label">` immediately followed by its own `<text>`) -
+    real, deliberate choices (see each one's own docstring on the false
+    positives that scoping avoids), but they also mean neither one sees a
+    `<text>` drawn OUTSIDE either pattern at all - e.g. a decision_tree
+    branch-condition badge's own `<text>` (see `_decision_branch_badge`),
+    which is its own free-standing `<rect>`+`<text>` pair, not a `diagram-
+    node` group and not a `diagram-edge-label` rect. This function instead
+    scans literally EVERY `<text>` element in the document against ONE
+    universal floor, so nothing can hide between the two narrower checks'
+    own blind spots. Deliberately NOT wired into `validate_rendered_svg`
+    (kept report-only, for an explicit audit pass across every diagram
+    kind) until that audit's own findings decide which kinds actually need
+    it enforced - see this module's own survey tooling."""
+    if canvas_w <= 0:
+        return []
+    scale = min(display_width / canvas_w, 1.0)
+    issues: list[RenderQAIssue] = []
+    for text_el in root.iter():
+        if _local(text_el.tag) != "text":
+            continue
+        font_size = _f(text_el, "font-size", 0.0)
+        if font_size <= 0:
+            continue
+        effective = font_size * scale
+        if effective < UNIVERSAL_MIN_EFFECTIVE_FONT_PX - 0.05:
+            preview = "".join(t.text or "" for t in text_el).strip()[:40]
+            issues.append(RenderQAIssue(
+                "font_below_universal_minimum",
+                f"text '{preview}' renders at {effective:.1f}px, below the "
+                f"{UNIVERSAL_MIN_EFFECTIVE_FONT_PX:.0f}px universal minimum",
+            ))
+    return issues
+
+
 _SHARED_SEGMENT_MIN_OVERLAP = 28.0
 _COLLINEAR_TOLERANCE = 1.0
 

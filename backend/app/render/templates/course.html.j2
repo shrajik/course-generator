@@ -5,6 +5,16 @@
 <title>{{ document.course_title }}</title>
 <style>
   @page { size: {{ page_width }}px {{ page_height }}px; margin: 0; }
+  {# One named @page rule per page, each sized to that page's own real
+     height (see html_renderer.py's `page_name` comment for the blank
+     -spillover-page bug this closes) - a page taller than the single
+     default rule above (a cover/TOC page edited in the editor, or any
+     future page that outgrows the template's usual height) still gets a
+     physical PDF page that actually fits it, via the `page:` property on
+     its own `.page` div below, instead of silently overflowing onto a
+     blank extra page. #}
+  {% for page in pages %}@page {{ page.page_name }} { size: {{ page_width }}px {{ page.height }}px; margin: 0; }
+  {% endfor %}
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; }
   body {
@@ -191,7 +201,7 @@
 </head>
 <body>
 {% for page in pages %}
-<div class="page" style="width:{{ page.width }}px; height:{{ page.height }}px; background:{{ page.background }};">
+<div class="page" style="width:{{ page.width }}px; height:{{ page.height }}px; background:{{ page.background }}; page:{{ page.page_name }};">
   {% for b in page.blocks %}
   <div class="block b-{{ b.type }}" style="{{ b.css }}">
     {%- set c = b.content -%}
